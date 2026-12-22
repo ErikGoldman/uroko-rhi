@@ -1,0 +1,321 @@
+//! Creates and destroys resources, from any thread.
+
+use std::mem;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::task::Waker;
+use std::vec::Vec;
+
+use rhi::backend::{Device, DeviceError, GraphicsPipelineDesc, QueueKind};
+use rhi::resource::{
+    Buffer, BufferDesc, ComputePipeline, GraphicsPipeline, Handle, Sampler, SamplerDesc, StorageImage, Texture,
+    TextureDesc,
+};
+use rhi::slots::{Key, Phase, SlotTable};
+
+use crate::planner::timeline_of;
+
+/// How many resources of each kind there can be at once.
+const CAPACITY: u32 = 16_384;
+const SAMPLERS: u32 = 1_024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Object {
+    Buffer(Handle<Buffer>),
+    Texture(Handle<Texture>),
+    Sampler(Handle<Sampler>),
+    StorageImage(Handle<StorageImage>),
+    ComputePipeline(Handle<ComputePipeline>),
+    GraphicsPipeline(Handle<GraphicsPipeline>),
+}
+
+impl Object {
+    fn key(&self) -> Key {
+        match self {
+            Object::Buffer(it) => it.key,
+            Object::Texture(it) => it.key,
+            Object::Sampler(it) => it.key,
+            Object::StorageImage(it) => it.key,
+            Object::ComputePipeline(it) => it.key,
+            Object::GraphicsPipeline(it) => it.key,
+        }
+    }
+}
+
+/// What the frame loop hasn't been told yet, in order.
+#[derive(Clone, Copy)]
+pub(crate) enum Change {
+    BufferCreated(Handle<Buffer>, BufferDesc),
+    TextureCreated(Handle<Texture>, TextureDesc),
+    Destroyed(Object),
+}
+
+/// The slots of one kind of object. The lock is held only to change the table.
+#[derive(Drop)]
+struct Slots {
+    table: Mutex<SlotTable>,
+}
+
+impl Slots {
+    fn new(capacity: u32) -> Slots {
+        Slots { table: Mutex::new(SlotTable::new(capacity)) }
+    }
+
+    fn reserve(&self) -> Result<u32, DeviceError> {
+        match self.table.lock().reserve() {
+            Some(slot) => Ok(slot),
+            None => Err(DeviceError::OutOfMemory),
+        }
+    }
+
+    /// Gives the reserved slot's key once its object is made, or frees the slot if that failed.
+    fn settle(&self, slot: u32, made: Result<(), DeviceError>) -> Result<Key, DeviceError> {
+        let mut table = self.table.lock();
+        if !table.is_in(slot, Phase::Reserved) {
+            unreachable!()
+        }
+        let key = table.publish(slot);
+        if let Err(error) = made {
+            table.retire(key);
+            recycle(&mut table, slot);
+            return Err(error);
+        }
+        Ok(key)
+    }
+
+    fn is_live(&self, key: Key) -> bool {
+        self.table.lock().is_live(key)
+    }
+
+    fn retire(&self, key: Key) -> bool {
+        self.table.lock().retire(key)
+    }
+
+    fn recycle(&self, slot: u32) {
+        recycle(&mut self.table.lock(), slot);
+    }
+}
+
+fn recycle(table: &mut SlotTable, slot: u32) {
+    if !table.is_in(slot, Phase::Retired) {
+        panic!("only a retired slot can be freed");
+    }
+    table.recycle(slot);
+}
+
+/// Pipelines, which have handles before they are compiled.
+#[derive(Drop)]
+struct Pipelines {
+    slots: Slots,
+    ready: Vec<AtomicBool>,
+}
+
+impl Pipelines {
+    fn new() -> Pipelines {
+        let mut ready = Vec::new();
+        for _slot in 0..CAPACITY {
+            ready.push(AtomicBool::new(false));
+        }
+        Pipelines { slots: Slots::new(CAPACITY), ready }
+    }
+
+    fn declare(&self) -> Result<Key, DeviceError> {
+        let slot = self.slots.reserve()?;
+        self.set_ready(slot, false);
+        self.slots.settle(slot, Ok(()))
+    }
+
+    fn set_ready(&self, slot: u32, ready: bool) {
+        if let Some(it) = self.ready.get(slot as usize) {
+            it.store(ready, Ordering::Release);
+        }
+    }
+
+    fn is_ready(&self, key: Key) -> bool {
+        let compiled = match self.ready.get(key.index as usize) {
+            Some(it) => it.load(Ordering::Acquire),
+            None => false,
+        };
+        compiled && self.slots.is_live(key)
+    }
+}
+
+/// A task to wake at a value of the transfer queue's timeline.
+#[derive(Drop)]
+struct Sleeper {
+    value: u64,
+    waker: Waker,
+}
+
+#[derive(Drop)]
+pub struct Gpu<D: Device> {
+    pub(crate) device: D,
+    buffers: Slots,
+    textures: Slots,
+    samplers: Slots,
+    storage_images: Slots,
+    compute_pipelines: Pipelines,
+    graphics_pipelines: Pipelines,
+    changes: Mutex<Vec<Change>>,
+    sleepers: Mutex<Vec<Sleeper>>,
+}
+
+impl<D: Device + Drop> Gpu<D> {
+    pub fn new(device: D) -> Result<Gpu<D>, DeviceError> {
+        for queue in [QueueKind::Graphics, QueueKind::AsyncCompute, QueueKind::Transfer] {
+            device.create_timeline(timeline_of(queue))?;
+        }
+        Ok(Gpu {
+            device,
+            buffers: Slots::new(CAPACITY),
+            textures: Slots::new(CAPACITY),
+            samplers: Slots::new(SAMPLERS),
+            storage_images: Slots::new(CAPACITY),
+            compute_pipelines: Pipelines::new(),
+            graphics_pipelines: Pipelines::new(),
+            changes: Mutex::new(Vec::new()),
+            sleepers: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn device(&self) -> &D {
+        &self.device
+    }
+
+    fn slots_of(&self, object: &Object) -> &Slots {
+        match object {
+            Object::Buffer(_) => &self.buffers,
+            Object::Texture(_) => &self.textures,
+            Object::Sampler(_) => &self.samplers,
+            Object::StorageImage(_) => &self.storage_images,
+            Object::ComputePipeline(_) => &self.compute_pipelines.slots,
+            Object::GraphicsPipeline(_) => &self.graphics_pipelines.slots,
+        }
+    }
+
+    pub fn create_buffer(&self, desc: &BufferDesc) -> Result<Handle<Buffer>, DeviceError> {
+        let slot = self.buffers.reserve()?;
+        let made = self.device.create_buffer(slot, desc);
+        let buffer = Handle::new(self.buffers.settle(slot, made)?);
+        self.changes.lock().push(Change::BufferCreated(buffer, *desc));
+        Ok(buffer)
+    }
+
+    pub fn create_texture(&self, desc: &TextureDesc) -> Result<Handle<Texture>, DeviceError> {
+        let slot = self.textures.reserve()?;
+        let made = self.device.create_texture(slot, desc);
+        let texture = Handle::new(self.textures.settle(slot, made)?);
+        self.changes.lock().push(Change::TextureCreated(texture, *desc));
+        Ok(texture)
+    }
+
+    pub fn create_sampler(&self, desc: &SamplerDesc) -> Result<Handle<Sampler>, DeviceError> {
+        let slot = self.samplers.reserve()?;
+        let made = self.device.create_sampler(slot, desc);
+        Ok(Handle::new(self.samplers.settle(slot, made)?))
+    }
+
+    /// Lets shaders write a mip of the texture, whose `storage` has to be set. Destroy it no later than the texture.
+    pub fn create_storage_image(
+        &self,
+        texture: Handle<Texture>,
+        mip: u32,
+    ) -> Result<Handle<StorageImage>, DeviceError> {
+        if !self.textures.is_live(texture.key) {
+            return Err(DeviceError::Refused);
+        }
+        let slot = self.storage_images.reserve()?;
+        self.device.write_storage_image(slot, texture.key.index, mip);
+        Ok(Handle::new(self.storage_images.settle(slot, Ok(()))?))
+    }
+
+    /// A slot for what a surface gives. The frame loop learns of its texture each time that one is acquired.
+    pub(crate) fn reserve_surface_texture(&self) -> Result<Handle<Texture>, DeviceError> {
+        let slot = self.textures.reserve()?;
+        Ok(Handle::new(self.textures.settle(slot, Ok(()))?))
+    }
+
+    /// Gives a handle at once, to use when `is_compute_ready`. `compile_compute` may then run on any thread.
+    pub fn declare_compute_pipeline(&self) -> Result<Handle<ComputePipeline>, DeviceError> {
+        Ok(Handle::new(self.compute_pipelines.declare()?))
+    }
+
+    pub fn compile_compute(&self, pipeline: Handle<ComputePipeline>, code: &[u32]) -> Result<(), DeviceError> {
+        self.device.create_compute_pipeline(pipeline.key.index, code)?;
+        self.compute_pipelines.set_ready(pipeline.key.index, true);
+        Ok(())
+    }
+
+    pub fn is_compute_ready(&self, pipeline: Handle<ComputePipeline>) -> bool {
+        self.compute_pipelines.is_ready(pipeline.key)
+    }
+
+    /// As `declare_compute_pipeline`.
+    pub fn declare_graphics_pipeline(&self) -> Result<Handle<GraphicsPipeline>, DeviceError> {
+        Ok(Handle::new(self.graphics_pipelines.declare()?))
+    }
+
+    pub fn compile_graphics(
+        &self,
+        pipeline: Handle<GraphicsPipeline>,
+        desc: &GraphicsPipelineDesc<'_>,
+    ) -> Result<(), DeviceError> {
+        self.device.create_graphics_pipeline(pipeline.key.index, desc)?;
+        self.graphics_pipelines.set_ready(pipeline.key.index, true);
+        Ok(())
+    }
+
+    pub fn is_graphics_ready(&self, pipeline: Handle<GraphicsPipeline>) -> bool {
+        self.graphics_pipelines.is_ready(pipeline.key)
+    }
+
+    /// Ends the handle, or gives false if it was stale. The GPU's frames that may use the object finish first. Later
+    /// frames mustn't use it, even by an index or an address that a shader finds in a buffer.
+    ///
+    /// Don't destroy a pipeline while it compiles.
+    pub fn destroy(&self, object: Object) -> bool {
+        let was_live = self.slots_of(&object).retire(object.key());
+        if was_live {
+            self.changes.lock().push(Change::Destroyed(object));
+        }
+        was_live
+    }
+
+    pub(crate) fn take_changes(&self) -> Vec<Change> {
+        mem::replace(&mut *self.changes.lock(), Vec::new())
+    }
+
+    /// The GPU has to be done with the object.
+    pub(crate) fn free(&self, object: Object) {
+        let slot = object.key().index;
+        match object {
+            Object::Buffer(_) => self.device.destroy_buffer(slot),
+            Object::Texture(_) => self.device.destroy_texture(slot),
+            Object::Sampler(_) => self.device.destroy_sampler(slot),
+            // Its view is the texture's.
+            Object::StorageImage(_) => {}
+            Object::ComputePipeline(_) => self.device.destroy_compute_pipeline(slot),
+            Object::GraphicsPipeline(_) => self.device.destroy_graphics_pipeline(slot),
+        }
+        self.slots_of(&object).recycle(slot);
+    }
+
+    pub(crate) fn wake_at(&self, value: u64, waker: Waker) {
+        self.sleepers.lock().push(Sleeper { value, waker });
+    }
+
+    /// Wakes the tasks whose value the transfer queue's timeline has reached.
+    pub(crate) fn wake_sleepers(&self) -> Result<(), DeviceError> {
+        let reached = self.device.reached(timeline_of(QueueKind::Transfer))?;
+        let sleepers = mem::replace(&mut *self.sleepers.lock(), Vec::new());
+        // A waker may run any code, so none is called under the lock.
+        for sleeper in sleepers {
+            if sleeper.value <= reached {
+                sleeper.waker.wake();
+            } else {
+                self.sleepers.lock().push(sleeper);
+            }
+        }
+        Ok(())
+    }
+}

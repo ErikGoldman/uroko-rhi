@@ -1,0 +1,141 @@
+//! The slots behind handles. A texture's slot is also its place in the bindless table.
+
+use std::vec::Vec;
+
+ghost { from native.List use get_elem?, set };
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Phase {
+    Free,
+    /// Taken, but its descriptor isn't written yet.
+    Reserved,
+    Live,
+    /// Destroyed, but the GPU may still use it.
+    Retired,
+    /// Out of generations, so it is never used again.
+    Exhausted,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Slot {
+    pub generation: u32,
+    pub phase: Phase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Key {
+    pub index: u32,
+    pub generation: u32,
+}
+
+#[derive(Drop)]
+pub struct SlotTable {
+    slots: Vec<Slot>,
+    free: Vec<u32>,
+    capacity: u32,
+    ghost free_are_free: { specs.FreeAreFree slots free },
+    ghost once: { specs.Distinct free },
+    ghost bounded: { length slots ≤ capacity },
+}
+
+impl SlotTable {
+    pub fn new(capacity: u32) -> SlotTable
+        ensures { result.slots ≡ [] }
+    {
+        SlotTable { slots: Vec::new(), free: Vec::new(), capacity }
+    }
+
+    pub fn is_live(&self, key: Key) -> bool
+        ensures { result ≡ true ↔ specs.IsLive self.now.slots key.index key.generation }
+    {
+        if key.index as usize >= self.slots.len() {
+            return false;
+        }
+        slot_at(&self.slots, key.index) == Slot { generation: key.generation, phase: Phase::Live }
+    }
+
+    pub fn is_in(&self, index: u32, phase: Phase) -> bool
+        ensures { result ≡ true → specs.phase_at self.now.slots index ≡ Some phase }
+    {
+        (index as usize) < self.slots.len() && slot_at(&self.slots, index).phase == phase
+    }
+
+    /// Takes a slot that nothing uses, or gives `None` if the table is full.
+    pub fn reserve(&mut self) -> Option<u32>
+        ensures full { result ≡ None → self.new.slots ≡ self.old.slots }
+        ensures taken { (index : ℕ) → result ≡ Some index → specs.Reserves self.old.slots index self.new.slots }
+    {
+        if let Some(index) = self.free.pop() {
+            move_to(&mut self.slots, index, Phase::Reserved);
+            return Some(index);
+        }
+        let index = self.slots.len();
+        if index >= self.capacity as usize {
+            return None;
+        }
+        self.slots.push(Slot { generation: 0, phase: Phase::Reserved });
+        Some(index as u32)
+    }
+
+    /// Hands out the slot's handle. Call it once the slot's descriptor is written.
+    pub fn publish(&mut self, index: u32) -> Key
+        requires { specs.phase_at self.old.slots index ≡ Some types.Reserved }
+        ensures key { (result.index ≡ index) × (specs.generation_at self.old.slots index ≡ Some result.generation) }
+        ensures moves { specs.Moves self.old.slots index types.Live self.new.slots }
+    {
+        let generation = move_to(&mut self.slots, index, Phase::Live);
+        Key { index, generation }
+    }
+
+    /// Ends the handle, or gives false if it was stale.
+    pub fn retire(&mut self, key: Key) -> bool
+        ensures live { result ≡ true ↔ specs.IsLive self.old.slots key.index key.generation }
+        ensures moves { result ≡ true → specs.Moves self.old.slots key.index types.Retired self.new.slots }
+        ensures stale { result ≡ false → self.new.slots ≡ self.old.slots }
+    {
+        if !self.is_live(key) {
+            return false;
+        }
+        move_to(&mut self.slots, key.index, Phase::Retired);
+        true
+    }
+
+    /// Frees a retired slot. Call it once the GPU is done with the slot.
+    pub fn recycle(&mut self, index: u32)
+        requires { specs.phase_at self.old.slots index ≡ Some types.Retired }
+        ensures { specs.Recycles self.old.slots index self.new.slots }
+    {
+        let generation = slot_at(&self.slots, index).generation;
+        if generation == u32::MAX {
+            move_to(&mut self.slots, index, Phase::Exhausted);
+            return;
+        }
+        set_slot(&mut self.slots, index, Slot { generation: generation + 1, phase: Phase::Free });
+        self.free.push(index);
+    }
+}
+
+/// Changes the slot's phase, and gives its generation.
+fn move_to(slots: &mut Vec<Slot>, index: u32, phase: Phase) -> u32
+    requires { index < length slots.old }
+    ensures generation { specs.generation_at slots.old index ≡ Some result }
+    ensures set { slots.new ≡ set slots.old index (record { generation = result; phase = phase }) }
+{
+    let generation = slot_at(slots, index).generation;
+    set_slot(slots, index, Slot { generation, phase });
+    generation
+}
+
+fn slot_at(slots: &Vec<Slot>, index: u32) -> Slot
+    requires { index < length slots.now }
+    ensures { get_elem? slots.now index ≡ Some result }
+{
+    slots[index as usize]
+}
+
+fn set_slot(slots: &mut Vec<Slot>, index: u32, slot: Slot)
+    requires { index < length slots.old }
+    ensures { slots.new ≡ set slots.old index slot }
+{
+    slots[index as usize] = slot;
+}

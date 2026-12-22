@@ -1,0 +1,96 @@
+-- H1: a handle that has been destroyed never finds a live slot again, whatever happens to the table.
+
+from RattleGenerated.Prelude use List, None, Some, inl, inr, refl, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.rhi.specs use
+    IsLive, Moves, OthersKept, Recycles, Reserves, generation_at, generation_of, phase_at, phase_of
+from Rattle.rhi.types use Exhausted, Free, Live, Reserved, Retired, slots-Phase as Phase, slots-Slot as Slot
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub HasEnded : Phase → Type 0
+HasEnded phase = (phase ≡ Retired) ⊎ (phase ≡ Exhausted)
+
+-- The slot has moved on to a later generation, or has ended this one.
+abbrev pub Stale : List Slot → (index generation : ℕ) → Type 0
+Stale slots index generation = (now : ℕ) × (generation_at slots index ≡ Some now)
+    × ((generation < now) ⊎ ((generation ≡ now) × (phase : Phase) × (phase_at slots index ≡ Some phase) × HasEnded phase))
+
+pub stale_is_not_live : (slots : List Slot) (index generation : ℕ) → Stale slots index generation
+    → ¬ IsLive slots index generation
+stale_is_not_live slots index generation (now, at, why) live =
+    let same : generation ≡ now = grind only (sym (ap generation_of live) ∙ at) in
+    elim why [
+      | inl later ↦ omega only (later, same)
+      | inr (_, _, is, ended) ↦ elim ended [
+        | inl retired ↦ grind only (sym (ap phase_of live) ∙ is, retired)
+        | inr exhausted ↦ grind only (sym (ap phase_of live) ∙ is, exhausted)
+      ]
+    ]
+
+elsewhere : {old new : List Slot} (index changed generation : ℕ) → index ≢ changed → OthersKept old changed new
+    → Stale old index generation → Stale new index generation
+elsewhere index _ _ apart kept (now, at, why) =
+    let same = kept index apart in
+    (now, ap generation_of same ∙ at, elim why [
+      | inl later ↦ inl later
+      | inr (is_now, phase, is, ended) ↦ inr (is_now, phase, ap phase_of same ∙ is, ended)
+    ])
+
+pub retiring_makes_stale : (old new : List Slot) (index generation : ℕ) → IsLive old index generation
+    → Moves old index Retired new → Stale new index generation
+retiring_makes_stale _ _ _ generation live (phase, kept, _) =
+    (generation, kept ∙ ap generation_of live, inr (refl, Retired, phase, inl refl))
+
+-- `publish` and `retire`, which start from a phase that isn't an ended one.
+pub stale_after_moving : (old new : List Slot) (index changed generation : ℕ) (from to : Phase)
+    → phase_at old changed ≡ Some from → ¬ HasEnded from
+    → Moves old changed to new → Stale old index generation → Stale new index generation
+stale_after_moving old new index changed generation from to had ongoing (_, kept, others) stale =
+    elim (same_or_not index changed) [
+      | inr apart ↦ elsewhere index changed generation apart others stale
+      | inl same ↦
+          let (now, at, why) = subst (λ it. Stale old it generation) same stale in
+          let made : Stale new changed generation = (now, kept ∙ at, elim why [
+            | inl later ↦ inl later
+            | inr (_, _, is, ended) ↦
+                absurd (ongoing (subst HasEnded (let one : _ ≡ from = grind only (sym is ∙ had) in one) ended))
+          ]) in
+          subst (λ it. Stale new it generation) (sym same) made
+    ]
+
+pub stale_after_reserving : (old new : List Slot) (index changed generation : ℕ) → Reserves old changed new
+    → Stale old index generation → Stale new index generation
+stale_after_reserving old new index changed generation (inl (free, moves)) stale =
+    stale_after_moving old new index changed generation Free Reserved free
+      (λ ended. elim ended [ inl is ↦ grind only is | inr is ↦ grind only is ]) moves stale
+stale_after_reserving old new index changed generation (inr (absent, _, others)) stale =
+    elim (same_or_not index changed) [
+      | inr apart ↦ elsewhere index changed generation apart others stale
+      | inl same ↦
+          let (_, at, _) = subst (λ it. Stale old it generation) same stale in
+          absurd (grind only (sym (ap generation_of absent) ∙ at))
+    ]
+
+pub stale_after_recycling : (old new : List Slot) (index changed generation : ℕ) → Recycles old changed new
+    → Stale old index generation → Stale new index generation
+stale_after_recycling old new index changed generation (how, others) stale =
+    elim (same_or_not index changed) [
+      | inr apart ↦ elsewhere index changed generation apart others stale
+      | inl same ↦
+          let (now, at, why) = subst (λ it. Stale old it generation) same stale in
+          let reached : (generation < now) ⊎ (generation ≡ now) =
+            elim why [ inl later ↦ inl later | inr here ↦ inr here.0 ] in
+          let made : Stale new changed generation = elim how [
+            | inl (last, was, next) ↦
+                let is : last ≡ now = grind only (sym was ∙ at) in
+                (last + 1, ap generation_of next, inl (elim reached [
+                  | inl later ↦ omega only (later, is)
+                  | inr here ↦ omega only (here, is)
+                ]))
+            | inr (exhausted, kept) ↦ (now, kept ∙ at, elim reached [
+                | inl later ↦ inl later
+                | inr here ↦ inr (here, Exhausted, exhausted, inr refl)
+              ])
+          ] in
+          subst (λ it. Stale new it generation) (sym same) made
+    ]

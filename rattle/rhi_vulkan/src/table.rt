@@ -1,0 +1,51 @@
+//! Vulkan's objects by slot. Each slot has its own lock, so that recording on many threads doesn't contend.
+
+use std::sync::RwLock;
+use std::vec::Vec;
+
+#[derive(Drop)]
+pub struct Table<T> {
+    slots: Vec<RwLock<Option<T>>>,
+}
+
+impl<T: Clone + Drop> Table<T> {
+    pub fn new(capacity: u32) -> Table<T> {
+        let mut slots = Vec::new();
+        for _slot in 0..capacity {
+            slots.push(RwLock::new(None));
+        }
+        Table { slots }
+    }
+
+    fn slot(&self, slot: u32) -> &RwLock<Option<T>> {
+        match self.slots.get(slot as usize) {
+            Some(slot) => slot,
+            None => panic!("this slot is past the table's capacity"),
+        }
+    }
+
+    pub fn set(&self, slot: u32, object: T) {
+        *self.slot(slot).write() = Some(object);
+    }
+
+    pub fn get(&self, slot: u32) -> T {
+        match self.slot(slot).read().as_ref() {
+            Some(object) => object.clone(),
+            None => panic!("this slot has no object"),
+        }
+    }
+
+    pub fn take(&self, slot: u32) -> Option<T> {
+        self.slot(slot).write().take()
+    }
+
+    pub fn take_all(&self) -> Vec<T> {
+        let mut all = Vec::new();
+        for slot in &self.slots {
+            if let Some(object) = slot.write().take() {
+                all.push(object);
+            }
+        }
+        all
+    }
+}

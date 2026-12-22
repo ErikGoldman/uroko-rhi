@@ -1,0 +1,247 @@
+#![targets("x86_64-linux")]
+
+//! A backend with no GPU, which checks each submission against the synchronization model.
+
+mod list;
+#[cfg(test)]
+mod tests;
+
+use std::sync::Mutex;
+use std::vec::Vec;
+
+use rhi::backend::{
+    Backend, Device, DeviceError, GraphicsPipelineDesc, NativeWindow, QueueKind, Submission, SurfaceError,
+};
+use rhi::resource::{BufferDesc, Format, SamplerDesc, TextureDesc};
+use rhi_model::{access, stage, Access, Checker, Command, Queue, Range, Violation};
+
+pub use list::NullList;
+
+pub struct Null;
+
+impl Backend for Null {
+    type Device = NullDevice;
+
+    fn open() -> Result<NullDevice, DeviceError> {
+        Ok(NullDevice {
+            state: Mutex::new(State { checker: Checker::new(), violations: Vec::new(), reached: Vec::new(), next_surface_error: None }),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Timeline {
+    id: u32,
+    value: u64,
+}
+
+#[derive(Drop)]
+struct State {
+    checker: Checker,
+    violations: Vec<Violation>,
+    /// Submissions finish at once, so this is what has been signalled.
+    reached: Vec<Timeline>,
+    next_surface_error: Option<SurfaceError>,
+}
+
+impl State {
+    fn run(&mut self, command: &Command) {
+        if let Err(violation) = self.checker.run(command) {
+            self.violations.push(violation);
+        }
+    }
+
+    fn signal(&mut self, id: u32, value: u64) {
+        for timeline in &mut self.reached {
+            if timeline.id == id {
+                timeline.value = value;
+                return;
+            }
+        }
+        self.reached.push(Timeline { id, value });
+    }
+
+    fn value(&self, id: u32) -> u64 {
+        for timeline in &self.reached {
+            if timeline.id == id {
+                return timeline.value;
+            }
+        }
+        0
+    }
+
+    fn host_access(&mut self, slot: u32, access: u32) {
+        let range =
+            Range { resource: rhi_semantics::buffer_id(slot), first_mip: 0, mips: 1, first_layer: 0, layers: 1 };
+        self.run(&Command::Access(Access { queue: Queue::Host, stages: stage::HOST, access, range, layout: None }));
+    }
+}
+
+#[derive(Drop)]
+pub struct NullDevice {
+    state: Mutex<State>,
+}
+
+impl NullDevice {
+    /// Every hazard so far, in the order that they were found.
+    pub fn violations(&self) -> Vec<Violation> {
+        self.state.lock().violations.clone()
+    }
+
+    /// Makes the next `acquire` or `present` fail.
+    pub fn fail_surface(&self, error: SurfaceError) {
+        self.state.lock().next_surface_error = Some(error);
+    }
+
+    fn surface_result(&self) -> Result<(), SurfaceError> {
+        match self.state.lock().next_surface_error.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct NullPool {
+    queue: Queue,
+}
+
+#[derive(Drop)]
+pub struct NullSurface {
+    width: u32,
+    height: u32,
+}
+
+impl Device for NullDevice {
+    type List = NullList;
+    type Surface = NullSurface;
+    type Pool = NullPool;
+
+    fn create_buffer(&self, slot: u32, _desc: &BufferDesc) -> Result<(), DeviceError> {
+        self.state.lock().checker.create(rhi_semantics::buffer_id(slot), 1, 1);
+        Ok(())
+    }
+
+    fn create_texture(&self, slot: u32, desc: &TextureDesc) -> Result<(), DeviceError> {
+        self.state.lock().checker.create(rhi_semantics::texture_id(slot), desc.mips, desc.layers);
+        Ok(())
+    }
+
+    fn destroy_buffer(&self, slot: u32) {
+        self.state.lock().checker.destroy(rhi_semantics::buffer_id(slot));
+    }
+
+    fn destroy_texture(&self, slot: u32) {
+        self.state.lock().checker.destroy(rhi_semantics::texture_id(slot));
+    }
+
+    fn create_sampler(&self, _slot: u32, _desc: &SamplerDesc) -> Result<(), DeviceError> {
+        Ok(())
+    }
+
+    fn destroy_sampler(&self, _slot: u32) {}
+
+    fn write_storage_image(&self, _slot: u32, _texture: u32, _mip: u32) {}
+
+    fn create_compute_pipeline(&self, _slot: u32, _code: &[u32]) -> Result<(), DeviceError> {
+        Ok(())
+    }
+
+    fn create_graphics_pipeline(&self, _slot: u32, _desc: &GraphicsPipelineDesc<'_>) -> Result<(), DeviceError> {
+        Ok(())
+    }
+
+    fn destroy_compute_pipeline(&self, _slot: u32) {}
+
+    fn destroy_graphics_pipeline(&self, _slot: u32) {}
+
+    fn create_timeline(&self, _slot: u32) -> Result<(), DeviceError> {
+        Ok(())
+    }
+
+    fn write_buffer(&self, slot: u32, _offset: u64, _bytes: &[u8]) -> Result<(), DeviceError> {
+        self.state.lock().host_access(slot, access::HOST_WRITE);
+        Ok(())
+    }
+
+    /// Gives zeros, as nothing ever runs.
+    fn read_buffer(&self, slot: u32, _offset: u64, bytes: &mut [u8]) -> Result<(), DeviceError> {
+        self.state.lock().host_access(slot, access::HOST_READ);
+        bytes.fill(0);
+        Ok(())
+    }
+
+    fn buffer_address(&self, _slot: u32) -> u64 {
+        0
+    }
+
+    fn create_pool(&self, queue: QueueKind) -> Result<NullPool, DeviceError> {
+        Ok(NullPool { queue: rhi_semantics::queue(queue) })
+    }
+
+    fn reset_pool(&self, _pool: &mut NullPool) -> Result<(), DeviceError> {
+        Ok(())
+    }
+
+    fn begin_list(&self, pool: &mut NullPool) -> Result<NullList, DeviceError> {
+        Ok(NullList::new(pool.queue))
+    }
+
+    fn submit(&self, queue: QueueKind, submission: Submission<NullList>) -> Result<(), DeviceError> {
+        let queue = rhi_semantics::queue(queue);
+        let mut state = self.state.lock();
+        state.run(&Command::Submit { queue });
+        for wait in &submission.waits {
+            let stages = rhi_semantics::wait_stages(wait.scope);
+            state.run(&Command::Wait { queue, timeline: wait.timeline, value: wait.value, stages });
+        }
+        for list in &submission.lists {
+            for command in list.commands() {
+                state.run(command);
+            }
+        }
+        for signal in &submission.signals {
+            state.run(&Command::Signal { queue, timeline: signal.timeline, value: signal.value });
+            state.signal(signal.timeline, signal.value);
+        }
+        Ok(())
+    }
+
+    fn create_surface(&self, _window: NativeWindow, width: u32, height: u32) -> Result<NullSurface, SurfaceError> {
+        Ok(NullSurface { width, height })
+    }
+
+    fn resize_surface(&self, surface: &mut NullSurface, width: u32, height: u32) -> Result<(), SurfaceError> {
+        surface.width = width;
+        surface.height = height;
+        Ok(())
+    }
+
+    fn surface_desc(&self, surface: &NullSurface) -> TextureDesc {
+        let format = Format::Bgra8Unorm;
+        TextureDesc { width: surface.width, height: surface.height, mips: 1, layers: 1, format, storage: false }
+    }
+
+    /// The presentation engine is outside of the model, so the texture starts anew.
+    fn acquire(&self, _surface: &mut NullSurface, slot: u32) -> Result<(), SurfaceError> {
+        self.surface_result()?;
+        let id = rhi_semantics::texture_id(slot);
+        let mut state = self.state.lock();
+        state.checker.destroy(id);
+        state.checker.create(id, 1, 1);
+        Ok(())
+    }
+
+    fn present(&self, _surface: &mut NullSurface) -> Result<(), SurfaceError> {
+        self.surface_result()
+    }
+
+    fn reached(&self, timeline: u32) -> Result<u64, DeviceError> {
+        Ok(self.state.lock().value(timeline))
+    }
+
+    fn wait(&self, timeline: u32, value: u64) -> Result<(), DeviceError> {
+        self.state.lock().run(&Command::HostWait { timeline, value });
+        Ok(())
+    }
+}

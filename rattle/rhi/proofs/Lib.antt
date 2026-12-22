@@ -1,0 +1,17 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, [], length, refl, ℕ, ◌++◌, ◌≡◌, ◌∷◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from std.List use append-nil, append_assoc
+
+pub mod Slots
+pub mod Stale
+pub mod Ring
+pub mod Passing
+pub mod SlotTable
+pub from Passing use *
+pub from SlotTable use *
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc)

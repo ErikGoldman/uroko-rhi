@@ -1,0 +1,104 @@
+//! Resources and the handles that name them.
+
+use std::marker::PhantomData;
+
+use crate::slots::Key;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Buffer;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Texture;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Sampler;
+
+/// A mip of a texture that shaders may write. Its index is a place in the table of storage images.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StorageImage;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GraphicsPipeline;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ComputePipeline;
+
+/// Names a resource of one kind. Its key's index is also a texture's place in the bindless table.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Handle<T> {
+    pub key: Key,
+    kind: PhantomData<T>,
+}
+
+impl<T> Handle<T> {
+    pub fn new(key: Key) -> Handle<T> {
+        Handle { key, kind: PhantomData }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BufferDesc {
+    pub size: u64,
+    /// Whether the CPU can write it, or read it back.
+    pub host_visible: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Format {
+    Rgba8Unorm,
+    Bgra8Unorm,
+    Rgba16Float,
+    Depth32Float,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TextureDesc {
+    pub width: u32,
+    pub height: u32,
+    pub mips: u32,
+    pub layers: u32,
+    pub format: Format,
+    /// Whether it may have storage images.
+    pub storage: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Filter {
+    Nearest,
+    Linear,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AddressMode {
+    Repeat,
+    ClampToEdge,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SamplerDesc {
+    pub filter: Filter,
+    pub address: AddressMode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BufferRange {
+    pub buffer: Handle<Buffer>,
+    pub offset: u64,
+    pub size: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TextureRange {
+    pub texture: Handle<Texture>,
+    pub first_mip: u32,
+    pub mips: u32,
+    pub first_layer: u32,
+    pub layers: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ResourceRange {
+    /// Synchronization treats a buffer as a whole.
+    Buffer(Handle<Buffer>),
+    Texture(TextureRange),
+}

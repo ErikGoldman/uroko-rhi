@@ -1,0 +1,155 @@
+-- Lemmas on masks and queues, which cite no goal.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, bit_and, bit_or, eqb, false, inl, inr, not, refl, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from Rattle.rhi_model.specs.Ordering use Has
+from Rattle.rhi_model.specs.State use added, contains, is_host, meets, on, same_queue
+from Rattle.rhi_model.types use
+    AsyncCompute, Graphics, Host, Transfer, stream-Queue as Queue, subresource-Scope as Scope
+from native.Bits use
+    eq_of_test_bit-eq, lt-two-pow_self, test_bit, test_bit-bit_and, test_bit-bit_or, test_bit-suc, test_bit-zero, zero-test_bit
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub both : {a b : Bool} → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both {a = true} {b = true} _ = (refl, refl)
+both {a = true} {b = false} is = (refl, is)
+both {a = false} is = (is, absurd (grind only is))
+
+pub either : {a b : Bool} → (a || b) ≡ true → (a ≡ true) ⊎ (b ≡ true)
+either {a = true} _ = inl refl
+either {a = false} is = inr is
+
+pub same_queue_is : (one other : Queue) → same_queue one other ≡ true → one ≡ other
+same_queue_is Graphics Graphics _ = refl
+same_queue_is AsyncCompute AsyncCompute _ = refl
+same_queue_is Transfer Transfer _ = refl
+same_queue_is Host Host _ = refl
+same_queue_is one other is = grind (is)
+
+pub contains_has : (mask bits bit : ℕ) → contains mask bits ≡ true → Has bits bit → Has mask bit
+contains_has mask bits bit is has =
+    let same : bit_and mask bits ≡ bits = grind only is in
+    let split : (test_bit mask bit && test_bit bits bit) ≡ true =
+      sym (test_bit-bit_and mask bits bit) ∙ ap (λ it. test_bit it bit) same ∙ has in
+    (both split).0
+
+some_bit_below : (most mask : ℕ) → mask < 2 ^ most → mask ≢ 0 → (bit : ℕ) × Has mask bit
+some_bit_below zero mask below some = absurd (some (omega only below))
+some_bit_below (suc most) mask below some =
+    let cases : (mask % 2 ≡ 1) ⊎ (mask % 2 ≡ 0) = omega in
+    elim cases [
+      | inl odd ↦ (0, test_bit-zero mask ∙ ap (λ it. eqb it 1) odd)
+      | inr even ↦
+          let halved : 2 ^ suc most ≡ 2 ^ most * 2 = grind in
+          let (bit, has) = some_bit_below most (mask / 2) (omega only (below, halved))
+            (λ none. some (omega only (none, even))) in
+          (suc bit, test_bit-suc mask bit ∙ has)
+    ]
+
+pub some_bit : (mask : ℕ) → mask ≢ 0 → (bit : ℕ) × Has mask bit
+some_bit mask some = some_bit_below mask mask (lt-two-pow_self mask) some
+
+pub not_zero : (mask : ℕ) → not (eqb mask 0) ≡ true → mask ≢ 0
+not_zero mask is none = grind only (is, none)
+
+pub meets_has : (mask bits : ℕ) → meets mask bits ≡ true → (bit : ℕ) × Has mask bit × Has bits bit
+meets_has mask bits is =
+    let (bit, has) = some_bit (bit_and mask bits) (not_zero (bit_and mask bits) is) in
+    let (in_mask, in_bits) = both (sym (test_bit-bit_and mask bits bit) ∙ has) in
+    (bit, in_mask, in_bits)
+
+pub has_none : (bit : ℕ) → ¬ Has 0 bit
+has_none bit has = grind only (has, zero-test_bit bit)
+
+pub has_or : (one other bit : ℕ) → Has (bit_or one other) bit → Has one bit ⊎ Has other bit
+has_or one other bit has = either (sym (test_bit-bit_or one other bit) ∙ has)
+
+pub or_left : (one other bit : ℕ) → Has one bit → Has (bit_or one other) bit
+or_left one other bit has = test_bit-bit_or one other bit ∙ ap (λ it. it || test_bit other bit) has
+
+pub or_right : (one other bit : ℕ) → Has other bit → Has (bit_or one other) bit
+or_right one other bit has = grind only (test_bit-bit_or one other bit, has)
+
+-- What a scope has once more stages of a queue are added.
+pub in_added : (scope : Scope) (to queue : Queue) (stages stage : ℕ) → Has (on (added scope to stages) queue) stage
+    → Has (on scope queue) stage ⊎ ((queue ≡ to) × Has stages stage)
+in_added scope Graphics Graphics stages stage has =
+    elim (has_or scope.graphics stages stage has) [ inl old ↦ inl old | inr new ↦ inr (refl, new) ]
+in_added scope AsyncCompute AsyncCompute stages stage has =
+    elim (has_or scope.compute stages stage has) [ inl old ↦ inl old | inr new ↦ inr (refl, new) ]
+in_added scope Transfer Transfer stages stage has =
+    elim (has_or scope.transfer stages stage has) [ inl old ↦ inl old | inr new ↦ inr (refl, new) ]
+in_added scope Host Host stages stage has =
+    elim (has_or scope.host stages stage has) [ inl old ↦ inl old | inr new ↦ inr (refl, new) ]
+in_added _ Graphics AsyncCompute _ _ has = inl has
+in_added _ Graphics Transfer _ _ has = inl has
+in_added _ Graphics Host _ _ has = inl has
+in_added _ AsyncCompute Graphics _ _ has = inl has
+in_added _ AsyncCompute Transfer _ _ has = inl has
+in_added _ AsyncCompute Host _ _ has = inl has
+in_added _ Transfer Graphics _ _ has = inl has
+in_added _ Transfer AsyncCompute _ _ has = inl has
+in_added _ Transfer Host _ _ has = inl has
+in_added _ Host Graphics _ _ has = inl has
+in_added _ Host AsyncCompute _ _ has = inl has
+in_added _ Host Transfer _ _ has = inl has
+
+pub still_on : (scope : Scope) (to queue : Queue) (stages stage : ℕ) → Has (on scope queue) stage
+    → Has (on (added scope to stages) queue) stage
+still_on scope Graphics Graphics stages stage has = or_left scope.graphics stages stage has
+still_on scope AsyncCompute AsyncCompute stages stage has = or_left scope.compute stages stage has
+still_on scope Transfer Transfer stages stage has = or_left scope.transfer stages stage has
+still_on scope Host Host stages stage has = or_left scope.host stages stage has
+still_on _ Graphics AsyncCompute _ _ has = has
+still_on _ Graphics Transfer _ _ has = has
+still_on _ Graphics Host _ _ has = has
+still_on _ AsyncCompute Graphics _ _ has = has
+still_on _ AsyncCompute Transfer _ _ has = has
+still_on _ AsyncCompute Host _ _ has = has
+still_on _ Transfer Graphics _ _ has = has
+still_on _ Transfer AsyncCompute _ _ has = has
+still_on _ Transfer Host _ _ has = has
+still_on _ Host Graphics _ _ has = has
+still_on _ Host AsyncCompute _ _ has = has
+still_on _ Host Transfer _ _ has = has
+
+pub now_on : (scope : Scope) (queue : Queue) (stages stage : ℕ) → Has stages stage
+    → Has (on (added scope queue stages) queue) stage
+now_on scope Graphics stages stage has = or_right scope.graphics stages stage has
+now_on scope AsyncCompute stages stage has = or_right scope.compute stages stage has
+now_on scope Transfer stages stage has = or_right scope.transfer stages stage has
+now_on scope Host stages stage has = or_right scope.host stages stage has
+
+pub meets_if : (mask bits bit : ℕ) → Has mask bit → Has bits bit → meets mask bits ≡ true
+meets_if mask bits bit in_mask in_bits = go (eqb (bit_and mask bits) 0) refl
+  where
+    go : (b : Bool) → eqb (bit_and mask bits) 0 ≡ b → not b ≡ true
+    go false _ = refl
+    go true is = absurd (has_none bit
+      (subst (λ it. Has it bit) (let none : bit_and mask bits ≡ 0 = grind only is in none)
+        (test_bit-bit_and mask bits bit ∙ grind only (in_mask, in_bits))))
+
+pub has_and : (one other bit : ℕ) → Has one bit → Has other bit → Has (bit_and one other) bit
+has_and one other bit in_one in_other = test_bit-bit_and one other bit ∙ grind only (in_one, in_other)
+
+pub contains_if : (mask bits : ℕ) → ((bit : ℕ) → Has bits bit → Has mask bit) → contains mask bits ≡ true
+contains_if mask bits all =
+    let same : bit_and mask bits ≡ bits = eq_of_test_bit-eq (bit_and mask bits) bits
+      λ bit. test_bit-bit_and mask bits bit ∙ one (test_bit bits bit) refl in
+    grind only same
+  where
+    one : {bit : ℕ} → (b : Bool) → test_bit bits bit ≡ b → (test_bit mask bit && test_bit bits bit) ≡ test_bit bits bit
+    one {bit} true has = grind only (all bit has, has)
+    one {bit} false none = grind only none
+
+pub contains_trans : (large middle small : ℕ) → contains large middle ≡ true → contains middle small ≡ true
+    → contains large small ≡ true
+contains_trans large middle small outer inner = contains_if large small
+    λ bit has. contains_has large middle bit outer (contains_has middle small bit inner has)
+
+pub same_queue_refl : (queue : Queue) → same_queue queue queue ≡ true
+same_queue_refl Graphics = refl
+same_queue_refl AsyncCompute = refl
+same_queue_refl Transfer = refl
+same_queue_refl Host = refl

@@ -1,0 +1,6 @@
+#![targets("x86_64-linux")]
+
+//! Runs planned frames on the null backend, which checks them against the synchronization model.
+
+#[cfg(test)]
+mod tests;

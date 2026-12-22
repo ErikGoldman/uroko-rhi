@@ -1,0 +1,17 @@
+#![targets("x86_64-linux")]
+
+//! Orders a frame's passes on the queues, and plans the barriers and waits between them.
+
+mod execute;
+mod frames;
+mod gpu;
+mod planner;
+mod surface;
+mod uploads;
+
+pub use execute::{execute, Recorder};
+pub use frames::{FrameError, Frames};
+pub use gpu::{Gpu, Object};
+pub use planner::{Batch, Pass, Plan, PlanError, PlannedPass, Planner, Signalled, timeline_of};
+pub use surface::Surface;
+pub use uploads::{UploadDone, UploadError, UploadTicket};

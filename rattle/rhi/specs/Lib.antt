@@ -1,0 +1,72 @@
+-- What the slots behind handles and the deletion queue promise.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, leb, length, true, ℕ, ◌&&◌, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌≤◌, ◌⊎◌
+from Rattle.rhi.types use
+    Exhausted, Free, Live, Reserved, Retired, deletion-Deletion as Deletion, slots-Phase as Phase, slots-Slot as Slot
+from native.List use get_elem?
+
+pub mod Ring
+pub from Ring use *
+
+abbrev pub phase_of : Option Slot → Option Phase
+phase_of None = None
+phase_of (Some slot) = Some slot.phase
+
+abbrev pub generation_of : Option Slot → Option ℕ
+generation_of None = None
+generation_of (Some slot) = Some slot.generation
+
+abbrev pub phase_at : List Slot → ℕ → Option Phase
+phase_at slots index = phase_of (get_elem? slots index)
+
+abbrev pub generation_at : List Slot → ℕ → Option ℕ
+generation_at slots index = generation_of (get_elem? slots index)
+
+abbrev pub IsLive : List Slot → (index generation : ℕ) → Type 0
+IsLive slots index generation = get_elem? slots index ≡ Some (record { generation = generation; phase = Live })
+
+abbrev pub OthersKept : (old : List Slot) → ℕ → (new : List Slot) → Type 0
+OthersKept old index new = (other : ℕ) → other ≢ index → get_elem? new other ≡ get_elem? old other
+
+-- The slot changes phase and keeps its generation.
+abbrev pub Moves : (old : List Slot) → ℕ → Phase → (new : List Slot) → Type 0
+Moves old index phase new =
+    (phase_at new index ≡ Some phase) × (generation_at new index ≡ generation_at old index) × OthersKept old index new
+
+-- The slot was free, or is a new one at the end.
+abbrev pub Reserves : (old : List Slot) → ℕ → (new : List Slot) → Type 0
+Reserves old index new =
+    ((phase_at old index ≡ Some Free) × Moves old index Reserved new)
+      ⊎ ((get_elem? old index ≡ None) × (get_elem? new index ≡ Some (record { generation = 0; phase = Reserved }))
+          × OthersKept old index new)
+
+-- The slot is free at the next generation, or is never used again.
+abbrev pub Recycles : (old : List Slot) → ℕ → (new : List Slot) → Type 0
+Recycles old index new =
+    (((generation : ℕ) × (generation_at old index ≡ Some generation)
+        × (get_elem? new index ≡ Some (record { generation = generation + 1; phase = Free })))
+      ⊎ (phase_at new index ≡ Some Exhausted) × (generation_at new index ≡ generation_at old index))
+    × OthersKept old index new
+
+abbrev pub FreeAreFree : List Slot → List ℕ → Type 0
+FreeAreFree slots free = (place index : ℕ) → get_elem? free place ≡ Some index → phase_at slots index ≡ Some Free
+
+abbrev pub Distinct : List ℕ → Type 0
+Distinct list = (i j x : ℕ) → get_elem? list i ≡ Some x → get_elem? list j ≡ Some x → i ≡ j
+
+abbrev pub has_passed : (until reached : List ℕ) → Bool
+has_passed [] _ = true
+has_passed (_ ∷ _) [] = false
+has_passed (value ∷ until) (now ∷ reached) = leb value now && has_passed until reached
+
+abbrev pub ready : {T : Type 0} → (reached : List ℕ) → List (Deletion T) → List T
+ready _ [] = []
+ready reached (first ∷ rest) =
+    cond (has_passed first.until reached) (first.item ∷ ready reached rest) (ready reached rest)
+
+abbrev pub waiting : {T : Type 0} → (reached : List ℕ) → List (Deletion T) → List (Deletion T)
+waiting _ [] = []
+waiting reached (first ∷ rest) =
+    cond (has_passed first.until reached) (waiting reached rest) (first ∷ waiting reached rest)

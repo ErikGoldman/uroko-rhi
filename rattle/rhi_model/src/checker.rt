@@ -1,0 +1,147 @@
+//! Checks a command stream, however long, against the state that it has left so far.
+
+use crate::stream::{Command, Range, Subresource};
+use crate::subresource::State;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Problem {
+    /// No memory dependency on the last write.
+    UnorderedAfterWrite,
+    /// A write with no execution dependency on an earlier read.
+    UnorderedAfterRead,
+    /// An access has to name a stage and a kind of access, and the CPU's have the host stage.
+    Malformed,
+    WrongLayout,
+    UndefinedContents,
+    UnknownResource,
+    /// A wait for a value that nothing before it signals, which could deadlock.
+    WaitBeforeSignal,
+    /// A timeline's values have to increase.
+    SignalNotIncreasing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Violation {
+    pub problem: Problem,
+    /// Where the problem is, unless it is of a timeline or of a resource that doesn't exist.
+    pub at: Option<Subresource>,
+}
+
+#[derive(Clone, Copy)]
+struct Timeline {
+    id: u32,
+    signalled: u64,
+}
+
+#[derive(Drop)]
+pub struct Checker {
+    subresources: Vec<State>,
+    timelines: Vec<Timeline>,
+}
+
+impl Checker {
+    pub fn new() -> Checker {
+        Checker { subresources: Vec::new(), timelines: Vec::new() }
+    }
+
+    /// Starts tracking an image, or a buffer, which has one mip and one layer.
+    pub fn create(&mut self, resource: u64, mips: u32, layers: u32) {
+        for mip in 0..mips {
+            for layer in 0..layers {
+                self.subresources.push(State::new(Subresource { resource, mip, layer }));
+            }
+        }
+    }
+
+    pub fn destroy(&mut self, resource: u64) {
+        self.subresources.retain(|state| state.at.resource != resource);
+    }
+
+    /// Gives the first problem. After one, later results say little.
+    pub fn run(&mut self, command: &Command) -> Result<(), Violation>
+        ensures {
+            result ≡ Ok tt → specs.run_each [] self.old.subresources command.now ≡ Some self.new.subresources
+        }
+    {
+        if let Err(problem) = self.check_command(command) {
+            return Err(Violation { problem, at: None });
+        }
+        let states = std::mem::replace(&mut self.subresources, Vec::new());
+        let (after, violation) = run_each(states, command);
+        self.subresources = after;
+        match violation {
+            Some(violation) => Err(violation),
+            None => Ok(()),
+        }
+    }
+
+    /// What doesn't depend on any one subresource.
+    fn check_command(&mut self, command: &Command) -> Result<(), Problem>
+        ensures { self.new.subresources ≡ self.old.subresources }
+    {
+        match command {
+            Command::Access(access) => self.check_known(&access.range),
+            Command::Barrier(barrier) => self.check_known(&barrier.range),
+            Command::Submit { .. } => Ok(()),
+            Command::Signal { timeline, value, .. } => self.signal(*timeline, *value),
+            Command::Wait { timeline, value, .. } => self.check_signalled(*timeline, *value),
+            Command::HostWait { timeline, value } => self.check_signalled(*timeline, *value),
+        }
+    }
+
+    fn check_known(&self, range: &Range) -> Result<(), Problem> {
+        for state in &self.subresources {
+            if range.covers(state.at) {
+                return Ok(());
+            }
+        }
+        Err(Problem::UnknownResource)
+    }
+
+    fn signal(&mut self, timeline: u32, value: u64) -> Result<(), Problem>
+        ensures { self.new.subresources ≡ self.old.subresources }
+    {
+        for known in &mut self.timelines {
+            if known.id == timeline {
+                if value <= known.signalled {
+                    return Err(Problem::SignalNotIncreasing);
+                }
+                known.signalled = value;
+                return Ok(());
+            }
+        }
+        self.timelines.push(Timeline { id: timeline, signalled: value });
+        Ok(())
+    }
+
+    /// A timeline starts at 0.
+    fn check_signalled(&self, timeline: u32, value: u64) -> Result<(), Problem> {
+        if value == 0 {
+            return Ok(());
+        }
+        for known in &self.timelines {
+            if known.id == timeline && value <= known.signalled {
+                return Ok(());
+            }
+        }
+        Err(Problem::WaitBeforeSignal)
+    }
+}
+
+/// Runs the command on every subresource, and gives the first problem.
+fn run_each(states: Vec<State>, command: &Command) -> (Vec<State>, Option<Violation>)
+    ensures { result.1 ≡ None → specs.run_each [] states command.now ≡ Some result.0 }
+{
+    let mut after = Vec::new();
+    let mut violation = None;
+    for state in states {
+        let mut state = state;
+        if let Err(problem) = state.run(command) {
+            if violation.is_none() {
+                violation = Some(Violation { problem, at: Some(state.at) });
+            }
+        }
+        after.push(state);
+    }
+    (after, violation)
+}

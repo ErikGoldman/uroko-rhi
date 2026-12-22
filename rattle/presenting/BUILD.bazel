@@ -1,0 +1,38 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# Shows a changing color, in a window or in none.
+rattle_binary(
+    name = "presenting",
+    axioms = [
+        "rhi_vulkan::shim::*",
+        "window::shim::*",
+    ],
+    cc_deps = [],
+    # Drivers compile shaders on their caller's stack.
+    foreign_stack = 4194304,
+    deps = [
+        "//rhi",
+        "//rhi_framegraph",
+        "//rhi_vulkan",
+        "//window",
+        "@rattle//library/std",
+    ],
+)
+
+# Needs a Vulkan driver, so it isn't part of `//...`.
+sh_test(
+    name = "presenting_headless_test",
+    size = "small",
+    srcs = ["run.sh"],
+    args = [
+        "$(rootpath :presenting)",
+        "headless",
+        "60",
+    ],
+    data = [":presenting"],
+    tags = [
+        "local",
+        "manual",
+    ],
+)

@@ -1,0 +1,32 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
+cc_library(
+    name = "vk_shim",
+    srcs = [
+        "allocator.cpp",
+        "vk_shim.c",
+    ],
+    hdrs = ["vk_shim.h"],
+    copts = ["-Wall"],
+    linkopts = [
+        "-ldl",
+        "-lstdc++",
+        "-lm",
+        "-lpthread",
+    ],
+    visibility = ["//visibility:public"],
+    deps = ["@vulkan_memory_allocator"],
+)
+
+# Needs a Vulkan driver, so it isn't part of `//...`.
+cc_test(
+    name = "vk_shim_test",
+    size = "small",
+    srcs = ["vk_shim_test.c"],
+    tags = [
+        "local",
+        "manual",
+    ],
+    deps = [":vk_shim"],
+)

@@ -1,0 +1,65 @@
+//! Destroyed resources that the GPU may still use.
+
+use std::vec::Vec;
+
+/// Something to free once each timeline has reached its value in `until`, by the timelines' order.
+#[derive(Drop)]
+pub struct Deletion<T> {
+    pub item: T,
+    pub until: Vec<u64>,
+}
+
+#[derive(Drop)]
+pub struct DeletionQueue<T> {
+    waiting: Vec<Deletion<T>>,
+}
+
+impl<T: Drop> DeletionQueue<T> {
+    pub fn new() -> DeletionQueue<T>
+        ensures { result.waiting ≡ [] }
+    {
+        DeletionQueue { waiting: Vec::new() }
+    }
+
+    /// `assigned` is the highest value of each timeline that any submission so far is to signal, which includes those of
+    /// the frame that is being recorded.
+    pub fn push(&mut self, item: T, assigned: &[u64])
+        ensures { self.new.waiting ≡ self.old.waiting ++ [ record { item = item; until = assigned.now } ] }
+    {
+        self.waiting.push(Deletion { item, until: assigned.to_vec() });
+    }
+
+    /// Takes out what every timeline is done with.
+    pub fn collect(&mut self, reached: &[u64]) -> Vec<T>
+        ensures ready { result ≡ specs.ready reached.now self.old.waiting }
+        ensures waiting { self.new.waiting ≡ specs.waiting reached.now self.old.waiting }
+    {
+        let deletions = std::mem::replace(&mut self.waiting, Vec::new());
+        let mut ready = Vec::new();
+        for deletion in deletions {
+            if has_passed(&deletion.until, reached) {
+                ready.push(deletion.item);
+            } else {
+                self.waiting.push(deletion);
+            }
+        }
+        ready
+    }
+}
+
+/// A timeline that `reached` leaves out hasn't passed anything.
+fn has_passed(until: &[u64], reached: &[u64]) -> bool
+    ensures { result ≡ specs.has_passed until.now reached.now }
+{
+    if reached.len() < until.len() {
+        return false;
+    }
+    let mut timeline = 0;
+    while timeline < until.len() {
+        if reached[timeline] < until[timeline] {
+            return false;
+        }
+        timeline += 1;
+    }
+    true
+}

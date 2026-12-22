@@ -1,0 +1,101 @@
+//! Random frames, each of which has to run without a hazard.
+
+use std::vec::Vec;
+
+use rhi::backend::QueueKind;
+use rhi::command::{Access, Stages, Use};
+use rhi::resource::ResourceRange;
+use rhi_framegraph::{Pass, PlanError};
+
+use super::{buffer, mips, texture, World, MIPS};
+
+/// Xorshift, so that a failure can be run again.
+#[derive(Drop)]
+struct Random {
+    state: u64,
+}
+
+impl Random {
+    fn below(&mut self, limit: u64) -> u64
+        requires { 0 < limit }
+        ensures { result < limit }
+    {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        self.state % limit
+    }
+
+    fn stages(&mut self, queue: QueueKind) -> Stages {
+        if queue != QueueKind::Graphics {
+            return Stages::COMPUTE;
+        }
+        match self.below(4) {
+            0 => Stages::VERTEX,
+            1 => Stages::FRAGMENT,
+            2 => Stages::COMPUTE,
+            _ => Stages { vertex: true, fragment: true, compute: true },
+        }
+    }
+
+    fn access(&mut self, queue: QueueKind) -> Access {
+        if queue == QueueKind::Transfer {
+            return if self.below(2) == 0 { Access::CopySrc } else { Access::CopyDst };
+        }
+        match self.below(6) {
+            0 => Access::CopySrc,
+            1 => Access::CopyDst,
+            2 => Access::ShaderWrite(self.stages(queue)),
+            3 => Access::ShaderReadWrite(self.stages(queue)),
+            _ => Access::ShaderRead(self.stages(queue)),
+        }
+    }
+
+    fn resource(&mut self) -> ResourceRange {
+        let slot = self.below(2) as u32;
+        if self.below(2) == 0 {
+            return ResourceRange::Buffer(buffer(slot));
+        }
+        let first = self.below(MIPS as u64) as u32;
+        let count = 1 + self.below((MIPS - first) as u64) as u32;
+        mips(texture(slot), first, count)
+    }
+
+    fn pass(&mut self) -> Pass {
+        let queue = match self.below(4) {
+            0 => QueueKind::AsyncCompute,
+            1 => QueueKind::Transfer,
+            _ => QueueKind::Graphics,
+        };
+        let mut uses = Vec::new();
+        for _use in 0..1 + self.below(3) {
+            let resource = self.resource();
+            uses.push(Use { resource, access: self.access(queue) });
+        }
+        Pass { queue, uses }
+    }
+}
+
+#[test]
+#[unconfined]
+fn random_frames_have_no_hazards() {
+    let mut planned = 0u32;
+    for seed in 1..200u64 {
+        let mut random = Random { state: seed * 0x9E37_79B9 };
+        let mut world = World::new();
+        for _frame in 0..40 {
+            let mut passes = Vec::new();
+            for _pass in 0..1 + random.below(5) {
+                passes.push(random.pass());
+            }
+            match world.run(&passes) {
+                Ok(()) => planned = planned.saturating_add(1),
+                Err(PlanError::Unknown { .. }) => panic!("every resource is tracked"),
+                Err(_) => {}
+            }
+        }
+    }
+    // Most random frames use something twice or read what isn't written. Enough have to be left.
+    eprintln!("{planned} of the random frames are valid");
+    assert!(planned > 500);
+}

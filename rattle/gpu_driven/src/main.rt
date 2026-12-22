@@ -1,0 +1,102 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! A scene whose draws the GPU chooses. It runs on any backend, and checks what was drawn if that has a GPU.
+
+mod scene;
+
+use std::env;
+use std::fs;
+use std::process::ExitCode;
+use std::string::String;
+use std::sync::Arc;
+use std::vec::Vec;
+
+use rhi::backend::Backend;
+use rhi_framegraph::Gpu;
+use rhi_null::Null;
+use rhi_vulkan::VulkanDevice;
+
+use scene::{render, Shaders, COLUMNS, MASK};
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = env::args().collect();
+    if arguments.len() != 5 {
+        eprintln!("usage: gpu_driven null|vulkan CULL PLACE SHADE");
+        return ExitCode::FAILURE;
+    }
+    let shaders = Shaders {
+        cull: read_words(&arguments[2]),
+        place: read_words(&arguments[3]),
+        shade: read_words(&arguments[4]),
+    };
+    let passed = if arguments[1] == "null" { run_on_null(&shaders) } else { run_on_vulkan(&shaders) };
+    if passed { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn read_words(path: &str) -> Vec<u32> {
+    let bytes = fs::read(path).expect("the shader can be read");
+    let mut words = Vec::new();
+    let mut at = 0;
+    while at + 4 <= bytes.len() {
+        words.push(u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]));
+        at += 4;
+    }
+    words
+}
+
+fn run_on_null(shaders: &Shaders) -> bool {
+    let device = Null::open().expect("the null device always opens");
+    let gpu = Arc::new(Gpu::new(device).expect("the null device never fails"));
+    render(&gpu, shaders).expect("the null device never fails");
+    let violations = gpu.device().violations();
+    for violation in &violations {
+        println!("{violation:?}");
+    }
+    violations.is_empty()
+}
+
+fn run_on_vulkan(shaders: &Shaders) -> bool {
+    let validation = env::var("RHI_VALIDATION").is_ok();
+    let device = match VulkanDevice::open(validation, &[]) {
+        Ok(device) => device,
+        Err(error) => {
+            println!("no device: {error:?}: {}", rhi_vulkan::opening_message());
+            return false;
+        }
+    };
+    let gpu = match Gpu::new(device) {
+        Ok(gpu) => Arc::new(gpu),
+        Err(error) => {
+            println!("{error:?}");
+            return false;
+        }
+    };
+    let device = gpu.device();
+    let pixels = match render(&gpu, shaders) {
+        Ok(pixels) => pixels,
+        Err(error) => {
+            println!("{error:?}: {}", device.last_message());
+            return false;
+        }
+    };
+    let errors = device.validation_errors();
+    if errors != 0 {
+        println!("{errors} validation errors, the last being: {}", device.last_message());
+    }
+    errors == 0 && is_expected(&pixels)
+}
+
+/// Each column whose bit is set is red, with its number as green. The others have the clear color, blue.
+fn is_expected(pixels: &[u8]) -> bool {
+    for column in 0..COLUMNS {
+        let at = column as usize * 4;
+        let found = [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]];
+        let expected = if MASK >> column & 1 == 1 { [255, column as u8, 0, 255] } else { [0, 0, 255, 255] };
+        if found != expected {
+            println!("column {column} is {found:?}, not {expected:?}");
+            return false;
+        }
+    }
+    true
+}

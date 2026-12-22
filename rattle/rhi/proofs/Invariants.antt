@@ -1,0 +1,22 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use length, ◌++◌, ◌-◌, ◌≡◌, ◌≤◌, drop
+from Rattle.rhi.crate.given use deletion-has_passed-given, deletion-impl-DeletionQueue-T-collect-given
+from Rattle.rhi.specs use has_passed, ready, waiting
+
+abbrev pub deletion-impl-DeletionQueue-T-collect {𝓁} : (generics : _) → deletion-impl-DeletionQueue-T-collect-given {𝓁, _} generics
+deletion-impl-DeletionQueue-T-collect generics = record {
+  loop-deletion = λ now.
+    (now.ready ++ ready now.args.reached.now now.deletion-iterator ≡ ready now.args.reached.now now.args.self.old.waiting)
+    × (now.self.old.waiting ++ waiting now.args.reached.now now.deletion-iterator
+        ≡ waiting now.args.reached.now now.args.self.old.waiting);
+}
+
+abbrev pub deletion-has_passed {𝓁} : deletion-has_passed-given {𝓁, _}
+deletion-has_passed = record {
+  loop-timeline = λ now. (now.timeline ≤ length now.until.now) × (length now.until.now ≤ length now.reached.now)
+    × (has_passed (drop now.timeline now.until.now) (drop now.timeline now.reached.now)
+        ≡ has_passed now.until.now now.reached.now);
+  loop-timeline-measure = λ now. length now.until - now.timeline;
+}

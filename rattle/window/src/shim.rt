@@ -1,0 +1,17 @@
+//! The imports of `window_shim.h`.
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Description {
+    pub display: u64,
+    pub window: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+unsafe extern "C" {
+    pub safe fn shim_open_window(title: &[u8], width: u32, height: u32) -> u64;
+    pub safe fn shim_close_window(window: u64);
+    pub safe fn shim_poll_window(window: u64) -> bool;
+    pub safe fn shim_describe_window(window: u64, desc: &mut Description);
+}

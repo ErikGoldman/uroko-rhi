@@ -1,0 +1,43 @@
+-- What the planner decides for each part of a resource. `rhi_model`'s `Planning.antt` has the rules that this follows.
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, not, true, ℕ, ⊤, ◌&&◌, ◌||◌, ◌≡◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from Rattle.rhi.types use
+    AsyncCompute, CopySrc, DepthRead, Everything, Graphics, HostRead, IndexRead, IndirectArgs, ShaderRead, Transfer,
+    backend-QueueKind as QueueKind, backend-Wait as Wait, command-Access as Access
+from Rattle.rhi_framegraph.types use planner-Place as Place
+
+abbrev pub same_queue : QueueKind → QueueKind → Bool
+same_queue Graphics Graphics = true
+same_queue AsyncCompute AsyncCompute = true
+same_queue Transfer Transfer = true
+same_queue _ _ = false
+
+abbrev pub timeline_of : QueueKind → ℕ
+timeline_of Graphics = 0
+timeline_of AsyncCompute = 1
+timeline_of Transfer = 2
+
+abbrev pub covers : (current next : Access) → Bool
+covers (ShaderRead all) (ShaderRead some) = (all.vertex || not some.vertex)
+    && ((all.fragment || not some.fragment) && (all.compute || not some.compute))
+covers DepthRead DepthRead = true
+covers IndexRead IndexRead = true
+covers IndirectArgs IndirectArgs = true
+covers CopySrc CopySrc = true
+covers HostRead HostRead = true
+covers _ _ = false
+
+abbrev pub is_elsewhere : Option Place → QueueKind → Bool
+is_elsewhere None _ = false
+is_elsewhere (Some place) queue = not (same_queue place.queue queue)
+
+-- Some wait holds back everything until the timeline has the value.
+abbrev pub Waits : (timeline value : ℕ) → List Wait → Type 0
+Waits _ _ [] = ⊥
+Waits timeline value (wait ∷ rest) =
+    ((wait.timeline ≡ timeline) × (value ≤ wait.value) × (wait.scope ≡ Everything)) ⊎ Waits timeline value rest
+
+abbrev pub WaitsFor : Option Place → QueueKind → List Wait → Type 0
+WaitsFor None _ _ = ⊤
+WaitsFor (Some place) queue waits =
+    is_elsewhere (Some place) queue ≡ true → Waits (timeline_of place.queue) place.value waits

@@ -1,0 +1,120 @@
+-- Lemmas on lists of slots, which cite no goal.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, None, Some, [], inl, inr, length, refl, ℕ, take, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_end, at_front, at_set_other, at_set_same, has_some, same_or_not, with_last
+from Rattle.rhi.specs use Distinct, FreeAreFree, IsLive, Moves, OthersKept, generation_at, generation_of, phase_at, phase_of
+from Rattle.rhi.types use Free, Live, slots-Phase as Phase, slots-Slot as Slot
+from native.List use get_elem?, get_elem?-eq-none, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The slot itself, where only its phase or its generation is known.
+pub slot_of_phase : (slots : List Slot) (index : ℕ) {phase : Phase} → phase_at slots index ≡ Some phase
+    → (slot : Slot) × (get_elem? slots index ≡ Some slot) × (slot.phase ≡ phase)
+slot_of_phase [] _ found = absurd (grind only found)
+slot_of_phase (slot ∷ _) zero found = (slot, refl, grind only found)
+slot_of_phase (_ ∷ rest) (suc index) found = slot_of_phase rest index found
+
+pub phase_bound : (slots : List Slot) (index : ℕ) {phase : Phase} → phase_at slots index ≡ Some phase → index < length slots
+phase_bound slots index found = let (_, at, _) = slot_of_phase slots index found in at_bound slots index at
+
+pub moved : (slots : List Slot) (index generation : ℕ) (phase : Phase) → index < length slots
+    → generation_at slots index ≡ Some generation
+    → Moves slots index phase (set slots index (record { generation = generation; phase = phase }))
+moved slots index generation phase below had =
+    let slot : Slot = record { generation = generation; phase = phase } in
+    let now = at_set_same slots index slot below in
+    (ap phase_of now, ap generation_of now ∙ sym had, λ other apart. at_set_other slots index other slot apart)
+
+pub others_set : (slots : List Slot) (index : ℕ) (slot : Slot) → OthersKept slots index (set slots index slot)
+others_set slots index slot other apart = at_set_other slots index other slot apart
+
+-- Changing a slot that isn't in the free list keeps the list's slots free.
+pub free_kept : (slots : List Slot) (free : List ℕ) (index : ℕ) (slot : Slot)
+    → ((place : ℕ) → get_elem? free place ≢ Some index)
+    → FreeAreFree slots free → FreeAreFree (set slots index slot) free
+free_kept slots free index slot apart are_free place found at =
+    ap phase_of (at_set_other slots index found slot λ same. apart place (at ∙ ap Some same)) ∙ are_free place found at
+
+pub not_in_free : (slots : List Slot) (free : List ℕ) (index : ℕ) {phase : Phase}
+    → phase_at slots index ≡ Some phase → phase ≢ Free
+    → FreeAreFree slots free → (place : ℕ) → get_elem? free place ≢ Some index
+not_in_free slots free index is differs are_free place at = differs (grind only (is, are_free place index at))
+
+pub free_after_front : (slots : List Slot) (rest : List ℕ) (last : ℕ)
+    → FreeAreFree slots (rest ++ [ last ]) → FreeAreFree slots rest
+free_after_front slots rest last are_free place index at =
+    are_free place index (at_front rest [ last ] place (at_bound rest place at) ∙ at)
+
+pub distinct_front : (rest : List ℕ) (last : ℕ) → Distinct (rest ++ [ last ]) → Distinct rest
+distinct_front rest last distinct i j x at_i at_j =
+    distinct i j x (at_front rest [ last ] i (at_bound rest i at_i) ∙ at_i)
+      (at_front rest [ last ] j (at_bound rest j at_j) ∙ at_j)
+
+pub last_not_in_front : (rest : List ℕ) (last : ℕ) → Distinct (rest ++ [ last ])
+    → (place : ℕ) → get_elem? rest place ≢ Some last
+last_not_in_front rest last distinct place at =
+    let below = at_bound rest place at in
+    let same = distinct place (length rest) last (at_front rest [ last ] place below ∙ at) (at_end rest last) in
+    omega only (below, same)
+
+-- Where an element of a list with one more at its end is.
+pub in_pushed : (rest : List ℕ) (last place x : ℕ) → get_elem? (rest ++ [ last ]) place ≡ Some x
+    → (get_elem? rest place ≡ Some x) ⊎ ((place ≡ length rest) × (x ≡ last))
+in_pushed [] _ zero _ at = inr (refl, grind only at)
+in_pushed [] _ (suc _) _ at = absurd (grind only at)
+in_pushed (_ ∷ _) _ zero _ at = inl at
+in_pushed (_ ∷ rest) last (suc place) x at = elim (in_pushed rest last place x at) [
+    | inl before ↦ inl before
+    | inr here ↦ inr (ap suc here.0, here.1)
+  ]
+
+pub distinct_pushed : (free : List ℕ) (index : ℕ) → ((place : ℕ) → get_elem? free place ≢ Some index)
+    → Distinct free → Distinct (free ++ [ index ])
+distinct_pushed free index apart distinct i j x at_i at_j =
+    elim (in_pushed free index i x at_i) [
+      | inl before ↦ elim (in_pushed free index j x at_j) [
+        | inl before' ↦ distinct i j x before before'
+        | inr here ↦ absurd (apart i (before ∙ ap Some here.1))
+      ]
+      | inr here ↦ elim (in_pushed free index j x at_j) [
+        | inl before ↦ absurd (apart j (before ∙ ap Some here.1))
+        | inr here' ↦ here.0 ∙ sym here'.0
+      ]
+    ]
+
+pub free_pushed : (slots : List Slot) (free : List ℕ) (index : ℕ) → phase_at slots index ≡ Some Free
+    → FreeAreFree slots free → FreeAreFree slots (free ++ [ index ])
+free_pushed slots free index is are_free place x at = elim (in_pushed free index place x at) [
+    | inl before ↦ are_free place x before
+    | inr here ↦ ap (phase_at slots) here.1 ∙ is
+  ]
+
+pub absent : (slots : List Slot) (index generation : ℕ) → length slots ≤ index → ¬ IsLive slots index generation
+absent slots index _ beyond live = omega only (at_bound slots index live, beyond)
+
+pub live_phase : (slots : List Slot) (index generation : ℕ) → IsLive slots index generation
+    → phase_at slots index ≡ Some Live
+live_phase _ _ _ live = ap phase_of live
+
+-- What popping the last free slot gives.
+pub popped : (free rest : List ℕ) (last : ℕ) → Some last ≡ get_elem? free (length free - 1)
+    → rest ≡ take (length free - 1) free → free ≡ rest ++ [ last ]
+popped free rest last found is =
+    with_last free (length free - 1) (let short : length free ≤ suc (length free - 1) = omega in short) (sym found)
+    ∙ ap (λ it. it ++ [ last ]) (sym is)
+
+pub last_is_free : (slots : List Slot) (rest : List ℕ) (last : ℕ) → FreeAreFree slots (rest ++ [ last ])
+    → phase_at slots last ≡ Some Free
+last_is_free _ rest last are_free = are_free (length rest) last (at_end rest last)
+
+pub beyond : (slots : List Slot) (index : ℕ) → length slots ≤ index → get_elem? slots index ≡ None
+beyond slots _ past = get_elem?-eq-none slots past
+
+pub others_pushed : (slots : List Slot) (slot : Slot) → OthersKept slots (length slots) (slots ++ [ slot ])
+others_pushed [] _ zero apart = absurd (apart refl)
+others_pushed [] _ (suc _) _ = refl
+others_pushed (_ ∷ _) _ zero _ = refl
+others_pushed (_ ∷ rest) slot (suc other) apart = others_pushed rest slot other λ same. apart (ap suc same)

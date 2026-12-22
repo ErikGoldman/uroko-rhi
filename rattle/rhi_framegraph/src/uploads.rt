@@ -1,0 +1,191 @@
+//! Copies from the CPU to resources that only the GPU can reach, on the transfer queue.
+
+use std::future::Future;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::vec::Vec;
+
+use rhi::backend::{Device, DeviceError, QueueKind};
+use rhi::command::{Access, CommandList, TextureView, Use};
+use rhi::resource::{Buffer, BufferDesc, BufferRange, Handle, ResourceRange, Texture, TextureRange};
+use rhi::ring::Ring;
+
+use crate::execute::Recorder;
+use crate::gpu::Gpu;
+use crate::planner::{timeline_of, Pass};
+
+/// Vulkan asks for a multiple of the texel's size, of which the largest is 16 bytes.
+const ALIGNMENT: u64 = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UploadError {
+    /// The frame's staging memory is full. Try again after `Frames::next`.
+    Full,
+    Device(DeviceError),
+}
+
+/// The value of the transfer queue's timeline at which an upload is done.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UploadTicket {
+    pub(crate) value: u64,
+}
+
+impl UploadTicket {
+    pub fn is_done<D: Device + Drop>(&self, gpu: &Gpu<D>) -> Result<bool, DeviceError> {
+        Ok(gpu.device.reached(timeline_of(QueueKind::Transfer))? >= self.value)
+    }
+
+    /// The texture once it is uploaded, and the placeholder until then. Ask as you write each frame's materials.
+    pub fn texture_or<D: Device + Drop>(
+        &self,
+        gpu: &Gpu<D>,
+        texture: Handle<Texture>,
+        placeholder: Handle<Texture>,
+    ) -> Result<Handle<Texture>, DeviceError> {
+        Ok(if self.is_done(gpu)? { texture } else { placeholder })
+    }
+}
+
+/// Is ready once the upload is done. `Frames::next` wakes it.
+#[derive(Drop)]
+pub struct UploadDone<D: Device> {
+    gpu: Arc<Gpu<D>>,
+    ticket: UploadTicket,
+}
+
+impl UploadTicket {
+    pub fn done<D: Device + Drop>(self, gpu: Arc<Gpu<D>>) -> UploadDone<D> {
+        UploadDone { gpu, ticket: self }
+    }
+}
+
+impl<D: Device + Drop> Future for UploadDone<D> {
+    type Output = Result<(), DeviceError>;
+
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Result<(), DeviceError>> {
+        // It sleeps before it looks, so that it can't miss a frame that ends in between.
+        self.gpu.wake_at(self.ticket.value, context.waker().clone());
+        match self.ticket.is_done(&self.gpu) {
+            Ok(true) => Poll::Ready(Ok(())),
+            Ok(false) => Poll::Pending,
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    }
+
+    fn finish(pin self) {}
+}
+
+#[derive(Clone, Copy)]
+enum Destination {
+    Buffer(BufferRange),
+    Texture(TextureView),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Upload {
+    from: BufferRange,
+    to: Destination,
+}
+
+impl Upload {
+    pub(crate) fn pass(&self) -> Pass {
+        let to = match self.to {
+            Destination::Buffer(range) => ResourceRange::Buffer(range.buffer),
+            Destination::Texture(view) => ResourceRange::Texture(TextureRange {
+                texture: view.texture,
+                first_mip: view.mip,
+                mips: 1,
+                first_layer: view.layer,
+                layers: 1,
+            }),
+        };
+        let mut uses = Vec::new();
+        uses.push(Use { resource: ResourceRange::Buffer(self.from.buffer), access: Access::CopySrc });
+        uses.push(Use { resource: to, access: Access::CopyDst });
+        Pass { queue: QueueKind::Transfer, uses }
+    }
+
+    fn record<L: CommandList>(&self, list: &mut L) {
+        match self.to {
+            Destination::Buffer(range) => list.copy_buffer(self.from, range),
+            Destination::Texture(view) => list.copy_buffer_to_texture(self.from, view),
+        }
+    }
+}
+
+/// One frame's staging memory. The CPU writes it only while no submission reads it.
+#[derive(Drop)]
+pub(crate) struct Staging {
+    buffer: Handle<Buffer>,
+    ring: Ring,
+}
+
+impl Staging {
+    pub(crate) fn new<D: Device + Drop>(gpu: &Gpu<D>, capacity: u64) -> Result<Staging, DeviceError> {
+        if capacity == 0 {
+            panic!("staging memory can't be empty");
+        }
+        let buffer = gpu.create_buffer(&BufferDesc { size: capacity, host_visible: true })?;
+        Ok(Staging { buffer, ring: Ring::new(capacity) })
+    }
+
+    /// The GPU has to be done with the frame.
+    pub(crate) fn reuse(&mut self) {
+        let head = self.ring.head();
+        self.ring.release(head);
+    }
+
+    pub(crate) fn upload_buffer<D: Device + Drop>(
+        &mut self,
+        gpu: &Gpu<D>,
+        bytes: &[u8],
+        to: Handle<Buffer>,
+        offset: u64,
+    ) -> Result<Upload, UploadError> {
+        let from = self.write(gpu, bytes)?;
+        Ok(Upload { from, to: Destination::Buffer(BufferRange { buffer: to, offset, size: from.size }) })
+    }
+
+    pub(crate) fn upload_texture<D: Device + Drop>(
+        &mut self,
+        gpu: &Gpu<D>,
+        bytes: &[u8],
+        to: TextureView,
+    ) -> Result<Upload, UploadError> {
+        Ok(Upload { from: self.write(gpu, bytes)?, to: Destination::Texture(to) })
+    }
+
+    fn write<D: Device + Drop>(&mut self, gpu: &Gpu<D>, bytes: &[u8]) -> Result<BufferRange, UploadError> {
+        let size = bytes.len() as u64;
+        let Some(room) = size.checked_add(ALIGNMENT - 1) else { return Err(UploadError::Full) };
+        // Only whole units are taken, so that every region starts at one.
+        let Some(region) = self.ring.take(room / ALIGNMENT * ALIGNMENT) else { return Err(UploadError::Full) };
+        match gpu.device.write_buffer(self.buffer.key.index, region.offset, bytes) {
+            Ok(()) => Ok(BufferRange { buffer: self.buffer, offset: region.offset, size }),
+            Err(error) => Err(UploadError::Device(error)),
+        }
+    }
+}
+
+/// Records the uploads, which are the first passes, and then the frame's own.
+pub(crate) struct AfterUploads<'a, R> {
+    pub uploads: &'a [Upload],
+    pub recorder: &'a mut R,
+}
+
+impl<R> Drop for AfterUploads<'_, R> {
+    #[total]
+    fn drop(&mut self) {}
+}
+
+impl<List: CommandList, R: Recorder<List>> Recorder<List> for AfterUploads<'_, R> {
+    fn record(&mut self, pass: usize, list: &mut List) {
+        match self.uploads.get(pass) {
+            Some(upload) => upload.record(list),
+            None => {
+                let Some(own) = pass.checked_sub(self.uploads.len()) else { unreachable!() };
+                self.recorder.record(own, list)
+            }
+        }
+    }
+}

@@ -1,0 +1,13 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! The rendering interface, which names no graphics API.
+
+pub mod backend;
+pub mod command;
+pub mod deletion;
+pub mod resource;
+pub mod ring;
+pub mod slots;
+#[cfg(test)]
+mod tests;

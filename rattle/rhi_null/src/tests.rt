@@ -1,0 +1,97 @@
+use std::vec::Vec;
+
+use rhi::backend::{Backend, Device, QueueKind, Signal, Submission, Wait, WaitScope};
+use rhi::command::{Access, Barrier, CommandList, Stages, Use};
+use rhi::resource::{Buffer, BufferDesc, BufferRange, Handle, ResourceRange};
+use rhi::slots::Key;
+use rhi_model::Problem;
+
+use crate::{Null, NullDevice, NullList};
+
+const TIMELINE: u32 = 0;
+
+fn buffer(slot: u32) -> Handle<Buffer> {
+    Handle::new(Key { index: slot, generation: 0 })
+}
+
+fn bytes(slot: u32) -> BufferRange {
+    BufferRange { buffer: buffer(slot), offset: 0, size: 64 }
+}
+
+fn device_with_buffers(count: u32) -> NullDevice {
+    let Ok(device) = Null::open() else { panic!("the null device always opens") };
+    for slot in 0..count {
+        let _ = device.create_buffer(slot, &BufferDesc { size: 64, host_visible: true });
+    }
+    device
+}
+
+fn list_on(device: &NullDevice, queue: QueueKind) -> NullList {
+    let Ok(mut pool) = device.create_pool(queue) else { panic!("the null device always has room") };
+    let Ok(list) = device.begin_list(&mut pool) else { panic!("the null device always has room") };
+    list
+}
+
+fn submission(lists: Vec<NullList>, waits: Vec<Wait>, signals: Vec<Signal>) -> Submission<NullList> {
+    Submission { lists, waits, signals, acquired: Vec::new(), presented: Vec::new() }
+}
+
+fn copy_then_read(barriers: &[Barrier]) -> NullDevice {
+    let device = device_with_buffers(2);
+    let _ = device.write_buffer(0, 0, &[1, 2, 3]);
+    let mut list = list_on(&device, QueueKind::Graphics);
+    list.copy_buffer(bytes(0), bytes(1));
+    list.barrier(barriers);
+    let read = Use { resource: ResourceRange::Buffer(buffer(1)), access: Access::ShaderRead(Stages::COMPUTE) };
+    list.declare_shader_access(&[read]);
+    list.dispatch([1, 1, 1]);
+    let mut lists = Vec::new();
+    lists.push(list);
+    let _ = device.submit(QueueKind::Graphics, submission(lists, Vec::new(), Vec::new()));
+    device
+}
+
+#[test]
+fn a_barrier_between_a_copy_and_a_shader_is_checked() {
+    let barrier = Barrier {
+        resource: ResourceRange::Buffer(buffer(1)),
+        before: Access::CopyDst,
+        after: Access::ShaderRead(Stages::COMPUTE),
+    };
+    assert!(copy_then_read(&[barrier]).violations().is_empty());
+
+    let wrong_stage = Barrier { after: Access::ShaderRead(Stages::FRAGMENT), ..barrier };
+    for barriers in [Vec::new(), [wrong_stage].to_vec()] {
+        let found = copy_then_read(&barriers).violations();
+        assert!(found.len() == 1);
+        assert!(found[0].problem == Problem::UnorderedAfterWrite);
+    }
+}
+
+fn copy_across_queues(waits: Vec<Wait>) -> NullDevice {
+    let device = device_with_buffers(3);
+    let _ = device.write_buffer(0, 0, &[1]);
+    let mut upload = list_on(&device, QueueKind::Transfer);
+    upload.copy_buffer(bytes(0), bytes(1));
+    let mut uploads = Vec::new();
+    uploads.push(upload);
+    let mut signals = Vec::new();
+    signals.push(Signal { timeline: TIMELINE, value: 1 });
+    let _ = device.submit(QueueKind::Transfer, submission(uploads, Vec::new(), signals));
+
+    let mut frame = list_on(&device, QueueKind::Graphics);
+    frame.copy_buffer(bytes(1), bytes(2));
+    let mut frames = Vec::new();
+    frames.push(frame);
+    let _ = device.submit(QueueKind::Graphics, submission(frames, waits, Vec::new()));
+    device
+}
+
+#[test]
+fn another_queue_has_to_wait() {
+    let wait = Wait { timeline: TIMELINE, value: 1, scope: WaitScope::Copies };
+    let device = copy_across_queues([wait].to_vec());
+    assert!(device.violations().is_empty());
+    assert!(device.reached(TIMELINE) == Ok(1));
+    assert!(copy_across_queues(Vec::new()).violations().len() == 1);
+}

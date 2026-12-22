@@ -1,0 +1,225 @@
+use std::sync::Arc;
+use std::vec::Vec;
+
+use rhi::backend::DeviceError;
+use rhi::command::{
+    Access, Attachment, Barrier, CommandList, IndexFormat, LoadOp, RenderingDesc, StoreOp, TextureView, Use,
+};
+use rhi::resource::{BufferRange, ComputePipeline, GraphicsPipeline, Handle, ResourceRange};
+use rhi_model::Queue;
+
+use crate::device::Shared;
+use crate::lowering;
+use crate::shim::{self, check, BufferBarrier, ImageBarrier, ImageCopy};
+
+pub struct VulkanPool {
+    shared: Arc<Shared>,
+    pool: u64,
+    queue: u32,
+}
+
+impl Drop for VulkanPool {
+    /// The GPU has to be done with the pool's lists.
+    fn drop(&mut self) {
+        shim::shim_destroy_pool(self.shared.device, self.pool);
+    }
+}
+
+impl VulkanPool {
+    pub(crate) fn new(shared: Arc<Shared>, queue: u32) -> Result<VulkanPool, DeviceError> {
+        let mut pool = 0;
+        check(shim::shim_create_pool(shared.device, queue, &mut pool))?;
+        Ok(VulkanPool { shared, pool, queue })
+    }
+
+    pub(crate) fn reset(&mut self) -> Result<(), DeviceError> {
+        check(shim::shim_reset_pool(self.shared.device, self.pool))
+    }
+
+    pub(crate) fn begin(&mut self) -> Result<VulkanList, DeviceError> {
+        let mut list = 0;
+        check(shim::shim_begin_list(self.shared.device, self.pool, self.queue, &mut list))?;
+        Ok(VulkanList { shared: self.shared.clone(), list })
+    }
+}
+
+/// Its memory is the pool's, so dropping it frees nothing.
+#[derive(Drop)]
+pub struct VulkanList {
+    shared: Arc<Shared>,
+    list: u64,
+}
+
+impl VulkanList {
+    pub(crate) fn finish(&self) -> Result<u64, DeviceError> {
+        check(shim::shim_end_list(self.shared.device, self.list))?;
+        Ok(self.list)
+    }
+
+    fn buffer(&self, range: BufferRange) -> u64 {
+        self.shared.buffers.get(range.buffer.key.index).buffer
+    }
+
+    fn attachment(&self, from: &Attachment, use_as: Access) -> shim::Attachment {
+        let texture = self.shared.textures.get(from.view.texture.key.index);
+        shim::Attachment {
+            view: texture.view(from.view.mip, from.view.layer),
+            layout: lowering::layout(rhi_semantics::meaning(use_as).layout),
+            load: match from.load {
+                LoadOp::Load => 0,
+                LoadOp::Clear => 1,
+                LoadOp::Discard => 2,
+            },
+            store: match from.store {
+                StoreOp::Store => 0,
+                StoreOp::Discard => 1,
+            },
+            clear: from.clear,
+            reserved: 0,
+        }
+    }
+
+    fn image_copy(&self, buffer: BufferRange, view: TextureView) -> ImageCopy {
+        let texture = self.shared.textures.get(view.texture.key.index);
+        ImageCopy {
+            buffer: self.buffer(buffer),
+            image: texture.native.image,
+            buffer_offset: buffer.offset,
+            aspect: lowering::aspect(texture.desc.format),
+            mip: view.mip,
+            layer: view.layer,
+            width: mip_size(texture.desc.width, view.mip),
+            height: mip_size(texture.desc.height, view.mip),
+            reserved: 0,
+        }
+    }
+}
+
+fn mip_size(size: u32, mip: u32) -> u32 {
+    let mut size = size;
+    for _halving in 0..mip {
+        size /= 2;
+    }
+    if size == 0 { 1 } else { size }
+}
+
+impl CommandList for VulkanList {
+    fn begin_rendering(&mut self, desc: &RenderingDesc) {
+        let mut colors = Vec::new();
+        for color in &desc.colors {
+            colors.push(self.attachment(color, Access::RenderTarget(color.load)));
+        }
+        let mut depth = Vec::new();
+        if let Some(attachment) = &desc.depth {
+            let use_as = if desc.depth_read_only { Access::DepthRead } else { Access::DepthWrite(attachment.load) };
+            depth.push(self.attachment(attachment, use_as));
+        }
+        shim::shim_begin_rendering(self.shared.device, self.list, desc.width, desc.height, &colors, &depth);
+    }
+
+    fn end_rendering(&mut self) {
+        shim::shim_end_rendering(self.shared.device, self.list);
+    }
+
+    fn set_graphics_pipeline(&mut self, pipeline: Handle<GraphicsPipeline>) {
+        let native = self.shared.graphics_pipelines.get(pipeline.key.index);
+        shim::shim_bind_pipeline(self.shared.device, self.list, false, native);
+    }
+
+    fn set_compute_pipeline(&mut self, pipeline: Handle<ComputePipeline>) {
+        let native = self.shared.compute_pipelines.get(pipeline.key.index);
+        shim::shim_bind_pipeline(self.shared.device, self.list, true, native);
+    }
+
+    fn set_index_buffer(&mut self, indices: BufferRange, format: IndexFormat) {
+        let wide = format == IndexFormat::U32;
+        shim::shim_bind_index_buffer(self.shared.device, self.list, self.buffer(indices), indices.offset, wide);
+    }
+
+    fn push_constants(&mut self, bytes: &[u8]) {
+        shim::shim_push_constants(self.shared.device, self.list, bytes);
+    }
+
+    fn draw_indexed_indirect_count(&mut self, args: BufferRange, count: BufferRange, max: u32) {
+        shim::shim_draw_indexed_indirect_count(
+            self.shared.device,
+            self.list,
+            self.buffer(args),
+            args.offset,
+            self.buffer(count),
+            count.offset,
+            max,
+        );
+    }
+
+    fn dispatch(&mut self, groups: [u32; 3]) {
+        shim::shim_dispatch(self.shared.device, self.list, groups[0], groups[1], groups[2]);
+    }
+
+    fn dispatch_indirect(&mut self, args: BufferRange) {
+        shim::shim_dispatch_indirect(self.shared.device, self.list, self.buffer(args), args.offset);
+    }
+
+    fn copy_buffer(&mut self, source: BufferRange, destination: BufferRange) {
+        shim::shim_copy_buffer(
+            self.shared.device,
+            self.list,
+            self.buffer(source),
+            source.offset,
+            self.buffer(destination),
+            destination.offset,
+            source.size,
+        );
+    }
+
+    fn copy_buffer_to_texture(&mut self, source: BufferRange, destination: TextureView) {
+        shim::shim_copy_buffer_to_image(self.shared.device, self.list, &self.image_copy(source, destination));
+    }
+
+    fn copy_texture_to_buffer(&mut self, source: TextureView, destination: BufferRange) {
+        shim::shim_copy_image_to_buffer(self.shared.device, self.list, &self.image_copy(destination, source));
+    }
+
+    fn barrier(&mut self, barriers: &[Barrier]) {
+        let mut buffers = Vec::new();
+        let mut images = Vec::new();
+        for barrier in barriers {
+            // The queue doesn't change what a barrier means.
+            let meant = rhi_semantics::barrier(Queue::Graphics, *barrier);
+            let source_stages = lowering::stages(meant.source_stages);
+            let source_access = lowering::accesses(meant.source_access);
+            let destination_stages = lowering::stages(meant.destination_stages);
+            let destination_access = lowering::accesses(meant.destination_access);
+            match barrier.resource {
+                ResourceRange::Buffer(buffer) => buffers.push(BufferBarrier {
+                    buffer: self.shared.buffers.get(buffer.key.index).buffer,
+                    source_stages,
+                    source_access,
+                    destination_stages,
+                    destination_access,
+                }),
+                ResourceRange::Texture(range) => {
+                    let texture = self.shared.textures.get(range.texture.key.index);
+                    images.push(ImageBarrier {
+                        image: texture.native.image,
+                        source_stages,
+                        source_access,
+                        destination_stages,
+                        destination_access,
+                        old_layout: lowering::layout(rhi_semantics::meaning(barrier.before).layout),
+                        new_layout: lowering::layout(rhi_semantics::meaning(barrier.after).layout),
+                        aspect: lowering::aspect(texture.desc.format),
+                        first_mip: range.first_mip,
+                        mips: range.mips,
+                        first_layer: range.first_layer,
+                        layers: range.layers,
+                        reserved: 0,
+                    });
+                }
+            }
+        }
+        shim::shim_barriers(self.shared.device, self.list, &buffers, &images);
+    }
+
+    fn declare_shader_access(&mut self, _uses: &[Use]) {}
+}

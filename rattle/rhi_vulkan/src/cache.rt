@@ -1,0 +1,41 @@
+//! The pipeline cache on disk.
+//!
+//! The driver trusts what it is given, and may crash on a file that was cut off. So the file starts with a checksum.
+//! It isn't proof against a file that somebody made on purpose, so keep it where only the user can write.
+
+use std::fs;
+use std::io;
+use std::vec::Vec;
+
+const HEADER: usize = 8;
+
+/// The saved cache, or nothing if there is none that is whole.
+#[unconfined]
+pub fn load(path: &str) -> Vec<u8> {
+    let Ok(file) = fs::read(path) else { return Vec::new() };
+    let Some((header, bytes)) = file.split_at_checked(HEADER) else { return Vec::new() };
+    if *header != checksum(bytes).to_le_bytes() {
+        return Vec::new();
+    }
+    bytes.to_vec()
+}
+
+/// Writes beside the file first, so that a crash leaves the old one.
+#[unconfined]
+pub fn save(path: &str, bytes: &[u8]) -> io::Result<()> {
+    let mut file = checksum(bytes).to_le_bytes().to_vec();
+    file.extend_from_slice(bytes);
+    let mut partial = path.to_string();
+    partial.push_str(".partial");
+    fs::write(&partial, &file)?;
+    fs::rename(&partial, path)
+}
+
+/// FNV-1a
+fn checksum(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash = (hash ^ *byte as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}

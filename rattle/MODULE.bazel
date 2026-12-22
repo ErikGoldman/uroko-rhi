@@ -1,0 +1,74 @@
+module(name = "uroko_rhi")
+
+# Rattle isn't in a registry, so user.bazelrc has to say where its checkout is (commit 3237c14).
+bazel_dep(name = "rattle")
+bazel_dep(name = "rules_cc", version = "0.2.18")
+bazel_dep(name = "rules_shell", version = "0.8.0")
+
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "vulkan_headers",
+    build_file_content = """
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+cc_library(
+    name = "vulkan_headers",
+    hdrs = glob(["include/**"]),
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+)
+""",
+    sha256 = "7161da645dbd33fd4ea61eec08e0d77389a640010acbf4afc00234f84df9b314",
+    strip_prefix = "Vulkan-Headers-1.3.275",
+    urls = ["https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.3.275.tar.gz"],
+)
+
+http_archive(
+    name = "vulkan_memory_allocator",
+    build_file_content = """
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+cc_library(
+    name = "vulkan_memory_allocator",
+    hdrs = ["include/vk_mem_alloc.h"],
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = ["@vulkan_headers"],
+)
+""",
+    sha256 = "ae134ecc37c55634f108e926f85d5d887b670360e77cd107affaf3a9539595f2",
+    strip_prefix = "VulkanMemoryAllocator-3.1.0",
+    urls = ["https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/archive/refs/tags/v3.1.0.tar.gz"],
+)
+
+http_archive(
+    name = "slang",
+    build_file_content = """
+filegroup(name = "files", srcs = glob(["bin/**", "lib/**"]), visibility = ["//visibility:public"])
+exports_files(["bin/slangc"], visibility = ["//visibility:public"])
+""",
+    sha256 = "350ed550bc6f6628b76165aa68159deca4345a22ec68abfed328f7f3739fbe92",
+    urls = ["https://github.com/shader-slang/slang/releases/download/v2026.24.2/slang-2026.24.2-linux-x86_64-glibc-2.27.tar.gz"],
+)
+
+http_archive(
+    name = "glfw",
+    build_file_content = """
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+cc_library(
+    name = "glfw",
+    srcs = glob(
+        ["src/*.c", "src/*.h"],
+        exclude = ["src/cocoa_*", "src/win32_*", "src/wgl_*", "src/wl_*"],
+    ),
+    hdrs = glob(["include/GLFW/*.h"]),
+    copts = ["-w"],
+    includes = ["include"],
+    linkopts = ["-ldl", "-lm", "-lpthread"],
+    local_defines = ["_GLFW_X11", "_DEFAULT_SOURCE"],
+    visibility = ["//visibility:public"],
+)
+""",
+    sha256 = "c038d34200234d071fae9345bc455e4a8f2f544ab60150765d7704e08f3dac01",
+    strip_prefix = "glfw-3.4",
+    urls = ["https://github.com/glfw/glfw/archive/refs/tags/3.4.tar.gz"],
+)

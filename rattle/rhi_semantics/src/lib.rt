@@ -1,0 +1,150 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! What the abstract accesses and barriers mean in the synchronization model. The planner's proof is about these
+//! meanings, and a backend shows that what it emits is at least as strong.
+
+use rhi::backend::{QueueKind, WaitScope};
+use rhi::command::{Access, LoadOp, Stages};
+use rhi::resource::ResourceRange;
+use rhi_model::{access, stage, Layout, Queue, Range, Transition};
+
+/// The stages and accesses that an abstract access covers, and the layout that it needs of an image.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Meaning {
+    pub stages: u32,
+    pub access: u32,
+    pub layout: Layout,
+}
+
+pub fn meaning(use_as: Access) -> Meaning
+    ensures { result ≡ specs.meaning use_as }
+{
+    match use_as {
+        // The barrier doesn't say what came before, so it waits for everything.
+        Access::Undefined => Meaning { stages: stage::ALL, access: access::WRITES, layout: Layout::Undefined },
+        Access::RenderTarget(load) => Meaning {
+            stages: stage::COLOR_OUTPUT,
+            access: read_by(load, access::COLOR_READ) | access::COLOR_WRITE,
+            layout: Layout::ColorAttachment,
+        },
+        Access::DepthWrite(load) => Meaning {
+            stages: stage::EARLY_DEPTH | stage::LATE_DEPTH,
+            access: read_by(load, access::DEPTH_READ) | access::DEPTH_WRITE,
+            layout: Layout::DepthAttachment,
+        },
+        Access::DepthRead => Meaning {
+            stages: stage::EARLY_DEPTH | stage::LATE_DEPTH,
+            access: access::DEPTH_READ,
+            layout: Layout::DepthReadOnly,
+        },
+        Access::ShaderRead(stages) => Meaning {
+            stages: shader_stages(stages),
+            access: access::SHADER_READ,
+            layout: Layout::ShaderReadOnly,
+        },
+        Access::ShaderWrite(stages) => {
+            Meaning { stages: shader_stages(stages), access: access::SHADER_WRITE, layout: Layout::General }
+        }
+        Access::ShaderReadWrite(stages) => Meaning {
+            stages: shader_stages(stages),
+            access: access::SHADER_READ | access::SHADER_WRITE,
+            layout: Layout::General,
+        },
+        Access::IndexRead => {
+            Meaning { stages: stage::INDEX_INPUT, access: access::INDEX_READ, layout: Layout::General }
+        }
+        Access::IndirectArgs => {
+            Meaning { stages: stage::INDIRECT, access: access::INDIRECT_READ, layout: Layout::General }
+        }
+        Access::CopySrc => Meaning { stages: stage::COPY, access: access::COPY_READ, layout: Layout::CopySource },
+        Access::CopyDst => {
+            Meaning { stages: stage::COPY, access: access::COPY_WRITE, layout: Layout::CopyDestination }
+        }
+        // The swapchain's semaphore orders the presentation itself.
+        Access::Present => Meaning { stages: 0, access: 0, layout: Layout::Present },
+        // The CPU may also overwrite it.
+        Access::HostRead => Meaning { stages: stage::HOST, access: access::HOST, layout: Layout::General },
+    }
+}
+
+/// What a pass reads of its own work is in order already.
+fn read_by(load: LoadOp, access: u32) -> u32
+    ensures { result ≡ specs.read_by load access }
+{
+    if load == LoadOp::Load { access } else { 0 }
+}
+
+fn shader_stages(stages: Stages) -> u32
+    ensures { result ≡ specs.shader_stages stages }
+{
+    let vertex = if stages.vertex { stage::VERTEX_SHADER } else { 0 };
+    let fragment = if stages.fragment { stage::FRAGMENT_SHADER } else { 0 };
+    let compute = if stages.compute { stage::COMPUTE_SHADER } else { 0 };
+    vertex | fragment | compute
+}
+
+pub fn queue(kind: QueueKind) -> Queue {
+    match kind {
+        QueueKind::Graphics => Queue::Graphics,
+        QueueKind::AsyncCompute => Queue::AsyncCompute,
+        QueueKind::Transfer => Queue::Transfer,
+    }
+}
+
+pub fn wait_stages(scope: WaitScope) -> u32 {
+    match scope {
+        WaitScope::Everything => stage::ALL,
+        WaitScope::Shaders(stages) => shader_stages(stages),
+        WaitScope::Copies => stage::COPY,
+    }
+}
+
+/// The model has one space of resources, where buffers take the even numbers and textures the odd ones.
+pub fn buffer_id(slot: u32) -> u64 {
+    slot as u64 * 2
+}
+
+pub fn texture_id(slot: u32) -> u64 {
+    slot as u64 * 2 + 1
+}
+
+pub fn range(of: ResourceRange) -> Range {
+    match of {
+        ResourceRange::Buffer(buffer) => {
+            Range { resource: buffer_id(buffer.key.index), first_mip: 0, mips: 1, first_layer: 0, layers: 1 }
+        }
+        ResourceRange::Texture(range) => Range {
+            resource: texture_id(range.texture.key.index),
+            first_mip: range.first_mip,
+            mips: range.mips,
+            first_layer: range.first_layer,
+            layers: range.layers,
+        },
+    }
+}
+
+/// A buffer has no layout.
+pub fn layout(of: ResourceRange, use_as: Access) -> Option<Layout> {
+    match of {
+        ResourceRange::Buffer(_) => None,
+        ResourceRange::Texture(_) => Some(meaning(use_as).layout),
+    }
+}
+
+pub fn barrier(queue: Queue, barrier: rhi::command::Barrier) -> rhi_model::Barrier {
+    let before = meaning(barrier.before);
+    let after = meaning(barrier.after);
+    rhi_model::Barrier {
+        queue,
+        source_stages: before.stages,
+        source_access: before.access & access::WRITES,
+        destination_stages: after.stages,
+        destination_access: after.access,
+        range: range(barrier.resource),
+        transition: match barrier.resource {
+            ResourceRange::Buffer(_) => None,
+            ResourceRange::Texture(_) => Some(Transition { from: before.layout, to: after.layout }),
+        },
+    }
+}

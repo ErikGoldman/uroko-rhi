@@ -1,0 +1,13 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! The synchronization model of SPEC.md, as a checker of command streams.
+
+mod checker;
+mod stream;
+mod subresource;
+#[cfg(test)]
+mod tests;
+
+pub use checker::{Checker, Problem, Violation};
+pub use stream::{access, stage, Access, Barrier, Command, Layout, Queue, Range, Subresource, Transition};

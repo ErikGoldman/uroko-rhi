@@ -1,0 +1,51 @@
+-- F2: a new region never overlaps one that is still in use.
+
+from RattleGenerated.Prelude use inl, inr, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.rhi.specs use Apart, InUse, Takes
+from Rattle.rhi.types use ring-Region as Region, ring-Ring as Ring
+from native.Nat use div-add-mod', mod-lt, mul-le-mul_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Two regions in one lap keep their order, and those in neighbouring laps are less than a lap apart.
+apart_by_laps : (capacity lap lap' offset offset' size size' : ℕ)
+    → lap * capacity + offset + size ≤ lap' * capacity + offset'
+    → lap' * capacity + offset' + size' ≤ lap * capacity + offset + capacity
+    → offset < capacity → offset' < capacity
+    → (offset + size ≤ offset') ⊎ (offset' + size' ≤ offset)
+apart_by_laps capacity lap lap' offset offset' size size' before within below below' =
+    let cases : (lap' < lap) ⊎ (lap' ≡ lap) ⊎ (lap' ≡ lap + 1) ⊎ (lap + 2 ≤ lap') = omega in
+    elim cases [
+      | inl less ↦
+          let bound : lap' * capacity + capacity ≤ lap * capacity = laps less in
+          absurd (omega only (before, bound, below, below'))
+      | inr (inl same) ↦
+          let same' : lap' * capacity ≡ lap * capacity = ap (λ l. l * capacity) same in
+          inl (omega only (before, same'))
+      | inr (inr (inl next)) ↦
+          let next' : lap' * capacity ≡ lap * capacity + capacity = ap (λ l. l * capacity) next ∙ (grind) in
+          inr (omega only (within, next'))
+      | inr (inr (inr far)) ↦
+          let bound : (lap + 1) * capacity + capacity ≤ lap' * capacity = laps (omega only far) in
+          let one : (lap + 1) * capacity ≡ lap * capacity + capacity = grind in
+          absurd (omega only (within, bound, one, below, below'))
+    ]
+  where
+    laps : {a b : ℕ} → a < b → a * capacity + capacity ≤ b * capacity
+    laps {a} {b} less =
+      let more : (a + 1) * capacity ≤ b * capacity = mul-le-mul_right capacity (omega only less) in
+      let one : (a + 1) * capacity ≡ a * capacity + capacity = grind in
+      omega only (more, one)
+
+pub new_region_is_apart : (old new : Ring) (size : ℕ) (used region : Region) → 0 < old.capacity
+    → InUse old used → Takes old size region new → Apart used region
+new_region_is_apart old new size used region some (after_tail, before_head, used_offset, _) takes =
+    let used_is : used.start ≡ used.start / old.capacity * old.capacity + used.offset =
+      sym (div-add-mod' used.start old.capacity) ∙ ap (λ o. used.start / old.capacity * old.capacity + o) (sym used_offset) in
+    let region_is : region.start ≡ region.start / old.capacity * old.capacity + region.offset =
+      sym (div-add-mod' region.start old.capacity)
+      ∙ ap (λ o. region.start / old.capacity * old.capacity + o) (sym takes.offset_is) in
+    apart_by_laps old.capacity (used.start / old.capacity) (region.start / old.capacity) used.offset region.offset
+      used.size region.size
+      (omega only (used_is, region_is, before_head, takes.is_new))
+      (omega only (used_is, region_is, after_tail, takes.within, takes.head_is))
+      (omega only (used_offset, mod-lt used.start some)) (omega only (takes.offset_is, mod-lt region.start some))

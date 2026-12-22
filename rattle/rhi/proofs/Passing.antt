@@ -1,0 +1,37 @@
+-- The answers to the goals of `has_passed`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Passing ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], drop, false, length, refl, true, ℕ, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.rhi.specs use has_passed
+use Rattle.rhi.crate.needs as needs
+from native.List use get_elem?
+from std.Path use ap, sym, ◌∙◌
+
+short_of_timelines : (until reached : List ℕ) → length reached < length until → has_passed until reached ≡ false
+short_of_timelines [] _ below = absurd (omega only below)
+short_of_timelines (_ ∷ _) [] _ = refl
+short_of_timelines (_ ∷ until) (_ ∷ reached) below = grind (short_of_timelines until reached (omega only below))
+
+pub deletion-has_passed-returns-then-len-len {𝓁} : needs.deletion-has_passed-returns-then-len-len-goal {𝓁}
+deletion-has_passed-returns-then-len-len known =
+    sym (short_of_timelines known.args.until.now known.args.reached.now
+      (omega only (known.if-len-len.is, known.len.ensures.value, known.len-2.ensures.value)))
+
+pub deletion-has_passed-returns-then-reached-until {𝓁} : needs.deletion-has_passed-returns-then-reached-until-goal {𝓁}
+deletion-has_passed-returns-then-reached-until known =
+    grind (known.loop-timeline.invariant.2, known.if-reached-until.is,
+      drop_next known.args.until.now known.loop-timeline.timeline known.element-until.is,
+      drop_next known.args.reached.now known.loop-timeline.timeline known.element-reached.is)
+
+pub deletion-has_passed-loop-timeline-preserved {𝓁} : needs.deletion-has_passed-loop-timeline-preserved-goal {𝓁}
+deletion-has_passed-loop-timeline-preserved known =
+    (omega only (known.timeline.is, known.loop-timeline-test.is, known.len-3.ensures.value),
+     known.loop-timeline.invariant.1,
+     grind (known.loop-timeline.invariant.2, known.if-reached-until.is, known.timeline.is,
+       drop_next known.args.until.now known.loop-timeline.timeline known.element-until.is,
+       drop_next known.args.reached.now known.loop-timeline.timeline known.element-reached.is))

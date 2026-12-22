@@ -1,0 +1,32 @@
+-- What each abstract access means, as `src/lib.rt` computes it.
+
+from RattleGenerated.Prelude use bit_or, cond, ℕ
+from Rattle.rhi.types use
+    Clear, CopyDst, CopySrc, DepthRead, DepthWrite, Discard, HostRead, IndexRead, IndirectArgs, Load, Present,
+    RenderTarget, ShaderRead, ShaderReadWrite, ShaderWrite, Undefined, command-Access as Access, command-LoadOp as LoadOp,
+    command-Stages as Stages
+use Rattle.rhi_model.types as model
+from Rattle.rhi_semantics.types use Meaning
+
+abbrev pub shader_stages : Stages → ℕ
+shader_stages stages = bit_or (bit_or (cond stages.vertex 4 0) (cond stages.fragment 16 0)) (cond stages.compute 128 0)
+
+abbrev pub read_by : LoadOp → ℕ → ℕ
+read_by Load access = access
+read_by Clear _ = 0
+read_by Discard _ = 0
+
+abbrev pub meaning : Access → Meaning
+meaning Undefined = record { stages = 1023; access = 3968; layout = model.Undefined }
+meaning (RenderTarget load) = record { stages = 64; access = bit_or (read_by load 8) 256; layout = model.ColorAttachment }
+meaning (DepthWrite load) = record { stages = 40; access = bit_or (read_by load 16) 512; layout = model.DepthAttachment }
+meaning DepthRead = record { stages = 40; access = 16; layout = model.DepthReadOnly }
+meaning (ShaderRead stages) = record { stages = shader_stages stages; access = 4; layout = model.ShaderReadOnly }
+meaning (ShaderWrite stages) = record { stages = shader_stages stages; access = 128; layout = model.General }
+meaning (ShaderReadWrite stages) = record { stages = shader_stages stages; access = 132; layout = model.General }
+meaning IndexRead = record { stages = 2; access = 2; layout = model.General }
+meaning IndirectArgs = record { stages = 1; access = 1; layout = model.General }
+meaning CopySrc = record { stages = 256; access = 32; layout = model.CopySource }
+meaning CopyDst = record { stages = 256; access = 1024; layout = model.CopyDestination }
+meaning Present = record { stages = 0; access = 0; layout = model.Present }
+meaning HostRead = record { stages = 512; access = 2112; layout = model.General }

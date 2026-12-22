@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "rhi_vulkan",
+    cc_deps = ["//vk_shim"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//rhi",
+        "//rhi_model",
+        "//rhi_semantics",
+        "@rattle//library/std",
+    ],
+)

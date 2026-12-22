@@ -1,0 +1,244 @@
+mod khronos;
+
+use crate::{access, stage, Access, Barrier, Checker, Command, Layout, Problem, Queue, Range, Transition};
+
+const IMAGE: u64 = 1;
+const FRAMES: u32 = 7;
+
+fn all_of(resource: u64) -> Range {
+    Range { resource, first_mip: 0, mips: 1, first_layer: 0, layers: 1 }
+}
+
+pub(super) fn uses(queue: Queue, stages: u32, access: u32, layout: Option<Layout>) -> Command {
+    Command::Access(Access { queue, stages, access, range: all_of(IMAGE), layout })
+}
+
+fn dispatch_write() -> Command {
+    uses(Queue::Graphics, stage::COMPUTE_SHADER, access::SHADER_WRITE, None)
+}
+
+fn read_in(stages: u32) -> Command {
+    uses(Queue::Graphics, stages, access::SHADER_READ, None)
+}
+
+pub(super) fn barrier(source: (u32, u32), destination: (u32, u32), transition: Option<Transition>) -> Command {
+    Command::Barrier(Barrier {
+        queue: Queue::Graphics,
+        source_stages: source.0,
+        source_access: source.1,
+        destination_stages: destination.0,
+        destination_access: destination.1,
+        range: all_of(IMAGE),
+        transition,
+    })
+}
+
+pub(super) fn signal(queue: Queue, value: u64) -> Command {
+    Command::Signal { queue, timeline: FRAMES, value }
+}
+
+pub(super) fn wait(queue: Queue, value: u64, stages: u32) -> Command {
+    Command::Wait { queue, timeline: FRAMES, value, stages }
+}
+
+/// Runs the commands on one new resource. All but the last have to pass.
+#[partial]
+pub(super) fn last_result(commands: &[Command]) -> Result<(), Problem>
+    panics_only_if { ⊤ }
+{
+    let mut checker = Checker::new();
+    checker.create(IMAGE, 1, 1);
+    let mut result = Ok(());
+    for command in commands {
+        assert!(result.is_ok());
+        result = match checker.run(command) {
+            Ok(()) => Ok(()),
+            Err(violation) => Err(violation.problem),
+        };
+    }
+    result
+}
+
+#[test]
+#[partial]
+fn a_read_after_a_write_needs_a_barrier()
+    panics_only_if { ⊤ }
+{
+    let write_to_read =
+        barrier((stage::COMPUTE_SHADER, access::SHADER_WRITE), (stage::FRAGMENT_SHADER, access::SHADER_READ), None);
+    assert!(last_result(&[dispatch_write(), write_to_read, read_in(stage::FRAGMENT_SHADER)]) == Ok(()));
+    assert!(
+        last_result(&[dispatch_write(), read_in(stage::FRAGMENT_SHADER)]) == Err(Problem::UnorderedAfterWrite)
+    );
+    assert!(
+        last_result(&[dispatch_write(), write_to_read, read_in(stage::VERTEX_SHADER)])
+            == Err(Problem::UnorderedAfterWrite)
+    );
+}
+
+#[test]
+#[partial]
+fn a_barrier_without_the_write_access_makes_nothing_available()
+    panics_only_if { ⊤ }
+{
+    let execution_only = barrier((stage::COMPUTE_SHADER, 0), (stage::FRAGMENT_SHADER, access::SHADER_READ), None);
+    assert!(
+        last_result(&[dispatch_write(), execution_only, read_in(stage::FRAGMENT_SHADER)])
+            == Err(Problem::UnorderedAfterWrite)
+    );
+}
+
+#[test]
+#[partial]
+fn a_write_after_a_read_needs_only_an_execution_dependency()
+    panics_only_if { ⊤ }
+{
+    let to_vertex =
+        barrier((stage::COMPUTE_SHADER, access::SHADER_WRITE), (stage::ALL, access::ALL), None);
+    let after_read = barrier((stage::VERTEX_SHADER, 0), (stage::COMPUTE_SHADER, 0), None);
+    let start = (dispatch_write(), to_vertex, read_in(stage::VERTEX_SHADER));
+    assert!(last_result(&[start.0, start.1, start.2, after_read, dispatch_write()]) == Ok(()));
+    assert!(last_result(&[start.0, start.1, start.2, dispatch_write()]) == Err(Problem::UnorderedAfterRead));
+}
+
+#[test]
+#[partial]
+fn barriers_chain_only_through_a_shared_stage()
+    panics_only_if { ⊤ }
+{
+    let first = barrier((stage::COMPUTE_SHADER, access::SHADER_WRITE), (stage::COPY, 0), None);
+    let joined = barrier((stage::COPY, 0), (stage::FRAGMENT_SHADER, access::SHADER_READ), None);
+    let apart = barrier((stage::VERTEX_SHADER, 0), (stage::FRAGMENT_SHADER, access::SHADER_READ), None);
+    let read = read_in(stage::FRAGMENT_SHADER);
+    assert!(last_result(&[dispatch_write(), first, joined, read]) == Ok(()));
+    assert!(last_result(&[dispatch_write(), first, apart, read]) == Err(Problem::UnorderedAfterWrite));
+}
+
+#[test]
+#[partial]
+fn queues_are_ordered_by_a_signal_and_a_wait_for_at_least_its_value()
+    panics_only_if { ⊤ }
+{
+    let write = uses(Queue::AsyncCompute, stage::COMPUTE_SHADER, access::SHADER_WRITE, None);
+    let read = read_in(stage::FRAGMENT_SHADER);
+    let (early, late) = (signal(Queue::Transfer, 1), signal(Queue::AsyncCompute, 2));
+    assert!(last_result(&[write, early, late, wait(Queue::Graphics, 2, stage::ALL), read]) == Ok(()));
+    assert!(
+        last_result(&[write, early, late, wait(Queue::Graphics, 1, stage::ALL), read])
+            == Err(Problem::UnorderedAfterWrite)
+    );
+    assert!(
+        last_result(&[write, early, late, wait(Queue::Graphics, 2, stage::COPY), read])
+            == Err(Problem::UnorderedAfterWrite)
+    );
+    assert!(last_result(&[write, read]) == Err(Problem::UnorderedAfterWrite));
+}
+
+#[test]
+#[partial]
+fn timelines_cannot_deadlock_or_go_back()
+    panics_only_if { ⊤ }
+{
+    assert!(last_result(&[wait(Queue::Graphics, 1, stage::ALL)]) == Err(Problem::WaitBeforeSignal));
+    let twice = [signal(Queue::Graphics, 3), signal(Queue::Graphics, 3)];
+    assert!(last_result(&twice) == Err(Problem::SignalNotIncreasing));
+}
+
+#[test]
+#[partial]
+fn a_transition_sets_the_layout_and_may_discard()
+    panics_only_if { ⊤ }
+{
+    let to_color = barrier(
+        (stage::COLOR_OUTPUT, 0),
+        (stage::COLOR_OUTPUT, access::COLOR_WRITE),
+        Some(Transition { from: Layout::Undefined, to: Layout::ColorAttachment }),
+    );
+    let draw = uses(Queue::Graphics, stage::COLOR_OUTPUT, access::COLOR_WRITE, Some(Layout::ColorAttachment));
+    let to_read = |from: Layout| {
+        barrier(
+            (stage::COLOR_OUTPUT, access::COLOR_WRITE),
+            (stage::FRAGMENT_SHADER, access::SHADER_READ),
+            Some(Transition { from, to: Layout::ShaderReadOnly }),
+        )
+    };
+    let sample =
+        uses(Queue::Graphics, stage::FRAGMENT_SHADER, access::SHADER_READ, Some(Layout::ShaderReadOnly));
+    assert!(last_result(&[to_color, draw, to_read(Layout::ColorAttachment), sample]) == Ok(()));
+    assert!(last_result(&[to_color, draw, sample]) == Err(Problem::WrongLayout));
+    assert!(last_result(&[to_color, draw, to_read(Layout::Undefined), sample]) == Err(Problem::UndefinedContents));
+    assert!(last_result(&[to_color, draw, to_read(Layout::CopySource)]) == Err(Problem::WrongLayout));
+}
+
+#[test]
+#[partial]
+fn the_cpu_waits_before_reusing_memory_and_flushes_before_reading()
+    panics_only_if { ⊤ }
+{
+    let upload = uses(Queue::Host, stage::HOST, access::HOST_WRITE, None);
+    let submit = Command::Submit { queue: Queue::Graphics };
+    let copy = uses(Queue::Graphics, stage::COPY, access::COPY_READ, None);
+    let done = Command::HostWait { timeline: FRAMES, value: 1 };
+    let finish = signal(Queue::Graphics, 1);
+    assert!(last_result(&[upload, upload, submit, copy, finish, done, upload]) == Ok(()));
+    assert!(last_result(&[upload, submit, copy, finish, upload]) == Err(Problem::UnorderedAfterRead));
+    assert!(last_result(&[upload, copy]) == Err(Problem::UnorderedAfterWrite));
+
+    let write = uses(Queue::Graphics, stage::COPY, access::COPY_WRITE, None);
+    let to_host = barrier((stage::COPY, access::COPY_WRITE), (stage::HOST, access::HOST_READ), None);
+    let read_back = uses(Queue::Host, stage::HOST, access::HOST_READ, None);
+    assert!(last_result(&[write, to_host, finish, done, read_back]) == Ok(()));
+    assert!(last_result(&[write, finish, done, read_back]) == Err(Problem::UnorderedAfterWrite));
+    assert!(last_result(&[write, to_host, finish, read_back]) == Err(Problem::UnorderedAfterWrite));
+}
+
+#[test]
+#[partial]
+fn a_write_is_remembered_for_any_number_of_frames()
+    panics_only_if { ⊤ }
+{
+    let mut checker = Checker::new();
+    checker.create(IMAGE, 1, 1);
+    assert!(checker.run(&dispatch_write()).is_ok());
+    for frame in 1..100u64 {
+        assert!(checker.run(&signal(Queue::Graphics, frame)).is_ok());
+        assert!(checker.run(&Command::HostWait { timeline: FRAMES, value: frame }).is_ok());
+    }
+    assert!(checker.run(&read_in(stage::FRAGMENT_SHADER)).is_err());
+}
+
+/// The barrier shows the GPU's write to CPU writes alone, so the CPU can't read what it left of that.
+#[test]
+#[partial]
+fn a_partial_cpu_write_does_not_show_the_rest()
+    panics_only_if { ⊤ }
+{
+    let gpu_write = uses(Queue::Graphics, stage::COPY, access::COPY_WRITE, None);
+    let to_host = |shown: u32| barrier((stage::COPY, access::COPY_WRITE), (stage::HOST, shown), None);
+    let (finish, done) = (signal(Queue::Graphics, 1), Command::HostWait { timeline: FRAMES, value: 1 });
+    let cpu_write = uses(Queue::Host, stage::HOST, access::HOST_WRITE, None);
+    assert!(
+        last_result(&[gpu_write, to_host(access::HOST_WRITE), finish, done, cpu_write])
+            == Err(Problem::UnorderedAfterWrite)
+    );
+    assert!(last_result(&[gpu_write, to_host(access::HOST), finish, done, cpu_write]) == Ok(()));
+}
+
+/// A submission shows the GPU what the CPU wrote, but not what the GPU itself wrote before that.
+#[test]
+#[partial]
+fn a_submission_does_not_show_an_older_gpu_write()
+    panics_only_if { ⊤ }
+{
+    let gpu_write = uses(Queue::Graphics, stage::COPY, access::COPY_WRITE, None);
+    let to_host = barrier((stage::COPY, access::COPY_WRITE), (stage::HOST, access::HOST), None);
+    let (finish, done) = (signal(Queue::Graphics, 1), Command::HostWait { timeline: FRAMES, value: 1 });
+    let cpu_write = uses(Queue::Host, stage::HOST, access::HOST_WRITE, None);
+    let submit = Command::Submit { queue: Queue::Graphics };
+    let read = read_in(stage::VERTEX_SHADER);
+    assert!(
+        last_result(&[gpu_write, to_host, finish, done, cpu_write, submit, read]) == Err(Problem::UnorderedAfterWrite)
+    );
+    let show = barrier((stage::HOST, 0), (stage::VERTEX_SHADER, access::SHADER_READ), None);
+    assert!(last_result(&[gpu_write, to_host, finish, done, cpu_write, submit, show, read]) == Ok(()));
+}

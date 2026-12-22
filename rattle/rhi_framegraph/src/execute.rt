@@ -1,0 +1,60 @@
+use std::vec::Vec;
+
+use rhi::backend::{Device, DeviceError, QueueKind, Submission};
+use rhi::command::{Access, CommandList, Use};
+
+use crate::planner::{Batch, Pass, Plan};
+
+/// Records what each pass does. The barriers are already recorded.
+pub trait Recorder<List> {
+    fn record(&mut self, pass: usize, list: &mut List);
+}
+
+/// Records and submits a plan. `pools` has one for each queue, by `timeline_of`.
+pub fn execute<D: Device, R: Recorder<D::List>>(
+    device: &D,
+    pools: &mut [D::Pool; 3],
+    passes: &[Pass],
+    plan: Plan,
+    recorder: &mut R,
+) -> Result<(), DeviceError> {
+    for batch in plan.batches {
+        let mut list = device.begin_list(&mut pools[queue_index(batch.queue)])?;
+        for planned in &batch.passes {
+            list.barrier(&planned.barriers);
+            if let Some(pass) = passes.get(planned.pass) {
+                list.declare_shader_access(&shader_uses(pass));
+            }
+            recorder.record(planned.pass, &mut list);
+        }
+        let mut lists = Vec::new();
+        lists.push(list);
+        let mut signals = Vec::new();
+        signals.push(batch.signal);
+        let Batch { queue, waits, acquired, presented, .. } = batch;
+        device.submit(queue, Submission { lists, waits, signals, acquired, presented })?;
+    }
+    Ok(())
+}
+
+fn queue_index(queue: QueueKind) -> usize
+    ensures { result < 3 }
+{
+    match queue {
+        QueueKind::Graphics => 0,
+        QueueKind::AsyncCompute => 1,
+        QueueKind::Transfer => 2,
+    }
+}
+
+/// Other commands show what they touch by themselves.
+fn shader_uses(pass: &Pass) -> Vec<Use> {
+    let mut uses = Vec::new();
+    for used in &pass.uses {
+        match used.access {
+            Access::ShaderRead(_) | Access::ShaderWrite(_) | Access::ShaderReadWrite(_) => uses.push(*used),
+            _ => {}
+        }
+    }
+    uses
+}

@@ -1,0 +1,122 @@
+//! What a command list records.
+
+use std::vec::Vec;
+
+use crate::resource::{BufferRange, ComputePipeline, GraphicsPipeline, Handle, ResourceRange, Texture};
+
+/// A set of shader stages.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Stages {
+    pub vertex: bool,
+    pub fragment: bool,
+    pub compute: bool,
+}
+
+impl Stages {
+    pub const VERTEX: Stages = Stages { vertex: true, fragment: false, compute: false };
+    pub const FRAGMENT: Stages = Stages { vertex: false, fragment: true, compute: false };
+    pub const COMPUTE: Stages = Stages { vertex: false, fragment: false, compute: true };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Access {
+    /// The contents may be discarded.
+    Undefined,
+    /// It reads what was there only with `LoadOp::Load`.
+    RenderTarget(LoadOp),
+    /// The same goes for this one.
+    DepthWrite(LoadOp),
+    DepthRead,
+    ShaderRead(Stages),
+    ShaderWrite(Stages),
+    ShaderReadWrite(Stages),
+    IndexRead,
+    IndirectArgs,
+    CopySrc,
+    CopyDst,
+    Present,
+    HostRead,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Barrier {
+    pub resource: ResourceRange,
+    pub before: Access,
+    pub after: Access,
+}
+
+/// An access that a pass's shaders make.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Use {
+    pub resource: ResourceRange,
+    pub access: Access,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LoadOp {
+    Load,
+    Clear,
+    Discard,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StoreOp {
+    Store,
+    Discard,
+}
+
+/// One mip of one layer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TextureView {
+    pub texture: Handle<Texture>,
+    pub mip: u32,
+    pub layer: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Attachment {
+    pub view: TextureView,
+    pub load: LoadOp,
+    pub store: StoreOp,
+    /// What `LoadOp::Clear` writes: a color, or a depth in the first number.
+    pub clear: [f32; 4],
+}
+
+#[derive(Drop)]
+pub struct RenderingDesc {
+    pub width: u32,
+    pub height: u32,
+    pub colors: Vec<Attachment>,
+    pub depth: Option<Attachment>,
+    /// Whether the depth attachment is only tested against, so that shaders may read it too.
+    pub depth_read_only: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IndexFormat {
+    U16,
+    U32,
+}
+
+pub const PUSH_CONSTANT_BYTES: usize = 128;
+
+pub trait CommandList {
+    fn begin_rendering(&mut self, desc: &RenderingDesc);
+    fn end_rendering(&mut self);
+    fn set_graphics_pipeline(&mut self, pipeline: Handle<GraphicsPipeline>);
+    fn set_compute_pipeline(&mut self, pipeline: Handle<ComputePipeline>);
+    fn set_index_buffer(&mut self, indices: BufferRange, format: IndexFormat);
+    /// At most `PUSH_CONSTANT_BYTES`.
+    fn push_constants(&mut self, bytes: &[u8])
+        requires { length bytes.now ≤ 128 };
+    fn draw_indexed_indirect_count(&mut self, args: BufferRange, count: BufferRange, max: u32);
+    fn dispatch(&mut self, groups: [u32; 3]);
+    fn dispatch_indirect(&mut self, args: BufferRange);
+    fn copy_buffer(&mut self, source: BufferRange, destination: BufferRange);
+    fn copy_buffer_to_texture(&mut self, source: BufferRange, destination: TextureView);
+    fn copy_texture_to_buffer(&mut self, source: TextureView, destination: BufferRange);
+    fn barrier(&mut self, barriers: &[Barrier]);
+    /// Says what the shaders of the draws and dispatches up to the next barrier may touch, for the model to check.
+    /// Bindless commands don't show it. It records no GPU work.
+    fn declare_shader_access(&mut self, uses: &[Use]);
+}

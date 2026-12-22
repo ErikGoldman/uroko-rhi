@@ -1,0 +1,232 @@
+-- The answers to the goals of `SlotTable`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod SlotTable ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, None, Some, [], inl, inr, length, refl, ℕ, ◌++◌, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_set_same
+from Rattle.rhi.crate.proofs.Slots use
+    absent, beyond, distinct_front, distinct_pushed, free_after_front, free_kept, free_pushed, last_is_free,
+    last_not_in_front, live_phase, moved, not_in_free, others_pushed, others_set, phase_bound, popped
+from Rattle.rhi.specs use Distinct, FreeAreFree, Moves, Recycles, Reserves, generation_of, phase_at, phase_of
+from Rattle.rhi.types use Exhausted, Free, Live, Reserved, Retired, slots-Phase as Phase, slots-Slot as Slot
+use Rattle.rhi.crate.needs as needs
+from native.List use get_elem?, length-set, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- What the operations share
+
+abbrev Invariant : List Slot → List ℕ → ℕ → Type 0
+Invariant slots free capacity = FreeAreFree slots free × Distinct free × (length slots ≤ capacity)
+
+-- Changing a slot that isn't free.
+changed : (slots new : List Slot) (free : List ℕ) (capacity index : ℕ) (slot : Slot) {phase : Phase}
+    → new ≡ set slots index slot → phase_at slots index ≡ Some phase → phase ≢ Free
+    → Invariant slots free capacity → Invariant new free capacity
+changed slots new free capacity index slot is had differs (are_free, once, bounded) =
+    (subst (λ it. FreeAreFree it free) (sym is)
+       (free_kept slots free index slot (not_in_free slots free index had differs are_free) are_free),
+     once, omega only (bounded, ap length is, length-set slots index slot))
+
+moves : (slots new : List Slot) (index generation : ℕ) (phase : Phase) → index < length slots
+    → generation_of (get_elem? slots index) ≡ Some generation
+    → new ≡ set slots index (record { generation = generation; phase = phase }) → Moves slots index phase new
+moves slots new index generation phase below had is =
+    subst (λ it. Moves slots index phase it) (sym is) (moved slots index generation phase below had)
+
+-- ---- `is_live`
+
+pub slots-impl-SlotTable-is_live-returns-then-index-len {𝓁} :
+    needs.slots-impl-SlotTable-is_live-returns-then-index-len-goal {𝓁}
+slots-impl-SlotTable-is_live-returns-then-index-len known =
+    ((λ never. absurd (grind only never)),
+     (λ live. absurd (absent known.args.self.now.slots known.args.key.index known.args.key.generation
+       (omega only (known.if-index-len.is, known.len.ensures.value)) live)))
+
+-- ---- `reserve`
+
+reserve_split : {free rest : List ℕ} {last : ℕ} → free ≡ rest ++ [ last ] → (slots : List Slot) (capacity : ℕ)
+    → Invariant slots free capacity
+    → FreeAreFree slots (rest ++ [ last ]) × Distinct (rest ++ [ last ]) × (length slots ≤ capacity)
+reserve_split is slots capacity invariant = subst (λ it. Invariant slots it capacity) is invariant
+
+pub slots-impl-SlotTable-reserve-move_to-requires {𝓁} : needs.slots-impl-SlotTable-reserve-move_to-requires-goal {𝓁}
+slots-impl-SlotTable-reserve-move_to-requires known =
+    let old = known.args.self.old in
+    let is = popped old.free known.borrow-pop.new known.in-Some.field-0
+      (sym known.in-Some.is ∙ known.pop.ensures.last) known.pop.ensures.rest in
+    let invariant = known.ranges.self-invariant in
+    let (are_free, _, _) = reserve_split is old.slots old.capacity
+      (invariant.free_are_free, invariant.once, invariant.bounded) in
+    phase_bound old.slots known.in-Some.field-0 (last_is_free old.slots known.borrow-pop.new known.in-Some.field-0 are_free)
+
+pub slots-impl-SlotTable-reserve-invariant_of-self {𝓁} : needs.slots-impl-SlotTable-reserve-invariant_of-self-goal {𝓁}
+slots-impl-SlotTable-reserve-invariant_of-self known =
+    let old = known.args.self.old in
+    let rest = known.borrow-pop.new in
+    let last = known.in-Some.field-0 in
+    let is = popped old.free rest last (sym known.in-Some.is ∙ known.pop.ensures.last) known.pop.ensures.rest in
+    let invariant = known.ranges.self-invariant in
+    let (are_free, once, bounded) = reserve_split is old.slots old.capacity
+      (invariant.free_are_free, invariant.once, invariant.bounded) in
+    let slot : Slot = record { generation = known.move_to.result; phase = Reserved } in
+    let set_is = known.move_to.ensures.set in
+    record {
+      free_are_free = subst (λ it. FreeAreFree it rest) (sym set_is)
+        (free_kept old.slots rest last slot (last_not_in_front rest last once) (free_after_front old.slots rest last are_free));
+      once = distinct_front rest last once;
+      bounded = omega only (bounded, ap length set_is, length-set old.slots last slot);
+    }
+
+pub slots-impl-SlotTable-reserve-returns-in-Some-clause-taken {𝓁} :
+    needs.slots-impl-SlotTable-reserve-returns-in-Some-clause-taken-goal {𝓁}
+slots-impl-SlotTable-reserve-returns-in-Some-clause-taken known index result_is =
+    let old = known.args.self.old in
+    let last = known.in-Some.field-0 in
+    let is = popped old.free known.borrow-pop.new last
+      (sym known.in-Some.is ∙ known.pop.ensures.last) known.pop.ensures.rest in
+    let invariant = known.ranges.self-invariant in
+    let (are_free, _, _) = reserve_split is old.slots old.capacity
+      (invariant.free_are_free, invariant.once, invariant.bounded) in
+    let was_free = last_is_free old.slots known.borrow-pop.new last are_free in
+    let made : Reserves old.slots last known.borrow-move_to.new =
+      inl (was_free, moves old.slots known.borrow-move_to.new last known.move_to.result Reserved
+        (phase_bound old.slots last was_free) known.move_to.ensures.generation known.move_to.ensures.set) in
+    let same : last ≡ index = grind only result_is in
+    subst (λ it. Reserves old.slots it known.args.self.new.slots) same
+      (subst (λ it. Reserves old.slots last it.slots) (sym known.end-self) made)
+
+pub slots-impl-SlotTable-reserve-returns-clause-taken {𝓁} :
+    needs.slots-impl-SlotTable-reserve-returns-clause-taken-goal {𝓁}
+slots-impl-SlotTable-reserve-returns-clause-taken known index result_is =
+    let slots = known.args.self.old.slots in
+    let slot : Slot = record { generation = 0; phase = Reserved } in
+    let made : Reserves slots (length slots) (slots ++ [ slot ]) =
+      inr (beyond slots (length slots) (let same : length slots ≤ length slots = omega in same),
+        at_end slots slot, others_pushed slots slot) in
+    let same : length slots ≡ index = grind only (result_is, known.len-index.ensures.value) in
+    subst (λ it. Reserves slots it known.args.self.new.slots) same
+      (subst (λ it. Reserves slots (length slots) it.slots) (sym known.end-self)
+        (subst (λ it. Reserves slots (length slots) it) (sym known.push.ensures.value) made))
+
+-- ---- `publish`
+
+pub slots-impl-SlotTable-publish-move_to-generation-requires {𝓁} :
+    needs.slots-impl-SlotTable-publish-move_to-generation-requires-goal {𝓁}
+slots-impl-SlotTable-publish-move_to-generation-requires known =
+    phase_bound known.args.self.old.slots known.args.index known.requires
+
+pub slots-impl-SlotTable-publish-invariant_of-self {𝓁} : needs.slots-impl-SlotTable-publish-invariant_of-self-goal {𝓁}
+slots-impl-SlotTable-publish-invariant_of-self known =
+    let old = known.args.self.old in
+    let invariant = known.ranges.self-invariant in
+    let (are_free, once, bounded) = changed old.slots known.borrow-move_to.new old.free old.capacity known.args.index
+      (record { generation = known.move_to-generation.result; phase = Live }) known.move_to-generation.ensures.set
+      known.requires (λ same. absurd (grind only same)) (invariant.free_are_free, invariant.once, invariant.bounded) in
+    record { free_are_free = are_free; once = once; bounded = bounded }
+
+pub slots-impl-SlotTable-publish-returns-clause-moves {𝓁} :
+    needs.slots-impl-SlotTable-publish-returns-clause-moves-goal {𝓁}
+slots-impl-SlotTable-publish-returns-clause-moves known =
+    let slots = known.args.self.old.slots in
+    subst (λ it. Moves slots known.args.index Live it.slots) (sym known.end-self)
+      (moves slots known.borrow-move_to.new known.args.index known.move_to-generation.result Live
+        (phase_bound slots known.args.index known.requires)
+        known.move_to-generation.ensures.generation known.move_to-generation.ensures.set)
+
+-- ---- `retire`
+
+pub slots-impl-SlotTable-retire-move_to-requires {𝓁} : needs.slots-impl-SlotTable-retire-move_to-requires-goal {𝓁}
+slots-impl-SlotTable-retire-move_to-requires known =
+    at_bound known.args.self.old.slots known.args.key.index (known.is_live.ensures.value.0 known.if-not-is_live.is)
+
+pub slots-impl-SlotTable-retire-invariant_of-self {𝓁} : needs.slots-impl-SlotTable-retire-invariant_of-self-goal {𝓁}
+slots-impl-SlotTable-retire-invariant_of-self known =
+    let old = known.args.self.old in
+    let key = known.args.key in
+    let invariant = known.ranges.self-invariant in
+    let live = known.is_live.ensures.value.0 known.if-not-is_live.is in
+    let (are_free, once, bounded) = changed old.slots known.borrow-move_to.new old.free old.capacity key.index
+      (record { generation = known.move_to.result; phase = Retired }) known.move_to.ensures.set
+      (live_phase old.slots key.index key.generation live) (λ same. absurd (grind only same))
+      (invariant.free_are_free, invariant.once, invariant.bounded) in
+    record { free_are_free = are_free; once = once; bounded = bounded }
+
+pub slots-impl-SlotTable-retire-returns-clause-moves {𝓁} :
+    needs.slots-impl-SlotTable-retire-returns-clause-moves-goal {𝓁}
+slots-impl-SlotTable-retire-returns-clause-moves known _ =
+    let slots = known.args.self.old.slots in
+    let index = known.args.key.index in
+    subst (λ it. Moves slots index Retired it.slots) (sym known.end-self)
+      (moves slots known.borrow-move_to.new index known.move_to.result Retired
+        (at_bound slots index (known.is_live.ensures.value.0 known.if-not-is_live.is))
+        known.move_to.ensures.generation known.move_to.ensures.set)
+
+-- ---- `recycle`
+
+pub slots-impl-SlotTable-recycle-slot_at-generation-requires {𝓁} :
+    needs.slots-impl-SlotTable-recycle-slot_at-generation-requires-goal {𝓁}
+slots-impl-SlotTable-recycle-slot_at-generation-requires known =
+    phase_bound known.args.self.old.slots known.args.index known.requires
+
+pub slots-impl-SlotTable-recycle-move_to-requires {𝓁} : needs.slots-impl-SlotTable-recycle-move_to-requires-goal {𝓁}
+slots-impl-SlotTable-recycle-move_to-requires known =
+    phase_bound known.args.self.old.slots known.args.index known.requires
+
+pub slots-impl-SlotTable-recycle-set_slot-requires {𝓁} : needs.slots-impl-SlotTable-recycle-set_slot-requires-goal {𝓁}
+slots-impl-SlotTable-recycle-set_slot-requires known =
+    phase_bound known.args.self.old.slots known.args.index known.requires
+
+pub slots-impl-SlotTable-recycle-invariant_of-self {𝓁} : needs.slots-impl-SlotTable-recycle-invariant_of-self-goal {𝓁}
+slots-impl-SlotTable-recycle-invariant_of-self known =
+    let old = known.args.self.old in
+    let invariant = known.ranges.self-invariant in
+    let (are_free, once, bounded) = changed old.slots known.borrow-move_to.new old.free old.capacity known.args.index
+      (record { generation = known.move_to.result; phase = Exhausted }) known.move_to.ensures.set
+      known.requires (λ same. absurd (grind only same)) (invariant.free_are_free, invariant.once, invariant.bounded) in
+    record { free_are_free = are_free; once = once; bounded = bounded }
+
+pub slots-impl-SlotTable-recycle-returns-then-generation-eq4294967295 {𝓁} :
+    needs.slots-impl-SlotTable-recycle-returns-then-generation-eq4294967295-goal {𝓁}
+slots-impl-SlotTable-recycle-returns-then-generation-eq4294967295 known =
+    let slots = known.args.self.old.slots in
+    let index = known.args.index in
+    let (phase, generation, others) = moves slots known.borrow-move_to.new index known.move_to.result Exhausted
+      (phase_bound slots index known.requires) known.move_to.ensures.generation known.move_to.ensures.set in
+    let made : Recycles slots index known.borrow-move_to.new = (inr (phase, generation), others) in
+    subst (λ it. Recycles slots index it.slots) (sym known.end-self) made
+
+pub slots-impl-SlotTable-recycle-invariant_of-self-2 {𝓁} :
+    needs.slots-impl-SlotTable-recycle-invariant_of-self-2-goal {𝓁}
+slots-impl-SlotTable-recycle-invariant_of-self-2 known =
+    let old = known.args.self.old in
+    let index = known.args.index in
+    let invariant = known.ranges.self-invariant in
+    let slot : Slot = record { generation = known.slot_at-generation.result.generation + 1; phase = Free } in
+    let set_is = known.set_slot.ensures.value in
+    let apart = not_in_free old.slots old.free index known.requires (λ same. absurd (grind only same)) invariant.free_are_free in
+    let is_free : phase_at (set old.slots index slot) index ≡ Some Free =
+      ap phase_of (at_set_same old.slots index slot (phase_bound old.slots index known.requires)) in
+    let kept = free_kept old.slots old.free index slot apart invariant.free_are_free in
+    record {
+      free_are_free = subst (λ it. FreeAreFree known.borrow-set_slot.new it) (sym known.push.ensures.value)
+        (subst (λ it. FreeAreFree it (old.free ++ [ index ])) (sym set_is)
+          (free_pushed (set old.slots index slot) old.free index is_free kept));
+      once = subst Distinct (sym known.push.ensures.value) (distinct_pushed old.free index apart invariant.once);
+      bounded = omega only (invariant.bounded, ap length set_is, length-set old.slots index slot);
+    }
+
+pub slots-impl-SlotTable-recycle-returns {𝓁} : needs.slots-impl-SlotTable-recycle-returns-goal {𝓁}
+slots-impl-SlotTable-recycle-returns known =
+    let slots = known.args.self.old.slots in
+    let index = known.args.index in
+    let old = known.slot_at-generation.result in
+    let slot : Slot = record { generation = old.generation + 1; phase = Free } in
+    let made : Recycles slots index (set slots index slot) =
+      (inl (old.generation, ap generation_of known.slot_at-generation.ensures.value,
+         at_set_same slots index slot (phase_bound slots index known.requires)),
+       others_set slots index slot) in
+    subst (λ it. Recycles slots index it.slots) (sym known.end-self)
+      (subst (λ it. Recycles slots index it) (sym known.set_slot.ensures.value) made)

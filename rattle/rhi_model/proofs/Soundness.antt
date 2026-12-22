@@ -1,0 +1,627 @@
+-- The checker is sound: a history that it runs without a problem is free of hazards, by the definition of
+-- `specs/Ordering.antt`.
+
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, not, refl, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌||◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌⊎◌
+from Rattle.rhi_model.crate.proofs.Masks use both, contains_has, either, meets_has, meets_if, same_queue_is
+from Rattle.rhi_model.crate.proofs.Memory use IsShown, Recalls, TracksWrite, recalls_still, write_follows
+from Rattle.rhi_model.crate.proofs.Recording use
+    Grounded, Precedes, Sees, WellFormed, finds, grounded_follows, grounded_new, grounded_transition, in_needed,
+    is_well_formed, new_reaches, recalls_itself, recalls_older, tracks_itself, tracks_older, transition_recalls_itself,
+    transition_recalls_older, transition_tracks_itself, transition_tracks_older
+from Rattle.rhi_model.crate.proofs.Tracking use Tracks, chains, event_follows, tracks_still
+from Rattle.rhi_model.specs.Ordering use
+    AfterRead, AfterWrite, Available, BeforeSignal, Event, Extends, Follows, Has, HazardFree, History, IsTransition, Makes, Visible,
+    Writes, accesses, orders, queue_of, runs_all, then_runs, transitions
+from Rattle.rhi_model.specs.State use
+    WRITE_ACCESS, all_chain, all_reach, allows, available_after, chains_to, contains, covers, event_after, events_after,
+    following, has_layout, in_first_scope, is_by, is_only_host, layout_allows, makes_way, may_transition, needed,
+    new_event, new_state, on, recording, runs, runs_transition, same_queue, shows, transitioning, well_formed, without, write_after,
+    write_by, write_by_transition, write_follows as write_follows_spec, writes
+from Rattle.rhi_model.types use
+    HostWait, Signal, Submit, Wait, stream-Access as Access, stream-Barrier as Barrier, stream-Command as Command,
+    stream-Queue as Queue, stream-Subresource as Subresource, stream-Transition as Transition,
+    subresource-Event as Record, subresource-State as State, subresource-Write as Write
+use Rattle.rhi_model.types as types
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Lists and options
+
+abbrev tail_of : History → History
+tail_of [] = []
+tail_of (_ ∷ rest) = rest
+
+abbrev head_or : Command → History → Command
+head_or otherwise [] = otherwise
+head_or _ (first ∷ _) = first
+
+-- Where an earlier command is: it is the last one, or is before that.
+split : (command : Command) (history newer older : History) (first : Command)
+    → command ∷ history ≡ newer ++ (first ∷ older)
+    → ((newer ≡ []) × (command ≡ first) × (history ≡ older))
+      ⊎ ((rest : History) × (newer ≡ command ∷ rest) × (history ≡ rest ++ (first ∷ older)))
+split command _ [] _ _ is = inl (refl, ap (head_or command) is, ap tail_of is)
+split command _ (other ∷ rest) _ _ is =
+    inr (rest, ap (λ it. it ∷ rest) (sym (ap (head_or command) is)), ap tail_of is)
+
+abbrev pub Among : Record → List Record → Type 0
+Among _ [] = ⊥
+Among it (first ∷ rest) = (it ≡ first) ⊎ Among it rest
+
+among_after : (it : Record) (all : List Record) (command : Command) → Among it all
+    → Among (event_after it command) (events_after all command)
+among_after _ [] _ never = elim never [ ]
+among_after it (_ ∷ _) command (inl here) = inl (ap (λ e. event_after e command) here)
+among_after it (_ ∷ rest) command (inr later) = inr (among_after it rest command later)
+
+among_front : (it : Record) (all : List Record) (last : Record) → Among it all → Among it (all ++ [ last ])
+among_front _ [] _ never = elim never [ ]
+among_front _ (_ ∷ _) _ (inl here) = inl here
+among_front it (_ ∷ rest) last (inr later) = inr (among_front it rest last later)
+
+among_last : (all : List Record) (last : Record) → Among last (all ++ [ last ])
+among_last [] _ = inl refl
+among_last (_ ∷ rest) last = inr (among_last rest last)
+
+kept : (it : Record) (all : List Record) (queue : Queue) (stages : ℕ) → is_by it queue stages ≡ false → Among it all
+    → Among it (without all queue stages)
+kept _ [] _ _ _ never = elim never [ ]
+kept it (first ∷ rest) queue stages other among = go (is_by first queue stages) refl (kept it rest queue stages other) among
+  where
+    go : (b : Bool) → is_by first queue stages ≡ b → (Among it rest → Among it (without rest queue stages))
+        → (it ≡ first) ⊎ Among it rest
+        → Among it (cond b (without rest queue stages) (first ∷ without rest queue stages))
+    go false _ _ (inl here) = inl here
+    go false _ again (inr later) = inr (again later)
+    go true is _ (inl here) = absurd (grind only (ap (λ e. is_by e queue stages) here, is, other))
+    go true _ again (inr later) = again later
+
+reaching_all : (all : List Record) (queue : Queue) (stages : ℕ) (it : Record) → all_reach all queue stages ≡ true
+    → Among it all → contains (on it.reached queue) stages ≡ true
+reaching_all [] _ _ _ _ never = elim never [ ]
+reaching_all (first ∷ rest) queue stages it is (inl here) =
+    ap (λ e. contains (on e.reached queue) stages) here ∙ (both {a = contains (on first.reached queue) stages} is).0
+reaching_all (first ∷ rest) queue stages it is (inr later) =
+    reaching_all rest queue stages it (both {a = contains (on first.reached queue) stages} is).1 later
+
+chaining_all : (all : List Record) (barrier : Barrier) (it : Record) → all_chain all barrier ≡ true → Among it all
+    → chains_to it barrier ≡ true
+chaining_all [] _ _ _ never = elim never [ ]
+chaining_all (first ∷ rest) barrier it is (inl here) =
+    ap (λ e. chains_to e barrier) here ∙ (both {a = chains_to first barrier} is).0
+chaining_all (first ∷ rest) barrier it is (inr later) =
+    chaining_all rest barrier it (both {a = chains_to first barrier} is).1 later
+
+-- ---- What the state knows of each event so far
+
+-- The last write is ordered after the event, or is it.
+pub record ByWrite (state : State) (event : Event) (later : History) : Type 0 where
+  pub write : Write
+  pub is : state.write ≡ Some write
+  pub tracks : Tracks write.event event later
+  pub recalls : Writes event → Recalls write state.at event later
+
+-- No write came after the event, which only reads.
+pub record ByRead (state : State) (event : Event) (later : History) : Type 0 where
+  pub read : Record
+  pub among : Among read state.reads
+  pub tracks : Tracks read event later
+  pub only_reads : ¬ Writes event
+
+abbrev Remembers : State → Event → History → Type 0
+Remembers state event later = ByWrite state event later ⊎ ByRead state event later
+
+pub record Knows (state : State) (history : History) : Type 0 where
+  pub grounded : (write : Write) → state.write ≡ Some write → Grounded write
+  pub remembers : (newer older : History) (first : Command) (event : Event) → history ≡ newer ++ (first ∷ older)
+      → Makes state.at first event → Remembers state event newer
+
+-- Every event so far is ordered before the command's.
+abbrev Ordered : State → History → Command → Type 0
+Ordered state history command = (newer older : History) (first : Command) (next event : Event)
+    → history ≡ newer ++ (first ∷ older) → Makes state.at command next → Makes state.at first event
+    → (Writes event → AfterWrite state.at event newer next) × (Writes next → AfterRead event newer next)
+
+pub record Advances (old : State) (history : History) (command : Command) (new : State) : Type 0 where
+  pub knows : Knows new (command ∷ history)
+  pub ordered : Ordered old history command
+  pub same_place : new.at ≡ old.at
+
+-- ---- Commands with no event here
+
+none_ordered : (state : State) (history : History) (command : Command)
+    → ((event : Event) → ¬ Makes state.at command event) → Ordered state history command
+none_ordered _ _ _ none _ _ _ next _ _ made _ = absurd (none next made)
+
+written : (write : Option Write) (command : Command) (at : Subresource) (after : Write)
+    → write_follows_spec write command at ≡ Some after
+    → (before : Write) × (write ≡ Some before) × (after ≡ write_after before command at)
+written None _ _ _ is = absurd (grind only is)
+written (Some before) command at after is = (before, refl, grind only is)
+
+following_knows : (state : State) (history : History) (command : Command)
+    → ((event : Event) → ¬ Makes state.at command event) → Knows state history
+    → Knows (following state command) (command ∷ history)
+following_knows state history command none knows = record {
+  grounded = λ after is.
+    let (before, was, after_is) = written state.write command state.at after is in
+    subst Grounded (sym after_is) (grounded_follows before command state.at (knows.grounded before was));
+  remembers = λ newer older first event is made. elim (split command history newer older first is) [
+    | inl (_, same, _) ↦ absurd (none event (subst (λ c. Makes state.at c event) (sym same) made))
+    | inr (rest, newer_is, before_is) ↦ subst (Remembers (following state command) event) (sym newer_is)
+        (elim (knows.remembers rest older first event before_is made) [
+          | inl by ↦ inl (record {
+              write = write_after by.write command state.at;
+              is = ap (λ w. write_follows_spec w command state.at) by.is;
+              tracks = event_follows by.write.event event rest command by.tracks;
+              recalls = λ is_write.
+                (write_follows by.write state.at event rest command
+                  (record { tracks = by.tracks; recalls = by.recalls is_write })).recalls;
+            })
+          | inr by ↦ inr (record {
+              read = event_after by.read command;
+              among = among_after by.read state.reads command by.among;
+              tracks = event_follows by.read event rest command by.tracks;
+              only_reads = by.only_reads;
+            })
+        ])
+  ];
+}
+
+-- An access to something else leaves the state as it was.
+unchanged_knows : (state : State) (history : History) (command : Command)
+    → ((event : Event) → ¬ Makes state.at command event) → Knows state history → Knows state (command ∷ history)
+unchanged_knows state history command none knows = record {
+  grounded = knows.grounded;
+  remembers = λ newer older first event is made. elim (split command history newer older first is) [
+    | inl (_, same, _) ↦ absurd (none event (subst (λ c. Makes state.at c event) (sym same) made))
+    | inr (rest, newer_is, before_is) ↦ subst (Remembers state event) (sym newer_is)
+        (elim (knows.remembers rest older first event before_is made) [
+          | inl by ↦ inl (record {
+              write = by.write;
+              is = by.is;
+              tracks = tracks_still command by.tracks;
+              recalls = λ is_write. recalls_still command (by.recalls is_write);
+            })
+          | inr by ↦ inr (record {
+              read = by.read;
+              among = by.among;
+              tracks = tracks_still command by.tracks;
+              only_reads = by.only_reads;
+            })
+        ])
+  ];
+}
+
+-- ---- An access
+
+pub record Allowed (state : State) (access : Access) : Type 0 where
+  pub formed : WellFormed access
+  pub shown : shows state.write access ≡ true
+  pub reached : writes access ≡ true → all_reach state.reads access.queue access.stages ≡ true
+
+allowed : (state : State) (access : Access) → allows state access ≡ true → Allowed state access
+allowed state access is =
+    let (formed, rest) = both {a = well_formed access} is in
+    let (_, rest') = both {a = has_layout access.layout state.layout} rest in
+    let (_, ordered) = both rest' in
+    let (shown, reached) = both {a = shows state.write access} ordered in
+    record {
+      formed = is_well_formed access formed;
+      shown = shown;
+      reached = λ is_write. grind only (reached, is_write);
+    }
+
+writes_event : (access : Access) → Writes (accesses access) → writes access ≡ true
+writes_event access (bit, in_access, in_writes) = meets_if access.access WRITE_ACCESS bit in_access in_writes
+
+shown_by_write : (state : State) (access : Access) (write : Write) → Allowed state access → state.write ≡ Some write
+    → shows (Some write) access ≡ true
+shown_by_write state access write allows_it is = subst (λ w. shows w access ≡ true) is allows_it.shown
+
+precedes_after_write : (state : State) (history : History) (access : Access) (event : Event) (newer : History)
+    → Knows state history → Allowed state access → ByWrite state event newer → Precedes event newer access
+precedes_after_write state history access event newer knows allows_it by stage has =
+    let found = finds by.write.visible access.queue access.stages (needed access)
+      (knows.grounded by.write by.is).inside (shown_by_write state access by.write allows_it by.is) in
+    by.tracks.reached access.queue stage
+      (subst (λ q. Has (on by.write.event.reached q) stage) found.queue_is
+        (found.holds stage (found.in_stages stage has)))
+
+precedes_after_read : (state : State) (access : Access) (event : Event) (newer : History) → Allowed state access
+    → writes access ≡ true → ByRead state event newer → Precedes event newer access
+precedes_after_read state access event newer allows_it is_write by stage has =
+    by.tracks.reached access.queue stage
+      (contains_has (on by.read.reached access.queue) access.stages stage
+        (reaching_all state.reads access.queue access.stages by.read (allows_it.reached is_write) by.among) has)
+
+sees_write : (state : State) (access : Access) (event : Event) (newer : History) → Allowed state access
+    → (by : ByWrite state event newer) → Writes event → Sees state.at event newer access
+sees_write state access event newer allows_it by is_write stage bit in_stages in_access =
+    let found = finds by.write.visible access.queue access.stages (needed access) (by.recalls is_write).visible
+      (shown_by_write state access by.write allows_it by.is) in
+    subst (λ q. Visible state.at event newer q stage bit) found.queue_is
+      (found.holds stage bit (found.in_stages stage in_stages) (found.in_access bit in_access))
+
+access_ordered : (state : State) (history : History) (access : Access) → Knows state history → Allowed state access
+    → Ordered state history (types.Access access)
+access_ordered state history access knows allows_it newer older first (transitions _) event _ (never, _, _) _ =
+    absurd (grind only never)
+access_ordered state history access knows allows_it newer older first (accesses next) event is (same, _) made =
+    let same_access : access ≡ next = grind only same in
+    subst (λ a. (Writes event → AfterWrite state.at event newer (accesses a))
+        × (Writes (accesses a) → AfterRead event newer (accesses a))) same_access
+      (elim (knows.remembers newer older first event is made) [
+        | inl by ↦
+            (λ is_write stage bit in_stages in_access.
+               sees_write state access event newer allows_it by is_write stage bit in_stages (in_needed access bit in_access),
+             λ _. precedes_after_write state history access event newer knows allows_it by)
+        | inr by ↦
+            (λ is_write. absurd (by.only_reads is_write),
+             λ is_write. precedes_after_read state access event newer allows_it (writes_event access is_write) by)
+      ])
+
+-- The event of an access is the access.
+itself : (at : Subresource) (access : Access) (event : Event) → Makes at (types.Access access) event
+    → event ≡ accesses access
+itself _ _ (accesses other) (same, _) = grind only same
+itself _ _ (transitions _) (never, _, _) = absurd (grind only never)
+
+only_host_of : (state : State) (event : Event) (newer : History) → ByWrite state event newer → Writes event
+    → is_only_host state.write ≡ true → queue_of event ≡ types.Host
+only_host_of state event newer by is_write is =
+    (by.recalls is_write).only_host (subst (λ w. is_only_host w ≡ true) by.is is)
+
+write_knows : (state : State) (history : History) (access : Access) → Knows state history → Allowed state access
+    → writes access ≡ true
+    → Knows (record state {
+          defined = true; write = Some (write_by access (is_only_host state.write)); reads = [];
+        }) (types.Access access ∷ history)
+write_knows state history access knows allows_it is_write = record {
+  grounded = λ write is. subst Grounded (let same : write_by access (is_only_host state.write) ≡ write = grind only is in same)
+    (grounded_new access (is_only_host state.write));
+  remembers = λ newer older first event is made. elim (split (types.Access access) history newer older first is) [
+    | inl (newer_is, same, _) ↦
+        let event_is = itself state.at access event (subst (λ c. Makes state.at c event) (sym same) made) in
+        inl (record {
+          write = write_by access (is_only_host state.write);
+          is = refl;
+          tracks = subst (λ n. Tracks (new_event access.queue access.stages) event n) (sym newer_is)
+            (subst (λ e. Tracks (new_event access.queue access.stages) e []) (sym event_is)
+              (tracks_itself access allows_it.formed));
+          recalls = λ _. subst (λ n. Recalls (write_by access (is_only_host state.write)) state.at event n) (sym newer_is)
+            (subst (λ e. Recalls (write_by access (is_only_host state.write)) state.at e []) (sym event_is)
+              (recalls_itself state.at access (is_only_host state.write) allows_it.formed));
+        })
+    | inr (rest, newer_is, before_is) ↦
+        let remembered = knows.remembers rest older first event before_is made in
+        inl (record {
+          write = write_by access (is_only_host state.write);
+          is = refl;
+          tracks = subst (λ n. Tracks (new_event access.queue access.stages) event n) (sym newer_is)
+            (tracks_older event rest access (types.Access access) allows_it.formed (elim remembered [
+              | inl by ↦ precedes_after_write state history access event rest knows allows_it by
+              | inr by ↦ precedes_after_read state access event rest allows_it is_write by
+            ]));
+          recalls = λ event_writes.
+            subst (λ n. Recalls (write_by access (is_only_host state.write)) state.at event n) (sym newer_is)
+              (elim remembered [
+                | inl by ↦ recalls_older state.at event rest access (is_only_host state.write) (types.Access access)
+                    allows_it.formed is_write (sees_write state access event rest allows_it by event_writes)
+                    (only_host_of state event rest by event_writes)
+                | inr by ↦ absurd (by.only_reads event_writes)
+              ]);
+        })
+  ];
+}
+
+-- A read by the same stages takes the place of the older one.
+stands_in : (it : Record) (event : Event) (later : History) (access : Access) (command : Command) → WellFormed access
+    → is_by it access.queue access.stages ≡ true → Tracks it event later
+    → Tracks (new_event access.queue access.stages) event (command ∷ later)
+stands_in it event later access command formed is tracks =
+    let (same_q, same_s) = both {a = same_queue it.queue access.queue} is in
+    let queue_is = same_queue_is it.queue access.queue same_q in
+    let stages_is : it.stages ≡ access.stages = grind only same_s in
+    let still = tracks_still command tracks in
+    let on_host : (access.queue ≡ types.Host) → (stage : ℕ) → Has 512 stage
+        → Follows event (command ∷ later) (orders types.Host stage) =
+      λ by_host stage has. still.host (ap (λ q. same_queue q types.Host) (queue_is ∙ by_host))
+        (λ none. formed.some_stage (sym stages_is ∙ none)) stage has in
+    record {
+      first = λ barrier now. still.first barrier
+        (ap (λ q. same_queue q barrier.queue && (not (eqb it.stages 0) && contains barrier.source_stages it.stages)) queue_is
+          ∙ ap (λ s. same_queue access.queue barrier.queue && (not (eqb s 0) && contains barrier.source_stages s)) stages_is
+          ∙ now);
+      queue = subst (λ q. BeforeSignal event (Follows event (command ∷ later)) q) queue_is still.queue;
+      reached = λ queue stage has.
+        let (by_host, now_host, in_host) = new_reaches access queue stage has in
+        subst (λ q. Follows event (command ∷ later) (orders q stage)) (sym now_host) (on_host by_host stage in_host);
+      signalled = λ _ _ never. absurd (grind only never);
+      host = λ by_host _ stage has. on_host (same_queue_is access.queue types.Host by_host) stage has;
+    }
+
+read_knows : (state : State) (history : History) (access : Access) → Knows state history → Allowed state access
+    → writes access ≡ false
+    → Knows (record state {
+          reads = without state.reads access.queue access.stages ++ [ new_event access.queue access.stages ];
+        }) (types.Access access ∷ history)
+read_knows state history access knows allows_it is_read = record {
+  grounded = knows.grounded;
+  remembers = λ newer older first event is made. elim (split (types.Access access) history newer older first is) [
+    | inl (newer_is, same, _) ↦
+        let event_is = itself state.at access event (subst (λ c. Makes state.at c event) (sym same) made) in
+        inr (record {
+          read = new_event access.queue access.stages;
+          among = among_last (without state.reads access.queue access.stages) (new_event access.queue access.stages);
+          tracks = subst (λ n. Tracks (new_event access.queue access.stages) event n) (sym newer_is)
+            (subst (λ e. Tracks (new_event access.queue access.stages) e []) (sym event_is)
+              (tracks_itself access allows_it.formed));
+          only_reads = λ is_write.
+            let does = writes_event access (subst Writes event_is is_write) in grind only (does, is_read);
+        })
+    | inr (rest, newer_is, before_is) ↦ subst
+        (Remembers (record state {
+          reads = without state.reads access.queue access.stages ++ [ new_event access.queue access.stages ];
+        }) event) (sym newer_is)
+        (elim (knows.remembers rest older first event before_is made) [
+          | inl by ↦ inl (record {
+              write = by.write;
+              is = by.is;
+              tracks = tracks_still (types.Access access) by.tracks;
+              recalls = λ is_write. recalls_still (types.Access access) (by.recalls is_write);
+            })
+          | inr by ↦ older_read by (is_by by.read access.queue access.stages) refl
+        ])
+  ];
+}
+  where
+    older_read : {event : Event} {rest : History} → (by : ByRead state event rest) → (b : Bool)
+        → is_by by.read access.queue access.stages ≡ b
+        → Remembers (record state {
+              reads = without state.reads access.queue access.stages ++ [ new_event access.queue access.stages ];
+            }) event (types.Access access ∷ rest)
+    older_read by false other = inr (record {
+      read = by.read;
+      among = among_front by.read (without state.reads access.queue access.stages) (new_event access.queue access.stages)
+        (kept by.read state.reads access.queue access.stages other by.among);
+      tracks = tracks_still (types.Access access) by.tracks;
+      only_reads = by.only_reads;
+    })
+    older_read {event} {rest} by true same = inr (record {
+      read = new_event access.queue access.stages;
+      among = among_last (without state.reads access.queue access.stages) (new_event access.queue access.stages);
+      tracks = stands_in by.read event rest access (types.Access access) allows_it.formed same by.tracks;
+      only_reads = by.only_reads;
+    })
+
+-- ---- A layout transition
+
+pub record MayPass (state : State) (barrier : Barrier) : Type 0 where
+  pub write : makes_way state.write barrier ≡ true
+  pub reads : all_chain state.reads barrier ≡ true
+
+extends_all : (state : State) (barrier : Barrier) (event : Event) (newer : History) → MayPass state barrier
+    → Remembers state event newer → Extends event (Follows event newer) barrier
+extends_all state barrier event newer may (inl by) =
+    let passes = subst (λ w. makes_way w barrier ≡ true) by.is may.write in
+    chains by.write.event event newer barrier by.tracks (both {a = available_after by.write barrier true} passes).1
+extends_all state barrier event newer may (inr by) =
+    chains by.read event newer barrier by.tracks (chaining_all state.reads barrier by.read may.reads by.among)
+
+flushes_all : (state : State) (barrier : Barrier) (event : Event) (newer : History) → MayPass state barrier
+    → covers barrier.range state.at ≡ true → Remembers state event newer → Writes event
+    → Available state.at event (types.Barrier barrier ∷ newer)
+flushes_all _ _ _ _ _ _ (inr by) is_write = absurd (by.only_reads is_write)
+flushes_all state barrier event newer may covered (inl by) is_write =
+    let passes = subst (λ w. makes_way w barrier ≡ true) by.is may.write in
+    let available = (both {a = available_after by.write barrier true} passes).0 in
+    let recalls = by.recalls is_write in
+    elim (either {a = by.write.available} available) [
+      | inl old ↦ inl (recalls.available old)
+      | inr now ↦
+          let (first, source) = both {a = in_first_scope by.write.event barrier} now in
+          recalls.flushed barrier covered first source
+    ]
+
+its_transition : (at : Subresource) (barrier : Barrier) (event : Event) → Makes at (types.Barrier barrier) event
+    → event ≡ transitions barrier
+its_transition _ _ (accesses _) (never, _) = absurd (grind only never)
+its_transition _ _ (transitions other) (same, _, _) = grind only same
+
+transition_ordered : (state : State) (history : History) (barrier : Barrier) → Knows state history
+    → MayPass state barrier → covers barrier.range state.at ≡ true → Ordered state history (types.Barrier barrier)
+transition_ordered state history barrier knows may covered newer older first next event is next_made made =
+    let next_is = its_transition state.at barrier next next_made in
+    let remembered = knows.remembers newer older first event is made in
+    let extends = extends_all state barrier event newer may remembered in
+    subst (λ n. (Writes event → AfterWrite state.at event newer n) × (Writes n → AfterRead event newer n)) (sym next_is)
+      (λ is_write. (flushes_all state barrier event newer may covered remembered is_write, extends), λ _. extends)
+
+transition_knows : (state : State) (history : History) (barrier : Barrier) (transition : Transition)
+    → Knows state history → MayPass state barrier → covers barrier.range state.at ≡ true
+    → Knows (transitioning state barrier transition) (types.Barrier barrier ∷ history)
+transition_knows state history barrier transition knows may covered = record {
+  grounded = λ write is. subst Grounded (let same : write_by_transition barrier ≡ write = grind only is in same)
+    (grounded_transition barrier);
+  remembers = λ newer older first event is made. elim (split (types.Barrier barrier) history newer older first is) [
+    | inl (newer_is, same, _) ↦
+        let event_is = its_transition state.at barrier event (subst (λ c. Makes state.at c event) (sym same) made) in
+        inl (record {
+          write = write_by_transition barrier;
+          is = refl;
+          tracks = subst (λ n. Tracks (write_by_transition barrier).event event n) (sym newer_is)
+            (subst (λ e. Tracks (write_by_transition barrier).event e []) (sym event_is) (transition_tracks_itself barrier));
+          recalls = λ _. subst (λ n. Recalls (write_by_transition barrier) state.at event n) (sym newer_is)
+            (subst (λ e. Recalls (write_by_transition barrier) state.at e []) (sym event_is)
+              (transition_recalls_itself state.at barrier));
+        })
+    | inr (rest, newer_is, before_is) ↦
+        let remembered = knows.remembers rest older first event before_is made in
+        let extends = extends_all state barrier event rest may remembered in
+        inl (record {
+          write = write_by_transition barrier;
+          is = refl;
+          tracks = subst (λ n. Tracks (write_by_transition barrier).event event n) (sym newer_is)
+            (transition_tracks_older event rest barrier extends);
+          recalls = λ is_write. subst (λ n. Recalls (write_by_transition barrier) state.at event n) (sym newer_is)
+            (transition_recalls_older state.at event rest barrier covered extends
+              (flushes_all state barrier event rest may covered remembered is_write));
+        })
+  ];
+}
+
+-- ---- Any command
+
+follows_on : (state : State) (history : History) (command : Command) (new : State)
+    → ((event : Event) → ¬ Makes state.at command event) → Knows state history
+    → Some (following state command) ≡ Some new → Advances state history command new
+follows_on state history command new none knows is =
+    subst (Advances state history command) (let same : following state command ≡ new = grind only is in same)
+      (record {
+        knows = following_knows state history command none knows;
+        ordered = none_ordered state history command none;
+        same_place = refl;
+      })
+
+access_step : (state : State) (history : History) (access : Access) (new : State) → Knows state history
+    → runs state (types.Access access) ≡ Some new → Advances state history (types.Access access) new
+access_step state history access new knows = go (covers access.range state.at) refl (allows state access) refl
+  where
+    none : covers access.range state.at ≡ false → (event : Event) → ¬ Makes state.at (types.Access access) event
+    none outside (accesses other) (same, inside) =
+      let same_access : access ≡ other = grind only same in
+      grind only (ap (λ a. covers a.range state.at) same_access, outside, inside)
+    none _ (transitions _) (never, _, _) = grind only never
+    record_step : allows state access ≡ true → (b : Bool) → writes access ≡ b
+        → Advances state history (types.Access access)
+            (cond b
+              (record state { defined = true; write = Some (write_by access (is_only_host state.write)); reads = [] })
+              (record state {
+                reads = without state.reads access.queue access.stages ++ [ new_event access.queue access.stages ];
+              }))
+    record_step is true is_write = record {
+      knows = write_knows state history access knows (allowed state access is) is_write;
+      ordered = access_ordered state history access knows (allowed state access is);
+      same_place = refl;
+    }
+    record_step is false is_read = record {
+      knows = read_knows state history access knows (allowed state access is) is_read;
+      ordered = access_ordered state history access knows (allowed state access is);
+      same_place = refl;
+    }
+    go : (covered : Bool) → covers access.range state.at ≡ covered → (ok : Bool) → allows state access ≡ ok
+        → cond covered (cond ok (Some (recording state access)) None) (Some state) ≡ Some new
+        → Advances state history (types.Access access) new
+    go false outside _ _ is = subst (Advances state history (types.Access access)) (let same : state ≡ new = grind only is in same)
+      (record {
+        knows = unchanged_knows state history (types.Access access) (none outside) knows;
+        ordered = none_ordered state history (types.Access access) (none outside);
+        same_place = refl;
+      })
+    go true _ false _ is = absurd (grind only is)
+    go true _ true ok is = subst (Advances state history (types.Access access))
+      (let same : recording state access ≡ new = grind only is in same) (record_step ok (writes access) refl)
+
+barrier_step : (state : State) (history : History) (barrier : Barrier) (new : State) → Knows state history
+    → (transition : Option Transition) → barrier.transition ≡ transition
+    → runs_transition state barrier transition ≡ Some new
+    → Advances state history (types.Barrier barrier) new
+barrier_step state history barrier new knows None no_transition =
+    follows_on state history (types.Barrier barrier) new none knows
+  where
+    none : (event : Event) → ¬ Makes state.at (types.Barrier barrier) event
+    none (accesses _) (never, _) = grind only never
+    none (transitions other) (same, _, has) =
+      let same_barrier : barrier ≡ other = grind only same in
+      subst IsTransition (ap (λ b. b.transition) (sym same_barrier) ∙ no_transition) has
+barrier_step state history barrier new knows (Some transition) _ =
+    go (covers barrier.range state.at) refl (layout_allows state transition && may_transition state barrier) refl
+  where
+    none : covers barrier.range state.at ≡ false → (event : Event) → ¬ Makes state.at (types.Barrier barrier) event
+    none _ (accesses _) (never, _) = grind only never
+    none outside (transitions other) (same, inside, _) =
+      let same_barrier : barrier ≡ other = grind only same in
+      grind only (ap (λ b. covers b.range state.at) same_barrier, outside, inside)
+    go : (covered : Bool) → covers barrier.range state.at ≡ covered
+        → (ok : Bool) → (layout_allows state transition && may_transition state barrier) ≡ ok
+        → cond covered (cond ok (Some (transitioning state barrier transition)) None)
+            (Some (following state (types.Barrier barrier))) ≡ Some new
+        → Advances state history (types.Barrier barrier) new
+    go false outside _ _ is = follows_on state history (types.Barrier barrier) new (none outside) knows is
+    go true _ false _ is = absurd (grind only is)
+    go true covered true ok is =
+      let passes = (both {a = layout_allows state transition} ok).1 in
+      let (write, reads) = both {a = makes_way state.write barrier} passes in
+      let may : MayPass state barrier = record { write = write; reads = reads } in
+      subst (Advances state history (types.Barrier barrier))
+        (let same : transitioning state barrier transition ≡ new = grind only is in same)
+        (record {
+          knows = transition_knows state history barrier transition knows may covered;
+          ordered = transition_ordered state history barrier knows may covered;
+          same_place = refl;
+        })
+
+step : (state : State) (history : History) (command : Command) (new : State) → Knows state history
+    → runs state command ≡ Some new → Advances state history command new
+step state history (types.Access access) new knows = access_step state history access new knows
+step state history (types.Barrier barrier) new knows = barrier_step state history barrier new knows barrier.transition refl
+step state history (Submit queue) new knows = follows_on state history (Submit queue) new
+    (elim [ accesses _ ↦ λ (never, _). grind only never | transitions _ ↦ λ (never, _, _). grind only never ]) knows
+step state history (Signal queue timeline value) new knows = follows_on state history (Signal queue timeline value) new
+    (elim [ accesses _ ↦ λ (never, _). grind only never | transitions _ ↦ λ (never, _, _). grind only never ]) knows
+step state history (Wait queue timeline value stages) new knows =
+    follows_on state history (Wait queue timeline value stages) new
+      (elim [ accesses _ ↦ λ (never, _). grind only never | transitions _ ↦ λ (never, _, _). grind only never ]) knows
+step state history (HostWait timeline value) new knows = follows_on state history (HostWait timeline value) new
+    (elim [ accesses _ ↦ λ (never, _). grind only never | transitions _ ↦ λ (never, _, _). grind only never ]) knows
+
+-- ---- A whole history
+
+pub record Checked (at : Subresource) (history : History) (state : State) : Type 0 where
+  pub knows : Knows state history
+  pub free : HazardFree at history
+  pub place : state.at ≡ at
+
+nothing_is_split : (newer older : History) (first : Command) → ¬ ([] ≡ newer ++ (first ∷ older))
+nothing_is_split [] _ _ is = grind only is
+nothing_is_split (_ ∷ _) _ _ is = grind only is
+
+checked : (at : Subresource) (history : History) (state : State) → runs_all at history ≡ Some state
+    → Checked at history state
+checked at [] state is = subst (Checked at []) (let same : new_state at ≡ state = grind only is in same) (record {
+  knows = record {
+    grounded = λ _ never. absurd (grind only never);
+    remembers = λ newer older first _ is _. absurd (nothing_is_split newer older first is);
+  };
+  free = λ newer between older second first _ _ is _ _. absurd (nothing_is_split newer (between ++ (first ∷ older)) second is);
+  place = refl;
+})
+checked at (command ∷ later) state is = go (runs_all at later) refl (λ before. checked at later before) is
+  where
+    go : (before : Option State) → runs_all at later ≡ before
+        → ((old : State) → runs_all at later ≡ Some old → Checked at later old)
+        → then_runs before command ≡ Some state → Checked at (command ∷ later) state
+    go None _ _ never = absurd (grind only never)
+    go (Some old) was earlier now =
+      let known = earlier old was in
+      let advanced = step old later command state known.knows now in
+      record {
+        knows = advanced.knows;
+        place = advanced.same_place ∙ known.place;
+        free = λ newer between older second first next event is next_made made.
+          elim (split command later newer (between ++ (first ∷ older)) second is) [
+            | inl (_, same, before_is) ↦ subst
+                (λ a. (Writes event → AfterWrite a event between next) × (Writes next → AfterRead event between next))
+                known.place
+                (advanced.ordered between older first next event before_is
+                  (subst (λ a. Makes a command next) (sym known.place) (subst (λ c. Makes at c next) (sym same) next_made))
+                  (subst (λ a. Makes a first event) (sym known.place) made))
+            | inr (rest, _, before_is) ↦ known.free rest between older second first next event before_is next_made made
+          ];
+      }
+
+-- Soundness of the checker.
+pub accepted_is_hazard_free : (at : Subresource) (history : History) (state : State)
+    → runs_all at history ≡ Some state → HazardFree at history
+accepted_is_hazard_free at history state is = (checked at history state is).free

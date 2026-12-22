@@ -1,0 +1,175 @@
+use std::sync::Arc;
+use std::vec::Vec;
+
+use rhi::backend::{Device, DeviceError, GraphicsPipelineDesc, QueueKind};
+use rhi::command::{
+    Access, Attachment, CommandList, IndexFormat, LoadOp, RenderingDesc, Stages, StoreOp, TextureView, Use,
+};
+use rhi::resource::{
+    Buffer, BufferDesc, BufferRange, ComputePipeline, Format, GraphicsPipeline, Handle, ResourceRange, Texture,
+    TextureDesc, TextureRange,
+};
+use rhi_framegraph::{FrameError, Frames, Gpu, Pass, Recorder, UploadError};
+
+/// The picture has one pixel for each.
+pub const COLUMNS: u32 = 16;
+pub const MASK: u32 = 0b1010_0110_0000_1101;
+
+const DRAW_ARGS_BYTES: u64 = 20;
+const PIXEL_BYTES: u64 = COLUMNS as u64 * 4;
+
+pub struct Shaders {
+    pub cull: Vec<u32>,
+    pub place: Vec<u32>,
+    pub shade: Vec<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SceneError {
+    Device(DeviceError),
+    Upload(UploadError),
+    Frame(FrameError),
+}
+
+/// Everything that the scene uses.
+#[derive(Clone, Copy)]
+struct Resources {
+    draws: Handle<Buffer>,
+    count: Handle<Buffer>,
+    indices: Handle<Buffer>,
+    pixels: Handle<Buffer>,
+    target: Handle<Texture>,
+    cull: Handle<ComputePipeline>,
+    shade: Handle<GraphicsPipeline>,
+}
+
+/// Gives the picture's RGBA bytes.
+pub fn render<D: Device + Drop>(gpu: &Arc<Gpu<D>>, shaders: &Shaders) -> Result<Vec<u8>, SceneError> {
+    let resources = create_resources(gpu, shaders).map_err(SceneError::Device)?;
+    let mut frames = Frames::new(gpu.clone(), 2, 256).map_err(SceneError::Device)?;
+    frames.upload_buffer(&[0, 0, 1, 0, 2, 0, 2, 0, 1, 0, 3, 0], resources.indices, 0).map_err(SceneError::Upload)?;
+    let mut scene = Scene { resources, constants: constants(gpu.device(), resources) };
+    // A second frame shows that the first leaves everything as the planner thinks.
+    for _frame in 0..2 {
+        frames.run(&passes(resources), &mut scene).map_err(SceneError::Frame)?;
+        frames.next().map_err(SceneError::Device)?;
+    }
+    frames.finish().map_err(SceneError::Device)?;
+
+    let mut pixels = Vec::new();
+    pixels.resize(PIXEL_BYTES as usize, 0u8);
+    gpu.device().read_buffer(resources.pixels.key.index, 0, &mut pixels).map_err(SceneError::Device)?;
+    Ok(pixels)
+}
+
+fn create_resources<D: Device + Drop>(gpu: &Gpu<D>, shaders: &Shaders) -> Result<Resources, DeviceError> {
+    let gpu_only = |size: u64| BufferDesc { size, host_visible: false };
+    let shared = |size: u64| BufferDesc { size, host_visible: true };
+    let format = Format::Rgba8Unorm;
+    let cull = gpu.declare_compute_pipeline()?;
+    gpu.compile_compute(cull, &shaders.cull)?;
+    let shade = gpu.declare_graphics_pipeline()?;
+    let desc =
+        GraphicsPipelineDesc { vertex: &shaders.place, fragment: &shaders.shade, colors: &[format], depth: None };
+    gpu.compile_graphics(shade, &desc)?;
+    Ok(Resources {
+        draws: gpu.create_buffer(&gpu_only(COLUMNS as u64 * DRAW_ARGS_BYTES))?,
+        count: gpu.create_buffer(&gpu_only(4))?,
+        indices: gpu.create_buffer(&gpu_only(12))?,
+        pixels: gpu.create_buffer(&shared(PIXEL_BYTES))?,
+        target: gpu.create_texture(&TextureDesc {
+            width: COLUMNS,
+            height: 1,
+            mips: 1,
+            layers: 1,
+            format,
+            storage: false,
+        })?,
+        cull,
+        shade,
+    })
+}
+
+/// `Constants` of scene.slang.
+fn constants<D: Device>(device: &D, resources: Resources) -> Vec<u8>
+    ensures { length result ≤ 128 }
+{
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&device.buffer_address(resources.draws.key.index).to_le_bytes());
+    bytes.extend_from_slice(&device.buffer_address(resources.count.key.index).to_le_bytes());
+    bytes.extend_from_slice(&MASK.to_le_bytes());
+    bytes.extend_from_slice(&COLUMNS.to_le_bytes());
+    bytes
+}
+
+const CULL: usize = 0;
+const DRAW: usize = 1;
+const READ_BACK: usize = 2;
+
+fn passes(resources: Resources) -> [Pass; 4] {
+    let buffer = |buffer: Handle<Buffer>, access: Access| Use { resource: ResourceRange::Buffer(buffer), access };
+    let target = |access: Access| Use {
+        resource: ResourceRange::Texture(TextureRange {
+            texture: resources.target,
+            first_mip: 0,
+            mips: 1,
+            first_layer: 0,
+            layers: 1,
+        }),
+        access,
+    };
+    let written = Access::ShaderWrite(Stages::COMPUTE);
+    [
+        on_graphics(&[buffer(resources.draws, written), buffer(resources.count, written)]),
+        on_graphics(&[
+            buffer(resources.draws, Access::IndirectArgs),
+            buffer(resources.count, Access::IndirectArgs),
+            buffer(resources.indices, Access::IndexRead),
+            target(Access::RenderTarget(LoadOp::Clear)),
+        ]),
+        on_graphics(&[target(Access::CopySrc), buffer(resources.pixels, Access::CopyDst)]),
+        // Hands the pixels to the CPU.
+        on_graphics(&[buffer(resources.pixels, Access::HostRead)]),
+    ]
+}
+
+fn on_graphics(uses: &[Use]) -> Pass {
+    Pass { queue: QueueKind::Graphics, uses: uses.to_vec() }
+}
+
+#[derive(Drop)]
+struct Scene {
+    resources: Resources,
+    constants: Vec<u8>,
+    ghost constants_fit: { length constants ≤ 128 },
+}
+
+impl<L: CommandList> Recorder<L> for Scene {
+    fn record(&mut self, pass: usize, list: &mut L) {
+        let resources = self.resources;
+        let view = TextureView { texture: resources.target, mip: 0, layer: 0 };
+        let whole = |buffer: Handle<Buffer>, size: u64| BufferRange { buffer, offset: 0, size };
+        match pass {
+            CULL => {
+                list.set_compute_pipeline(resources.cull);
+                list.push_constants(&self.constants);
+                list.dispatch([1, 1, 1]);
+            }
+            DRAW => {
+                let mut colors = Vec::new();
+                let clear = [0.0, 0.0, 1.0, 1.0];
+                colors.push(Attachment { view, load: LoadOp::Clear, store: StoreOp::Store, clear });
+                let desc = RenderingDesc { width: COLUMNS, height: 1, colors, depth: None, depth_read_only: false };
+                list.begin_rendering(&desc);
+                list.set_graphics_pipeline(resources.shade);
+                list.push_constants(&self.constants);
+                list.set_index_buffer(whole(resources.indices, 12), IndexFormat::U16);
+                let args = whole(resources.draws, COLUMNS as u64 * DRAW_ARGS_BYTES);
+                list.draw_indexed_indirect_count(args, whole(resources.count, 4), COLUMNS);
+                list.end_rendering();
+            }
+            READ_BACK => list.copy_texture_to_buffer(view, whole(resources.pixels, PIXEL_BYTES)),
+            _ => {}
+        }
+    }
+}

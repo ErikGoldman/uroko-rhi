@@ -1,0 +1,151 @@
+//! What a graphics API has to provide.
+//!
+//! A backend names resources by their slots. The core decides when a slot is taken, and when the GPU is done with it.
+
+use std::vec::Vec;
+
+use crate::command::{CommandList, Stages};
+use crate::resource::{BufferDesc, Format, SamplerDesc, TextureDesc};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DeviceError {
+    OutOfMemory,
+    /// The GPU has stopped, so no timeline will advance.
+    Lost,
+    /// There is no device that meets the hardware floor.
+    Unsupported,
+    /// The API refused for another reason, such as invalid shader code.
+    Refused,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QueueKind {
+    Graphics,
+    AsyncCompute,
+    Transfer,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Signal {
+    pub timeline: u32,
+    pub value: u64,
+}
+
+/// What a wait holds back.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WaitScope {
+    Everything,
+    Shaders(Stages),
+    Copies,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Wait {
+    pub timeline: u32,
+    pub value: u64,
+    pub scope: WaitScope,
+}
+
+#[derive(Drop)]
+pub struct Submission<List> {
+    pub lists: Vec<List>,
+    pub waits: Vec<Wait>,
+    pub signals: Vec<Signal>,
+    /// The textures of surfaces that this is the first to use since they were acquired.
+    pub acquired: Vec<u32>,
+    /// The textures of surfaces that this leaves in `Access::Present`.
+    pub presented: Vec<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WindowSystem {
+    /// No window. What is presented goes nowhere.
+    Headless,
+    Xlib,
+    Wayland,
+}
+
+/// A window as its system names it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NativeWindow {
+    pub system: WindowSystem,
+    pub display: u64,
+    pub window: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SurfaceError {
+    /// The window has changed, so the surface has to be resized.
+    OutOfDate,
+    /// The surface is gone, and needs to be made again.
+    Lost,
+    Device(DeviceError),
+}
+
+/// Shaders in the form that the backend's build step gives.
+#[derive(Clone, Copy)]
+pub struct GraphicsPipelineDesc<'a> {
+    pub vertex: &'a [u32],
+    pub fragment: &'a [u32],
+    pub colors: &'a [Format],
+    pub depth: Option<Format>,
+}
+
+pub trait Device {
+    type List: CommandList + Drop;
+    /// What a window shows.
+    type Surface: Drop;
+    /// The memory of command lists for one queue. One thread uses it at a time.
+    type Pool: Drop;
+
+    fn create_buffer(&self, slot: u32, desc: &BufferDesc) -> Result<(), DeviceError>;
+    fn create_texture(&self, slot: u32, desc: &TextureDesc) -> Result<(), DeviceError>;
+    /// Call this only once the GPU is done with the buffer.
+    fn destroy_buffer(&self, slot: u32);
+    /// Call this only once the GPU is done with the texture.
+    fn destroy_texture(&self, slot: u32);
+
+    fn create_sampler(&self, slot: u32, desc: &SamplerDesc) -> Result<(), DeviceError>;
+    fn destroy_sampler(&self, slot: u32);
+    /// Shows one mip of the texture's first layer in the table of storage images.
+    fn write_storage_image(&self, slot: u32, texture: u32, mip: u32);
+    fn create_compute_pipeline(&self, slot: u32, code: &[u32]) -> Result<(), DeviceError>;
+    fn create_graphics_pipeline(&self, slot: u32, desc: &GraphicsPipelineDesc<'_>) -> Result<(), DeviceError>;
+    fn destroy_compute_pipeline(&self, slot: u32);
+    fn destroy_graphics_pipeline(&self, slot: u32);
+    /// It starts at 0, and lasts as long as the device.
+    fn create_timeline(&self, slot: u32) -> Result<(), DeviceError>;
+
+    fn write_buffer(&self, slot: u32, offset: u64, bytes: &[u8]) -> Result<(), DeviceError>;
+    fn read_buffer(&self, slot: u32, offset: u64, bytes: &mut [u8]) -> Result<(), DeviceError>;
+    /// Where shaders find the buffer.
+    fn buffer_address(&self, slot: u32) -> u64;
+
+    fn create_pool(&self, queue: QueueKind) -> Result<Self::Pool, DeviceError>;
+    /// Takes back the memory of all of the pool's lists. Call this only once the GPU is done with them.
+    fn reset_pool(&self, pool: &mut Self::Pool) -> Result<(), DeviceError>;
+    fn begin_list(&self, pool: &mut Self::Pool) -> Result<Self::List, DeviceError>;
+    fn submit(&self, queue: QueueKind, submission: Submission<Self::List>) -> Result<(), DeviceError>;
+
+    fn create_surface(&self, window: NativeWindow, width: u32, height: u32) -> Result<Self::Surface, SurfaceError>;
+    /// The GPU has to be done with the surface's textures.
+    fn resize_surface(&self, surface: &mut Self::Surface, width: u32, height: u32) -> Result<(), SurfaceError>;
+    /// The size and the format of the surface's textures.
+    fn surface_desc(&self, surface: &Self::Surface) -> TextureDesc;
+    /// Puts the surface's next texture in the slot, in place of its last one.
+    fn acquire(&self, surface: &mut Self::Surface, slot: u32) -> Result<(), SurfaceError>;
+    /// Shows the texture that was acquired last. A submission has to have named it in `presented`.
+    fn present(&self, surface: &mut Self::Surface) -> Result<(), SurfaceError>;
+
+    /// The timeline's value now, which may already be behind.
+    fn reached(&self, timeline: u32) -> Result<u64, DeviceError>;
+    /// Blocks until the timeline is at the value or past it.
+    fn wait(&self, timeline: u32, value: u64) -> Result<(), DeviceError>;
+}
+
+/// A graphics API, which the engine is generic over.
+pub trait Backend {
+    type Device: Device + Drop;
+
+    fn open() -> Result<Self::Device, DeviceError>;
+}

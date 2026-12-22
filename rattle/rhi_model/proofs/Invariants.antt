@@ -1,0 +1,55 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use None, [], ◌++◌, ◌≡◌
+from Rattle.rhi_model.crate.given use
+    checker-run_each-given,
+    subresource-impl-Event-is_signalled_by-given, subresource-impl-Write-host_access-given,
+    subresource-impl-Write-is_visible_to-given, subresource-all_chain-given, subresource-all_reach-given,
+    subresource-events_after-given, subresource-without-given
+from Rattle.rhi_model.specs use all_chain, all_reach, events_after, host_access, run_each, signalled_by, visible_to, without
+
+abbrev pub subresource-impl-Event-is_signalled_by {𝓁} : subresource-impl-Event-is_signalled_by-given {𝓁, _}
+subresource-impl-Event-is_signalled_by = record {
+  loop-signal = λ now. signalled_by now.signal-iterator now.timeline now.value
+    ≡ signalled_by now.self.now.signals now.timeline now.value;
+}
+
+abbrev pub subresource-impl-Write-is_visible_to {𝓁} : subresource-impl-Write-is_visible_to-given {𝓁, _}
+subresource-impl-Write-is_visible_to = record {
+  loop-seen = λ now. visible_to now.seen-iterator now.queue now.stages now.access
+    ≡ visible_to now.self.now.visible now.queue now.stages now.access;
+}
+
+abbrev pub subresource-impl-Write-host_access {𝓁} : subresource-impl-Write-host_access-given {𝓁, _}
+subresource-impl-Write-host_access = record {
+  loop-seen = λ now. host_access now.seen-iterator now.access ≡ host_access now.self.now.visible 0;
+}
+
+abbrev pub subresource-all_reach {𝓁} : subresource-all_reach-given {𝓁, _}
+subresource-all_reach = record {
+  loop-read = λ now. all_reach now.read-iterator now.queue now.stages ≡ all_reach now.reads.now now.queue now.stages;
+}
+
+abbrev pub subresource-all_chain {𝓁} : subresource-all_chain-given {𝓁, _}
+subresource-all_chain = record {
+  loop-read = λ now. all_chain now.read-iterator now.barrier.now ≡ all_chain now.reads.now now.barrier.now;
+}
+
+abbrev pub subresource-events_after {𝓁} : subresource-events_after-given {𝓁, _}
+subresource-events_after = record {
+  loop-event = λ now. now.after ++ events_after now.event-iterator now.command.now
+    ≡ events_after now.args.events now.command.now;
+}
+
+abbrev pub subresource-without {𝓁} : subresource-without-given {𝓁, _}
+subresource-without = record {
+  loop-event = λ now. now.kept ++ without now.event-iterator now.queue now.stages
+    ≡ without now.args.events now.queue now.stages;
+}
+
+abbrev pub checker-run_each {𝓁} : checker-run_each-given {𝓁, _}
+checker-run_each = record {
+  loop-state = λ now. now.violation ≡ None
+    → run_each now.after now.state-iterator now.command.now ≡ run_each [] now.args.states now.command.now;
+}

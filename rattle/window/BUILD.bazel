@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "window",
+    cc_deps = ["//window_shim"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//rhi",
+        "@rattle//library/std",
+    ],
+)

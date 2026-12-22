@@ -1,0 +1,315 @@
+-- `src/subresource.rt` over values: what each command does to what the checker remembers of an event.
+
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, cond, eqb, false, leb, not, true, ℕ, ◌&&◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌
+from Rattle.rhi_model.types use
+    AsyncCompute, Graphics, Host, HostWait, Signal, Submit, Transfer, Wait, stream-Access as Access,
+    stream-Barrier as Barrier, stream-Command as Command, stream-Queue as Queue, stream-Range as Range,
+    stream-Subresource as Subresource, subresource-Event as Event, subresource-Scope as Scope,
+    subresource-Signalled as Signalled, subresource-State as State, stream-Layout as Layout,
+    stream-Transition as Transition, Undefined, subresource-Visibility as Visibility, subresource-Write as Write
+use Rattle.rhi_model.types as types
+
+abbrev pub HOST_STAGE : ℕ
+HOST_STAGE = 512
+
+abbrev pub ALL_STAGES : ℕ
+ALL_STAGES = 1023
+
+abbrev pub ALL_ACCESS : ℕ
+ALL_ACCESS = 4095
+
+abbrev pub HOST_ACCESS : ℕ
+HOST_ACCESS = 2112
+
+abbrev pub READ_ACCESS : ℕ
+READ_ACCESS = 127
+
+abbrev pub WRITE_ACCESS : ℕ
+WRITE_ACCESS = 3968
+
+-- ---- Masks and queues
+
+abbrev pub contains : (mask bits : ℕ) → Bool
+contains mask bits = eqb (bit_and mask bits) bits
+
+abbrev pub meets : (mask bits : ℕ) → Bool
+meets mask bits = not (eqb (bit_and mask bits) 0)
+
+abbrev pub same_queue : Queue → Queue → Bool
+same_queue Graphics Graphics = true
+same_queue AsyncCompute AsyncCompute = true
+same_queue Transfer Transfer = true
+same_queue Host Host = true
+same_queue _ _ = false
+
+abbrev pub is_host : Queue → Bool
+is_host queue = same_queue queue Host
+
+abbrev pub on : Scope → Queue → ℕ
+on scope Graphics = scope.graphics
+on scope AsyncCompute = scope.compute
+on scope Transfer = scope.transfer
+on scope Host = scope.host
+
+abbrev pub added : Scope → Queue → ℕ → Scope
+added scope Graphics stages = record scope { graphics = bit_or scope.graphics stages }
+added scope AsyncCompute stages = record scope { compute = bit_or scope.compute stages }
+added scope Transfer stages = record scope { transfer = bit_or scope.transfer stages }
+added scope Host stages = record scope { host = bit_or scope.host stages }
+
+abbrev pub within : (first count index : ℕ) → Bool
+within first count index = leb first index && not (leb count (index - first))
+
+abbrev pub covers : Range → Subresource → Bool
+covers range at = eqb range.resource at.resource
+    && (within range.first_mip range.mips at.mip && within range.first_layer range.layers at.layer)
+
+-- ---- Execution dependencies on an event
+
+abbrev pub new_event : Queue → (stages : ℕ) → Event
+new_event queue stages = record {
+  queue = queue;
+  stages = stages;
+  reached = record { graphics = 0; compute = 0; transfer = 0; host = cond (is_host queue) HOST_STAGE 0 };
+  signals = [];
+}
+
+abbrev pub in_first_scope : Event → Barrier → Bool
+in_first_scope event barrier =
+    same_queue event.queue barrier.queue && (not (eqb event.stages 0) && contains barrier.source_stages event.stages)
+
+abbrev pub chains_to : Event → Barrier → Bool
+chains_to event barrier =
+    in_first_scope event barrier || meets (on event.reached barrier.queue) barrier.source_stages
+
+abbrev pub before_signal : Event → Queue → Bool
+before_signal event queue = same_queue event.queue queue || not (eqb (on event.reached queue) 0)
+
+abbrev pub signalled_by : List Signalled → (timeline value : ℕ) → Bool
+signalled_by [] _ _ = false
+signalled_by (signal ∷ rest) timeline value =
+    (eqb signal.timeline timeline && leb signal.value value) || signalled_by rest timeline value
+
+abbrev pub reaching : Event → Queue → (stages : ℕ) → Event
+reaching event queue stages = record event { reached = added event.reached queue stages }
+
+abbrev pub signalling : Event → (timeline value : ℕ) → Event
+signalling event timeline value =
+    record event { signals = event.signals ++ [ record { timeline = timeline; value = value } ] }
+
+abbrev pub event_after : Event → Command → Event
+event_after event (types.Access _) = event
+event_after event (types.Barrier barrier) =
+    cond (chains_to event barrier) (reaching event barrier.queue barrier.destination_stages) event
+event_after event (Submit queue) = cond (before_signal event Host) (reaching event queue ALL_STAGES) event
+event_after event (Signal queue timeline value) =
+    cond (before_signal event queue && not (signalled_by event.signals timeline (2 ^ 64 - 1)))
+      (signalling event timeline value) event
+event_after event (Wait queue timeline value stages) =
+    cond (signalled_by event.signals timeline value) (reaching event queue stages) event
+event_after event (HostWait timeline value) =
+    cond (signalled_by event.signals timeline value) (reaching event Host HOST_STAGE) event
+
+-- ---- Memory dependencies on a write
+
+abbrev pub shown_by : Barrier → Visibility
+shown_by barrier = record {
+  queue = barrier.queue;
+  stages = barrier.destination_stages;
+  access = barrier.destination_access;
+}
+
+abbrev pub write_by : Access → (only_host : Bool) → Write
+write_by access only_host = record {
+  event = new_event access.queue access.stages;
+  access = bit_and access.access WRITE_ACCESS;
+  available = is_host access.queue;
+  only_host = only_host && is_host access.queue;
+  visible = cond (is_host access.queue) [ record { queue = Host; stages = HOST_STAGE; access = HOST_ACCESS } ] [];
+}
+
+abbrev pub nowhere : Scope
+nowhere = record { graphics = 0; compute = 0; transfer = 0; host = 0 }
+
+abbrev pub transition_event : Barrier → Event
+transition_event barrier = record {
+  queue = barrier.queue;
+  stages = 0;
+  reached = added nowhere barrier.queue barrier.destination_stages;
+  signals = [];
+}
+
+abbrev pub write_by_transition : Barrier → Write
+write_by_transition barrier = record {
+  event = transition_event barrier;
+  access = 0;
+  available = true;
+  only_host = false;
+  visible = [ shown_by barrier ];
+}
+
+abbrev pub visible_to : List Visibility → Queue → (stages access : ℕ) → Bool
+visible_to [] _ _ _ = false
+visible_to (seen ∷ rest) queue stages access =
+    (same_queue seen.queue queue && (contains seen.stages stages && contains seen.access access))
+      || visible_to rest queue stages access
+
+abbrev pub available_after : Write → Barrier → (covered : Bool) → Bool
+available_after write barrier covered = write.available
+    || (covered && (in_first_scope write.event barrier && contains barrier.source_access write.access))
+
+abbrev pub showing : Write → Visibility → Write
+showing write shown =
+    cond (write.available && not (visible_to write.visible shown.queue shown.stages shown.access))
+      (record write { visible = write.visible ++ [ shown ] }) write
+
+abbrev pub host_access : List Visibility → (so_far : ℕ) → ℕ
+host_access [] so_far = so_far
+host_access (seen ∷ rest) so_far =
+    host_access rest (cond (contains seen.stages HOST_STAGE) (bit_or so_far seen.access) so_far)
+
+-- What becomes available and visible, before the event itself follows the command.
+abbrev pub memory_after : Write → Command → Subresource → Write
+memory_after write (types.Access _) _ = write
+memory_after write (types.Barrier barrier) at =
+    let covered = covers barrier.range at in
+    let made : Write = record write { available = available_after write barrier covered } in
+    cond (covered && chains_to write.event barrier) (showing made (shown_by barrier)) made
+memory_after write (Submit queue) _ =
+    cond write.only_host
+      (showing write (record { queue = queue; stages = ALL_STAGES; access = ALL_ACCESS })) write
+memory_after write (Signal queue _ _) _ = cond (before_signal write.event queue) (record write { available = true }) write
+memory_after write (Wait queue timeline value stages) _ =
+    cond (signalled_by write.event.signals timeline value)
+      (showing write (record { queue = queue; stages = stages; access = ALL_ACCESS })) write
+memory_after write (HostWait timeline value) _ =
+    cond (signalled_by write.event.signals timeline value)
+      (showing write (record { queue = Host; stages = HOST_STAGE; access = host_access write.visible 0 })) write
+
+abbrev pub write_after : Write → Command → Subresource → Write
+write_after write command at =
+    let made = memory_after write command at in
+    record made { event = event_after write.event command }
+
+-- ---- The state
+
+abbrev pub new_state : Subresource → State
+new_state at = record { at = at; layout = Undefined; defined = false; write = None; reads = [] }
+
+abbrev pub same_layout : Layout → Layout → Bool
+same_layout types.Undefined types.Undefined = true
+same_layout types.General types.General = true
+same_layout types.ColorAttachment types.ColorAttachment = true
+same_layout types.DepthAttachment types.DepthAttachment = true
+same_layout types.DepthReadOnly types.DepthReadOnly = true
+same_layout types.ShaderReadOnly types.ShaderReadOnly = true
+same_layout types.CopySource types.CopySource = true
+same_layout types.CopyDestination types.CopyDestination = true
+same_layout types.Present types.Present = true
+same_layout _ _ = false
+
+abbrev pub well_formed : Access → Bool
+well_formed access = not (eqb access.stages 0)
+    && (not (eqb access.access 0) && (not (is_host access.queue) || eqb access.stages HOST_STAGE))
+
+abbrev pub writes : Access → Bool
+writes access = meets access.access WRITE_ACCESS
+
+abbrev pub needed : Access → ℕ
+needed access = cond (is_host access.queue && writes access) (bit_or access.access HOST_ACCESS) access.access
+
+abbrev pub all_reach : List Event → Queue → (stages : ℕ) → Bool
+all_reach [] _ _ = true
+all_reach (read ∷ rest) queue stages = contains (on read.reached queue) stages && all_reach rest queue stages
+
+abbrev pub all_chain : List Event → Barrier → Bool
+all_chain [] _ = true
+all_chain (read ∷ rest) barrier = chains_to read barrier && all_chain rest barrier
+
+abbrev pub events_after : List Event → Command → List Event
+events_after [] _ = []
+events_after (event ∷ rest) command = event_after event command ∷ events_after rest command
+
+abbrev pub is_by : Event → Queue → (stages : ℕ) → Bool
+is_by event queue stages = same_queue event.queue queue && eqb event.stages stages
+
+abbrev pub without : List Event → Queue → (stages : ℕ) → List Event
+without [] _ _ = []
+without (event ∷ rest) queue stages =
+    cond (is_by event queue stages) (without rest queue stages) (event ∷ without rest queue stages)
+
+abbrev pub write_follows : Option Write → Command → Subresource → Option Write
+write_follows None _ _ = None
+write_follows (Some write) command at = Some (write_after write command at)
+
+abbrev pub following : State → Command → State
+following state command = record state {
+  write = write_follows state.write command state.at;
+  reads = events_after state.reads command;
+}
+
+abbrev pub has_layout : Option Layout → Layout → Bool
+has_layout None _ = true
+has_layout (Some layout) now = same_layout layout now
+
+abbrev pub shows : Option Write → Access → Bool
+shows None _ = true
+shows (Some write) access = visible_to write.visible access.queue access.stages (needed access)
+
+abbrev pub allows : State → Access → Bool
+allows state access = well_formed access && (has_layout access.layout state.layout
+    && ((not (meets access.access READ_ACCESS) || state.defined)
+    && (shows state.write access && (not (writes access) || all_reach state.reads access.queue access.stages))))
+
+abbrev pub is_only_host : Option Write → Bool
+is_only_host None = true
+is_only_host (Some write) = write.only_host
+
+abbrev pub recording : State → Access → State
+recording state access = cond (writes access)
+    (record state { defined = true; write = Some (write_by access (is_only_host state.write)); reads = [] })
+    (record state {
+      reads = without state.reads access.queue access.stages ++ [ new_event access.queue access.stages ];
+    })
+
+abbrev pub layout_allows : State → Transition → Bool
+layout_allows state transition = same_layout transition.from Undefined || same_layout transition.from state.layout
+
+abbrev pub makes_way : Option Write → Barrier → Bool
+makes_way None _ = true
+makes_way (Some write) barrier = available_after write barrier true && chains_to write.event barrier
+
+abbrev pub may_transition : State → Barrier → Bool
+may_transition state barrier = makes_way state.write barrier && all_chain state.reads barrier
+
+abbrev pub transitioning : State → Barrier → Transition → State
+transitioning state barrier transition = record state {
+  layout = transition.to;
+  defined = state.defined && not (same_layout transition.from Undefined);
+  write = Some (write_by_transition barrier);
+  reads = [];
+}
+
+abbrev pub runs_transition : State → Barrier → Option Transition → Option State
+runs_transition state barrier None = Some (following state (types.Barrier barrier))
+runs_transition state barrier (Some transition) = cond (covers barrier.range state.at)
+    (cond (layout_allows state transition && may_transition state barrier)
+      (Some (transitioning state barrier transition)) None)
+    (Some (following state (types.Barrier barrier)))
+
+-- The state after a command, or `None` if the command has a problem here.
+abbrev pub runs : State → Command → Option State
+runs state (types.Access access) = cond (covers access.range state.at)
+    (cond (allows state access) (Some (recording state access)) None) (Some state)
+runs state (types.Barrier barrier) = runs_transition state barrier barrier.transition
+runs state command = Some (following state command)
+
+-- Each state after the command, following those that are `done`, or `None` if one had a problem.
+abbrev pub run_on : (done : List State) → Option State → (rest : List State → Option (List State)) → Option (List State)
+run_on _ None _ = None
+run_on done (Some state) rest = rest (done ++ [ state ])
+
+abbrev pub run_each : (done states : List State) → Command → Option (List State)
+run_each done [] _ = Some done
+run_each done (state ∷ rest) command = run_on done (runs state command) λ now. run_each now rest command

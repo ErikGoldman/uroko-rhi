@@ -1,0 +1,257 @@
+//! The imports of `vk_shim.h`. A verdict takes each one's contract as an axiom, so they claim as little as they can.
+
+use rhi::backend::{DeviceError, SurfaceError};
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct TableSizes {
+    pub sampled_images: u32,
+    pub storage_images: u32,
+    pub samplers: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct NativeBuffer {
+    pub buffer: u64,
+    pub allocation: u64,
+    pub address: u64,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct NativeImage {
+    pub image: u64,
+    pub view: u64,
+    pub allocation: u64,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct ImageDesc {
+    pub width: u32,
+    pub height: u32,
+    pub mips: u32,
+    pub layers: u32,
+    pub format: u32,
+    pub usage: u32,
+    pub aspect: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct BufferBarrier {
+    pub buffer: u64,
+    pub source_stages: u64,
+    pub source_access: u64,
+    pub destination_stages: u64,
+    pub destination_access: u64,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct ImageBarrier {
+    pub image: u64,
+    pub source_stages: u64,
+    pub source_access: u64,
+    pub destination_stages: u64,
+    pub destination_access: u64,
+    pub old_layout: u32,
+    pub new_layout: u32,
+    pub aspect: u32,
+    pub first_mip: u32,
+    pub mips: u32,
+    pub first_layer: u32,
+    pub layers: u32,
+    pub reserved: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Attachment {
+    pub view: u64,
+    pub layout: u32,
+    pub load: u32,
+    pub store: u32,
+    pub clear: [f32; 4],
+    pub reserved: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct ImageCopy {
+    pub buffer: u64,
+    pub image: u64,
+    pub buffer_offset: u64,
+    pub aspect: u32,
+    pub mip: u32,
+    pub layer: u32,
+    pub width: u32,
+    pub height: u32,
+    pub reserved: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct SurfaceImage {
+    pub image: u64,
+    pub view: u64,
+    pub acquired: u64,
+    pub drawn: u64,
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub reserved: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct SemaphorePoint {
+    pub semaphore: u64,
+    pub value: u64,
+    pub stages: u64,
+}
+
+const OK: u32 = 0;
+const OUT_OF_MEMORY: u32 = 1;
+const DEVICE_LOST: u32 = 2;
+const NO_LOADER: u32 = 4;
+const NO_DEVICE: u32 = 5;
+const MISSING_FEATURE: u32 = 6;
+const OUT_OF_DATE: u32 = 8;
+const SURFACE_LOST: u32 = 9;
+
+pub fn check(status: u32) -> Result<(), DeviceError> {
+    match status {
+        OK => Ok(()),
+        OUT_OF_MEMORY => Err(DeviceError::OutOfMemory),
+        DEVICE_LOST => Err(DeviceError::Lost),
+        NO_LOADER | NO_DEVICE | MISSING_FEATURE => Err(DeviceError::Unsupported),
+        _ => Err(DeviceError::Refused),
+    }
+}
+
+pub fn check_surface(status: u32) -> Result<(), SurfaceError> {
+    match status {
+        OUT_OF_DATE => Err(SurfaceError::OutOfDate),
+        SURFACE_LOST => Err(SurfaceError::Lost),
+        _ => match check(status) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(SurfaceError::Device(error)),
+        },
+    }
+}
+
+unsafe extern "C" {
+    pub safe fn shim_open(validation: bool, sizes: &TableSizes, cache: &[u8], status: &mut u32) -> u64;
+    pub safe fn shim_close(device: u64);
+    pub safe fn shim_message(device: u64, text: &mut [u8]) -> usize
+        ensures { result ≤ length text.old };
+    pub safe fn shim_validation_errors(device: u64) -> u64;
+
+    pub safe fn shim_create_buffer(device: u64, size: u64, host_visible: bool, made: &mut NativeBuffer) -> u32;
+    pub safe fn shim_destroy_buffer(device: u64, buffer: u64, allocation: u64);
+    pub safe fn shim_write_buffer(device: u64, allocation: u64, offset: u64, bytes: &[u8]) -> u32;
+    pub safe fn shim_read_buffer(device: u64, allocation: u64, offset: u64, bytes: &mut [u8]) -> u32;
+
+    pub safe fn shim_create_image(device: u64, desc: &ImageDesc, made: &mut NativeImage) -> u32;
+    pub safe fn shim_destroy_image(device: u64, image: u64, view: u64, allocation: u64);
+    pub safe fn shim_create_view(
+        device: u64,
+        image: u64,
+        format: u32,
+        aspect: u32,
+        mip: u32,
+        layer: u32,
+        view: &mut u64,
+    ) -> u32;
+    pub safe fn shim_destroy_view(device: u64, view: u64);
+    pub safe fn shim_write_sampled_image(device: u64, slot: u32, view: u64);
+    pub safe fn shim_write_storage_image(device: u64, slot: u32, view: u64);
+
+    pub safe fn shim_create_sampler(device: u64, slot: u32, linear: bool, repeat: bool, sampler: &mut u64) -> u32;
+    pub safe fn shim_destroy_sampler(device: u64, sampler: u64);
+    pub safe fn shim_pipeline_cache(device: u64, bytes: &mut [u8]) -> usize;
+
+    pub safe fn shim_create_surface(
+        device: u64,
+        system: u32,
+        display: u64,
+        window: u64,
+        width: u32,
+        height: u32,
+        surface: &mut u64,
+    ) -> u32;
+    pub safe fn shim_resize_surface(device: u64, surface: u64, width: u32, height: u32) -> u32;
+    pub safe fn shim_destroy_surface(device: u64, surface: u64);
+    pub safe fn shim_describe_surface(surface: u64, desc: &mut SurfaceImage);
+    pub safe fn shim_acquire(device: u64, surface: u64, given: &mut SurfaceImage) -> u32;
+    pub safe fn shim_present(device: u64, surface: u64) -> u32;
+
+    pub safe fn shim_create_timeline(device: u64, timeline: &mut u64) -> u32;
+    pub safe fn shim_destroy_timeline(device: u64, timeline: u64);
+    pub safe fn shim_timeline_value(device: u64, timeline: u64, value: &mut u64) -> u32;
+    pub safe fn shim_wait_timeline(device: u64, timeline: u64, value: u64, timeout_ns: u64) -> u32;
+
+    pub safe fn shim_create_compute_pipeline(device: u64, code: &[u32], pipeline: &mut u64) -> u32;
+    pub safe fn shim_create_graphics_pipeline(
+        device: u64,
+        vertex: &[u32],
+        fragment: &[u32],
+        colors: &[u32],
+        depth: u32,
+        pipeline: &mut u64,
+    ) -> u32;
+    pub safe fn shim_destroy_pipeline(device: u64, pipeline: u64);
+
+    pub safe fn shim_create_pool(device: u64, queue: u32, pool: &mut u64) -> u32;
+    pub safe fn shim_destroy_pool(device: u64, pool: u64);
+    pub safe fn shim_reset_pool(device: u64, pool: u64) -> u32;
+    pub safe fn shim_begin_list(device: u64, pool: u64, queue: u32, list: &mut u64) -> u32;
+    pub safe fn shim_end_list(device: u64, list: u64) -> u32;
+
+    pub safe fn shim_barriers(device: u64, list: u64, buffers: &[BufferBarrier], images: &[ImageBarrier]);
+    pub safe fn shim_begin_rendering(
+        device: u64,
+        list: u64,
+        width: u32,
+        height: u32,
+        colors: &[Attachment],
+        depth: &[Attachment],
+    );
+    pub safe fn shim_end_rendering(device: u64, list: u64);
+    pub safe fn shim_bind_pipeline(device: u64, list: u64, compute: bool, pipeline: u64);
+    pub safe fn shim_bind_index_buffer(device: u64, list: u64, buffer: u64, offset: u64, wide: bool);
+    pub safe fn shim_push_constants(device: u64, list: u64, bytes: &[u8]);
+    pub safe fn shim_draw_indexed_indirect_count(
+        device: u64,
+        list: u64,
+        args: u64,
+        args_offset: u64,
+        count: u64,
+        count_offset: u64,
+        max: u32,
+    );
+    pub safe fn shim_dispatch(device: u64, list: u64, x: u32, y: u32, z: u32);
+    pub safe fn shim_dispatch_indirect(device: u64, list: u64, args: u64, offset: u64);
+    pub safe fn shim_copy_buffer(
+        device: u64,
+        list: u64,
+        source: u64,
+        source_offset: u64,
+        destination: u64,
+        destination_offset: u64,
+        size: u64,
+    );
+    pub safe fn shim_copy_buffer_to_image(device: u64, list: u64, copy: &ImageCopy);
+    pub safe fn shim_copy_image_to_buffer(device: u64, list: u64, copy: &ImageCopy);
+
+    pub safe fn shim_submit(
+        device: u64,
+        queue: u32,
+        lists: &[u64],
+        waits: &[SemaphorePoint],
+        signals: &[SemaphorePoint],
+    ) -> u32;
+    pub safe fn shim_wait_idle(device: u64) -> u32;
+}

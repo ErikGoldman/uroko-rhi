@@ -1,0 +1,25 @@
+#![targets("x86_64-linux")]
+
+//! The Vulkan backend. It calls Vulkan through `vk_shim`, whose contracts are trusted.
+
+pub mod cache;
+mod device;
+mod list;
+mod lowering;
+mod shim;
+mod table;
+
+use rhi::backend::{Backend, DeviceError};
+
+pub use device::{opening_message, VulkanDevice, VulkanSurface};
+pub use list::{VulkanList, VulkanPool};
+
+pub struct Vulkan;
+
+impl Backend for Vulkan {
+    type Device = VulkanDevice;
+
+    fn open() -> Result<VulkanDevice, DeviceError> {
+        VulkanDevice::open(false, &[])
+    }
+}

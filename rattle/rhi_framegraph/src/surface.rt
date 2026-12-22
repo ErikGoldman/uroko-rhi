@@ -1,0 +1,63 @@
+//! What a window shows. A frame acquires its texture, draws to it, and leaves it in `Access::Present`.
+
+use rhi::backend::{Device, NativeWindow, SurfaceError};
+use rhi::resource::{Handle, Texture, TextureDesc};
+
+use crate::frames::Frames;
+use crate::gpu::Object;
+
+#[derive(Drop)]
+pub struct Surface<D: Device> {
+    native: D::Surface,
+    texture: Handle<Texture>,
+}
+
+impl<D: Device + Drop> Frames<D> {
+    pub fn create_surface(
+        &mut self,
+        window: NativeWindow,
+        width: u32,
+        height: u32,
+    ) -> Result<Surface<D>, SurfaceError> {
+        let native = self.gpu().device().create_surface(window, width, height)?;
+        match self.gpu().reserve_surface_texture() {
+            Ok(texture) => Ok(Surface { native, texture }),
+            Err(error) => Err(SurfaceError::Device(error)),
+        }
+    }
+
+    pub fn surface_desc(&self, surface: &Surface<D>) -> TextureDesc {
+        self.gpu().device().surface_desc(&surface.native)
+    }
+
+    /// Gives the texture to draw to, with nothing in it. Its last pass has to use it as `Access::Present`.
+    ///
+    /// After `OutOfDate`, call `resize_surface` and try again. After `Lost`, make a new surface.
+    pub fn acquire(&mut self, surface: &mut Surface<D>) -> Result<Handle<Texture>, SurfaceError> {
+        self.gpu().device().acquire(&mut surface.native, surface.texture.key.index)?;
+        self.track_acquired(surface.texture);
+        Ok(surface.texture)
+    }
+
+    /// Shows the texture, once the passes that draw it have been given to `run`.
+    pub fn present(&mut self, surface: &mut Surface<D>) -> Result<(), SurfaceError> {
+        self.gpu().device().present(&mut surface.native)
+    }
+
+    /// Waits for every frame, since the old textures go away.
+    pub fn resize_surface(&mut self, surface: &mut Surface<D>, width: u32, height: u32) -> Result<(), SurfaceError> {
+        if let Err(error) = self.finish() {
+            return Err(SurfaceError::Device(error));
+        }
+        self.gpu().device().resize_surface(&mut surface.native, width, height)
+    }
+
+    /// Waits for every frame.
+    pub fn destroy_surface(&mut self, surface: Surface<D>) -> Result<(), SurfaceError> {
+        self.gpu().destroy(Object::Texture(surface.texture));
+        match self.finish() {
+            Ok(()) => Ok(()),
+            Err(error) => Err(SurfaceError::Device(error)),
+        }
+    }
+}

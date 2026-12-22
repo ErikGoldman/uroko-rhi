@@ -1,0 +1,130 @@
+//! The model's masks and layouts as Vulkan's. Each bit becomes the flag of the same meaning, so what Vulkan is told is
+//! what the model was told.
+
+use rhi::resource::Format;
+use rhi_model::{access, stage, Layout};
+
+/// `VkPipelineStageFlagBits2`
+mod stage_flag {
+    pub const DRAW_INDIRECT: u64 = 0x2;
+    pub const VERTEX_SHADER: u64 = 0x8;
+    pub const FRAGMENT_SHADER: u64 = 0x80;
+    pub const EARLY_FRAGMENT_TESTS: u64 = 0x100;
+    pub const LATE_FRAGMENT_TESTS: u64 = 0x200;
+    pub const COLOR_ATTACHMENT_OUTPUT: u64 = 0x400;
+    pub const COMPUTE_SHADER: u64 = 0x800;
+    pub const HOST: u64 = 0x4000;
+    pub const ALL_COMMANDS: u64 = 0x10000;
+    pub const COPY: u64 = 0x1_0000_0000;
+    pub const INDEX_INPUT: u64 = 0x10_0000_0000;
+}
+
+/// `VkAccessFlagBits2`
+mod access_flag {
+    pub const INDIRECT_COMMAND_READ: u64 = 0x1;
+    pub const INDEX_READ: u64 = 0x2;
+    pub const SHADER_READ: u64 = 0x20;
+    pub const SHADER_WRITE: u64 = 0x40;
+    pub const COLOR_ATTACHMENT_READ: u64 = 0x80;
+    pub const COLOR_ATTACHMENT_WRITE: u64 = 0x100;
+    pub const DEPTH_STENCIL_ATTACHMENT_READ: u64 = 0x200;
+    pub const DEPTH_STENCIL_ATTACHMENT_WRITE: u64 = 0x400;
+    pub const TRANSFER_READ: u64 = 0x800;
+    pub const TRANSFER_WRITE: u64 = 0x1000;
+    pub const HOST_READ: u64 = 0x2000;
+    pub const HOST_WRITE: u64 = 0x4000;
+}
+
+fn flag_if(mask: u32, bit: u32, flag: u64) -> u64
+    ensures { result ≡ cond (specs.meets mask bit) flag 0 }
+{
+    if mask & bit != 0 { flag } else { 0 }
+}
+
+pub fn stages(mask: u32) -> u64
+    ensures { result ≡ specs.stages mask }
+{
+    // A queue may not support each stage by name, and does support this one.
+    if mask == stage::ALL {
+        return stage_flag::ALL_COMMANDS | stage_flag::HOST;
+    }
+    flag_if(mask, stage::INDIRECT, stage_flag::DRAW_INDIRECT)
+        | flag_if(mask, stage::INDEX_INPUT, stage_flag::INDEX_INPUT)
+        | flag_if(mask, stage::VERTEX_SHADER, stage_flag::VERTEX_SHADER)
+        | flag_if(mask, stage::EARLY_DEPTH, stage_flag::EARLY_FRAGMENT_TESTS)
+        | flag_if(mask, stage::FRAGMENT_SHADER, stage_flag::FRAGMENT_SHADER)
+        | flag_if(mask, stage::LATE_DEPTH, stage_flag::LATE_FRAGMENT_TESTS)
+        | flag_if(mask, stage::COLOR_OUTPUT, stage_flag::COLOR_ATTACHMENT_OUTPUT)
+        | flag_if(mask, stage::COMPUTE_SHADER, stage_flag::COMPUTE_SHADER)
+        | flag_if(mask, stage::COPY, stage_flag::COPY)
+        | flag_if(mask, stage::HOST, stage_flag::HOST)
+}
+
+/// A semaphore can't wait in the host stage.
+pub fn semaphore_stages(mask: u32) -> u64 {
+    if mask == stage::ALL { stage_flag::ALL_COMMANDS } else { stages(mask) }
+}
+
+pub fn accesses(mask: u32) -> u64
+    ensures { result ≡ specs.accesses mask }
+{
+    flag_if(mask, access::INDIRECT_READ, access_flag::INDIRECT_COMMAND_READ)
+        | flag_if(mask, access::INDEX_READ, access_flag::INDEX_READ)
+        | flag_if(mask, access::SHADER_READ, access_flag::SHADER_READ)
+        | flag_if(mask, access::COLOR_READ, access_flag::COLOR_ATTACHMENT_READ)
+        | flag_if(mask, access::DEPTH_READ, access_flag::DEPTH_STENCIL_ATTACHMENT_READ)
+        | flag_if(mask, access::COPY_READ, access_flag::TRANSFER_READ)
+        | flag_if(mask, access::HOST_READ, access_flag::HOST_READ)
+        | flag_if(mask, access::SHADER_WRITE, access_flag::SHADER_WRITE)
+        | flag_if(mask, access::COLOR_WRITE, access_flag::COLOR_ATTACHMENT_WRITE)
+        | flag_if(mask, access::DEPTH_WRITE, access_flag::DEPTH_STENCIL_ATTACHMENT_WRITE)
+        | flag_if(mask, access::COPY_WRITE, access_flag::TRANSFER_WRITE)
+        | flag_if(mask, access::HOST_WRITE, access_flag::HOST_WRITE)
+}
+
+/// `VkImageLayout`
+pub fn layout(of: Layout) -> u32
+    ensures { result ≡ specs.layout of }
+{
+    match of {
+        Layout::Undefined => 0,
+        Layout::General => 1,
+        Layout::ColorAttachment => 2,
+        Layout::DepthAttachment => 3,
+        Layout::DepthReadOnly => 4,
+        Layout::ShaderReadOnly => 5,
+        Layout::CopySource => 6,
+        Layout::CopyDestination => 7,
+        Layout::Present => 1_000_001_002,
+    }
+}
+
+/// `VkFormat`
+pub fn format(of: Format) -> u32 {
+    match of {
+        Format::Rgba8Unorm => 37,
+        Format::Bgra8Unorm => 44,
+        Format::Rgba16Float => 97,
+        Format::Depth32Float => 126,
+    }
+}
+
+const COLOR_ASPECT: u32 = 1;
+const DEPTH_ASPECT: u32 = 2;
+
+pub fn aspect(of: Format) -> u32 {
+    if of == Format::Depth32Float { DEPTH_ASPECT } else { COLOR_ASPECT }
+}
+
+/// `VkImageUsageFlagBits`
+pub fn image_usage(of: Format, storage: bool) -> u32 {
+    const COPY_SOURCE: u32 = 1;
+    const COPY_DESTINATION: u32 = 2;
+    const SAMPLED: u32 = 4;
+    const STORAGE: u32 = 8;
+    const COLOR_ATTACHMENT: u32 = 16;
+    const DEPTH_ATTACHMENT: u32 = 32;
+    let attachment = if of == Format::Depth32Float { DEPTH_ATTACHMENT } else { COLOR_ATTACHMENT };
+    let written = if storage { STORAGE } else { 0 };
+    COPY_SOURCE | COPY_DESTINATION | SAMPLED | attachment | written
+}

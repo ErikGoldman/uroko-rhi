@@ -1,0 +1,181 @@
+mod frames;
+mod random;
+
+use std::vec::Vec;
+
+use rhi::backend::{Backend, Device, QueueKind};
+use rhi::command::{Access, LoadOp, Stages, Use};
+use rhi::resource::{Buffer, BufferDesc, Format, Handle, ResourceRange, Texture, TextureDesc, TextureRange};
+use rhi::slots::Key;
+use rhi_framegraph::{execute, Pass, Plan, PlanError, Planner, Recorder};
+use rhi_null::{Null, NullDevice, NullList, NullPool};
+
+const MIPS: u32 = 3;
+const LAYERS: u32 = 2;
+
+fn buffer(slot: u32) -> Handle<Buffer> {
+    Handle::new(Key { index: slot, generation: 0 })
+}
+
+fn texture(slot: u32) -> Handle<Texture> {
+    Handle::new(Key { index: slot, generation: 0 })
+}
+
+fn mips(texture: Handle<Texture>, first_mip: u32, mips: u32) -> ResourceRange {
+    ResourceRange::Texture(TextureRange { texture, first_mip, mips, first_layer: 0, layers: LAYERS })
+}
+
+/// Records every access of a pass, as real commands would.
+#[derive(Drop)]
+struct Touches<'a> {
+    passes: &'a [Pass],
+}
+
+impl Recorder<NullList> for Touches<'_> {
+    fn record(&mut self, pass: usize, list: &mut NullList) {
+        let Some(pass) = self.passes.get(pass) else { panic!("the plan is for these passes") };
+        for used in &pass.uses {
+            if !is_by_shader(used.access) {
+                list.declare(used);
+            }
+        }
+    }
+}
+
+fn is_by_shader(access: Access) -> bool {
+    match access {
+        Access::ShaderRead(_) | Access::ShaderWrite(_) | Access::ShaderReadWrite(_) => true,
+        _ => false,
+    }
+}
+
+#[derive(Drop)]
+struct World {
+    device: NullDevice,
+    pools: [NullPool; 3],
+    planner: Planner,
+}
+
+impl World {
+    /// Two buffers and two textures, in the slots 0 and 1.
+    fn new() -> World {
+        let Ok(device) = Null::open() else { panic!("the null device always opens") };
+        let mut planner = Planner::new();
+        for slot in 0..2 {
+            let desc = BufferDesc { size: 64, host_visible: false };
+            let _ = device.create_buffer(slot, &desc);
+            planner.track_buffer(buffer(slot), &desc);
+            let format = Format::Rgba8Unorm;
+            let desc = TextureDesc { width: 8, height: 8, mips: MIPS, layers: LAYERS, format, storage: true };
+            let _ = device.create_texture(slot, &desc);
+            planner.track_texture(texture(slot), MIPS, LAYERS);
+        }
+        let pool = |queue: QueueKind| match device.create_pool(queue) {
+            Ok(pool) => pool,
+            Err(_) => panic!("the null device always has room"),
+        };
+        let pools = [pool(QueueKind::Graphics), pool(QueueKind::AsyncCompute), pool(QueueKind::Transfer)];
+        World { device, pools, planner }
+    }
+
+    /// Prints any hazard, with the frame that has it.
+    #[unconfined]
+    fn run(&mut self, passes: &[Pass]) -> Result<(), PlanError> {
+        let plan = self.planner.plan(passes)?;
+        let done = execute(&self.device, &mut self.pools, passes, plan, &mut Touches { passes });
+        assert!(done.is_ok());
+        let violations = self.device.violations();
+        if !violations.is_empty() {
+            eprintln!("{:?} in:", violations[0]);
+            for pass in passes {
+                eprintln!("  {:?}: {:?}", pass.queue, pass.uses);
+            }
+            panic!("a planned frame has a hazard");
+        }
+        Ok(())
+    }
+}
+
+fn pass(queue: QueueKind, uses: &[Use]) -> Pass {
+    Pass { queue, uses: uses.to_vec() }
+}
+
+fn barrier_counts(plan: &Plan) -> Vec<usize> {
+    let mut counts = Vec::new();
+    for batch in &plan.batches {
+        for planned in &batch.passes {
+            counts.push(planned.barriers.len());
+        }
+    }
+    counts
+}
+
+#[test]
+#[unconfined]
+fn a_mip_chain_reads_one_level_and_writes_the_next() {
+    let mut world = World::new();
+    let write = |mip: u32| Use { resource: mips(texture(0), mip, 1), access: Access::RenderTarget(LoadOp::Clear) };
+    let read =
+        |mip: u32| Use { resource: mips(texture(0), mip, 1), access: Access::ShaderRead(Stages::FRAGMENT) };
+    let graphics = QueueKind::Graphics;
+    let passes = [
+        pass(graphics, &[write(0)]),
+        pass(graphics, &[read(0), write(1)]),
+        pass(graphics, &[read(1), write(2)]),
+        pass(graphics, &[Use { resource: mips(texture(0), 0, 2), access: Access::ShaderRead(Stages::FRAGMENT) }]),
+    ];
+    assert!(world.run(&passes) == Ok(()));
+}
+
+#[test]
+fn one_barrier_serves_all_the_readers_that_follow() {
+    let mut planner = Planner::new();
+    planner.track_buffer(buffer(0), &BufferDesc { size: 64, host_visible: false });
+    let uses = |access: Access| Use { resource: ResourceRange::Buffer(buffer(0)), access };
+    let graphics = QueueKind::Graphics;
+    let passes = [
+        pass(graphics, &[uses(Access::ShaderWrite(Stages::COMPUTE))]),
+        pass(graphics, &[uses(Access::ShaderRead(Stages::VERTEX))]),
+        pass(graphics, &[uses(Access::ShaderRead(Stages::FRAGMENT))]),
+        pass(graphics, &[uses(Access::ShaderWrite(Stages::COMPUTE))]),
+    ];
+    let Ok(plan) = planner.plan(&passes) else { panic!("the frame is valid") };
+    assert!(barrier_counts(&plan) == [1, 1, 0, 1]);
+}
+
+#[test]
+fn a_whole_texture_takes_one_barrier() {
+    let mut planner = Planner::new();
+    planner.track_texture(texture(0), MIPS, LAYERS);
+    let whole = Use { resource: mips(texture(0), 0, MIPS), access: Access::CopyDst };
+    let Ok(plan) = planner.plan(&[pass(QueueKind::Transfer, &[whole])]) else { panic!("the frame is valid") };
+    assert!(barrier_counts(&plan) == [1]);
+}
+
+#[test]
+#[unconfined]
+fn work_moves_between_queues_and_frames() {
+    let mut world = World::new();
+    let uses = |access: Access| Use { resource: mips(texture(0), 0, MIPS), access };
+    for _frame in 0..3 {
+        let passes = [
+            pass(QueueKind::Transfer, &[uses(Access::CopyDst)]),
+            pass(QueueKind::AsyncCompute, &[uses(Access::ShaderReadWrite(Stages::COMPUTE))]),
+            pass(QueueKind::Graphics, &[uses(Access::ShaderRead(Stages::FRAGMENT))]),
+        ];
+        assert!(world.run(&passes) == Ok(()));
+    }
+}
+
+#[test]
+#[unconfined]
+fn invalid_frames_are_refused() {
+    let mut world = World::new();
+    let read = Use { resource: mips(texture(0), 0, 1), access: Access::ShaderRead(Stages::FRAGMENT) };
+    let graphics = QueueKind::Graphics;
+    assert!(world.run(&[pass(graphics, &[read])]) == Err(PlanError::ReadsUndefined { pass: 0 }));
+    let write = Use { resource: mips(texture(0), 0, MIPS), access: Access::CopyDst };
+    assert!(world.run(&[pass(graphics, &[write]), pass(graphics, &[read, write])]) == Err(PlanError::UsedTwice { pass: 1 }));
+    let unknown = Use { resource: ResourceRange::Buffer(buffer(9)), access: Access::CopyDst };
+    assert!(world.run(&[pass(graphics, &[unknown])]) == Err(PlanError::Unknown { pass: 0 }));
+}

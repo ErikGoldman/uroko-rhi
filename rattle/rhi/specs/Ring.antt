@@ -1,0 +1,26 @@
+-- What the upload ring promises.
+
+from RattleGenerated.Prelude use Bool, cond, leb, not, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.rhi.types use ring-Region as Region, ring-Ring as Ring
+
+-- The region is new, in one piece, and within what isn't in use.
+pub record Takes (old : Ring) (size : ℕ) (region : Region) (new : Ring) : Type 0 where
+  pub size_is : region.size ≡ size
+  pub offset_is : region.offset ≡ region.start % old.capacity
+  pub in_one_piece : region.offset + region.size ≤ old.capacity
+  pub is_new : old.head ≤ region.start
+  pub head_is : new.head ≡ region.start + region.size
+  pub tail_kept : new.tail ≡ old.tail
+  pub capacity_kept : new.capacity ≡ old.capacity
+  pub within : new.head ≤ old.tail + old.capacity
+
+abbrev pub released : Ring → ℕ → Ring
+released ring until = cond (not (leb until ring.tail) && leb until ring.head) (record ring { tail = until }) ring
+
+-- A region that hasn't been taken back.
+abbrev pub InUse : Ring → Region → Type 0
+InUse ring region = (ring.tail ≤ region.start) × (region.start + region.size ≤ ring.head)
+    × (region.offset ≡ region.start % ring.capacity) × (region.offset + region.size ≤ ring.capacity)
+
+abbrev pub Apart : Region → Region → Type 0
+Apart one other = (one.offset + one.size ≤ other.offset) ⊎ (other.offset + other.size ≤ one.offset)

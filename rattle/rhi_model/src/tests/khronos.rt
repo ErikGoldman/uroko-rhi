@@ -1,0 +1,243 @@
+//! The barrier examples of Khronos's Synchronization Examples, each with its barrier and then without it.
+//! https://github.com/KhronosGroup/Vulkan-Docs/wiki/Synchronization-Examples
+//!
+//! Left out are those that need subpasses, which the model doesn't have, and those that differ only in which resources
+//! a global barrier covers. The model's scopes don't extend to logically earlier or later stages, so it would refuse
+//! a depth buffer's reuse that names only the late tests before and the early tests after.
+
+use crate::{access, stage, Command, Layout, Problem, Queue, Transition};
+
+use super::{barrier, last_result, signal, uses, wait};
+
+const NO_BARRIER: Command = Command::Submit { queue: Queue::Graphics };
+
+/// `before` puts the resource in its first state, and is followed by `first`, the barrier and `second`.
+#[partial]
+fn check(before: Option<Command>, first: Command, between: Command, second: Command, without: Problem)
+    panics_only_if { ⊤ }
+{
+    let start = before.unwrap_or(NO_BARRIER);
+    assert!(last_result(&[start, first, between, second]) == Ok(()));
+    assert!(last_result(&[start, first, NO_BARRIER, second]) == Err(without));
+}
+
+fn on_graphics(stages: u32, access: u32, layout: Option<Layout>) -> Command {
+    uses(Queue::Graphics, stages, access, layout)
+}
+
+/// A transition from nothing, for the stages that use the image first.
+fn into(layout: Layout, stages: u32) -> Option<Command> {
+    Some(barrier((0, 0), (stages, access::ALL), Some(Transition { from: Layout::Undefined, to: layout })))
+}
+
+const WRITTEN_IN_COMPUTE: (u32, u32) = (stage::COMPUTE_SHADER, access::SHADER_WRITE);
+const DEPTH_TESTS: u32 = stage::EARLY_DEPTH | stage::LATE_DEPTH;
+
+#[test]
+#[partial]
+fn compute_to_compute()
+    panics_only_if { ⊤ }
+{
+    let write = on_graphics(stage::COMPUTE_SHADER, access::SHADER_WRITE, None);
+    let read = on_graphics(stage::COMPUTE_SHADER, access::SHADER_READ, None);
+    let read_after_write = barrier(WRITTEN_IN_COMPUTE, (stage::COMPUTE_SHADER, access::SHADER_READ), None);
+    check(None, write, read_after_write, read, Problem::UnorderedAfterWrite);
+}
+
+#[test]
+#[partial]
+fn a_storage_image_stays_in_the_general_layout()
+    panics_only_if { ⊤ }
+{
+    let general = Some(Layout::General);
+    let write = on_graphics(stage::COMPUTE_SHADER, access::SHADER_WRITE, general);
+    let read = on_graphics(stage::COMPUTE_SHADER, access::SHADER_READ, general);
+    let between = barrier(WRITTEN_IN_COMPUTE, (stage::COMPUTE_SHADER, access::SHADER_READ), None);
+    check(into(Layout::General, stage::COMPUTE_SHADER), write, between, read, Problem::UnorderedAfterWrite);
+}
+
+#[test]
+#[partial]
+fn compute_to_an_index_or_an_indirect_buffer()
+    panics_only_if { ⊤ }
+{
+    let write = on_graphics(stage::COMPUTE_SHADER, access::SHADER_WRITE, None);
+    let any_read_at = |stages: u32| barrier(WRITTEN_IN_COMPUTE, (stages, access::READS), None);
+    let index = on_graphics(stage::INDEX_INPUT, access::INDEX_READ, None);
+    let indirect = on_graphics(stage::INDIRECT, access::INDIRECT_READ, None);
+    check(None, write, any_read_at(stage::INDEX_INPUT), index, Problem::UnorderedAfterWrite);
+    check(None, write, any_read_at(stage::INDIRECT), indirect, Problem::UnorderedAfterWrite);
+}
+
+#[test]
+#[partial]
+fn one_barrier_for_two_readers()
+    panics_only_if { ⊤ }
+{
+    let write = on_graphics(stage::COMPUTE_SHADER, access::SHADER_WRITE, None);
+    let index = on_graphics(stage::INDEX_INPUT, access::INDEX_READ, None);
+    let shader = on_graphics(stage::COMPUTE_SHADER, access::SHADER_READ, None);
+    let both = barrier(
+        WRITTEN_IN_COMPUTE,
+        (stage::INDEX_INPUT | stage::COMPUTE_SHADER, access::INDEX_READ | access::SHADER_READ),
+        None,
+    );
+    assert!(last_result(&[write, both, index, shader]) == Ok(()));
+}
+
+#[test]
+#[partial]
+fn compute_to_a_sampled_image()
+    panics_only_if { ⊤ }
+{
+    let write = on_graphics(stage::COMPUTE_SHADER, access::SHADER_WRITE, Some(Layout::General));
+    let sample = on_graphics(stage::FRAGMENT_SHADER, access::SHADER_READ, Some(Layout::ShaderReadOnly));
+    let between = barrier(
+        WRITTEN_IN_COMPUTE,
+        (stage::FRAGMENT_SHADER, access::SHADER_READ),
+        Some(Transition { from: Layout::General, to: Layout::ShaderReadOnly }),
+    );
+    check(into(Layout::General, stage::COMPUTE_SHADER), write, between, sample, Problem::WrongLayout);
+}
+
+#[test]
+#[partial]
+fn a_color_attachment_to_each_shader()
+    panics_only_if { ⊤ }
+{
+    let draw = on_graphics(stage::COLOR_OUTPUT, access::COLOR_WRITE, Some(Layout::ColorAttachment));
+    for reader in [stage::COMPUTE_SHADER, stage::FRAGMENT_SHADER, stage::VERTEX_SHADER] {
+        let sample = on_graphics(reader, access::SHADER_READ, Some(Layout::ShaderReadOnly));
+        let between = barrier(
+            (stage::COLOR_OUTPUT, access::COLOR_WRITE),
+            (reader, access::SHADER_READ),
+            Some(Transition { from: Layout::ColorAttachment, to: Layout::ShaderReadOnly }),
+        );
+        check(into(Layout::ColorAttachment, stage::COLOR_OUTPUT), draw, between, sample, Problem::WrongLayout);
+    }
+}
+
+/// Writing color isn't the fragment shader's own work.
+#[test]
+#[partial]
+fn a_color_write_is_not_in_the_fragment_shader()
+    panics_only_if { ⊤ }
+{
+    let draw = on_graphics(stage::COLOR_OUTPUT, access::COLOR_WRITE, Some(Layout::ColorAttachment));
+    let from_fragment = barrier(
+        (stage::FRAGMENT_SHADER, access::COLOR_WRITE),
+        (stage::COMPUTE_SHADER, access::SHADER_READ),
+        Some(Transition { from: Layout::ColorAttachment, to: Layout::ShaderReadOnly }),
+    );
+    let Some(start) = into(Layout::ColorAttachment, stage::COLOR_OUTPUT) else { panic!("it is a barrier") };
+    assert!(last_result(&[start, draw, from_fragment]) == Err(Problem::UnorderedAfterWrite));
+}
+
+#[test]
+#[partial]
+fn a_depth_attachment_to_a_shader()
+    panics_only_if { ⊤ }
+{
+    let draw = on_graphics(DEPTH_TESTS, access::DEPTH_WRITE, Some(Layout::DepthAttachment));
+    for reader in [stage::COMPUTE_SHADER, stage::FRAGMENT_SHADER] {
+        let sample = on_graphics(reader, access::SHADER_READ, Some(Layout::ShaderReadOnly));
+        let between = barrier(
+            (DEPTH_TESTS, access::DEPTH_WRITE),
+            (reader, access::SHADER_READ),
+            Some(Transition { from: Layout::DepthAttachment, to: Layout::ShaderReadOnly }),
+        );
+        check(into(Layout::DepthAttachment, DEPTH_TESTS), draw, between, sample, Problem::WrongLayout);
+    }
+}
+
+#[test]
+#[partial]
+fn a_sampled_image_to_a_color_attachment()
+    panics_only_if { ⊤ }
+{
+    let draw = on_graphics(stage::COLOR_OUTPUT, access::COLOR_WRITE, Some(Layout::ColorAttachment));
+    let to_sampled = barrier(
+        (stage::COLOR_OUTPUT, access::COLOR_WRITE),
+        (stage::FRAGMENT_SHADER, access::SHADER_READ),
+        Some(Transition { from: Layout::ColorAttachment, to: Layout::ShaderReadOnly }),
+    );
+    let sample = on_graphics(stage::FRAGMENT_SHADER, access::SHADER_READ, Some(Layout::ShaderReadOnly));
+    let back = |stages: u32| {
+        barrier(
+            (stages, 0),
+            (stage::COLOR_OUTPUT, access::COLOR_WRITE),
+            Some(Transition { from: Layout::ShaderReadOnly, to: Layout::ColorAttachment }),
+        )
+    };
+    let Some(start) = into(Layout::ColorAttachment, stage::COLOR_OUTPUT) else { panic!("it is a barrier") };
+    assert!(last_result(&[start, draw, to_sampled, sample, back(stage::FRAGMENT_SHADER), draw]) == Ok(()));
+    assert!(last_result(&[start, draw, to_sampled, sample, draw]) == Err(Problem::WrongLayout));
+    assert!(
+        last_result(&[start, draw, to_sampled, sample, back(stage::COPY)]) == Err(Problem::UnorderedAfterWrite)
+    );
+}
+
+#[test]
+#[partial]
+fn a_depth_buffer_is_cleared_and_used_again()
+    panics_only_if { ⊤ }
+{
+    let draw = on_graphics(DEPTH_TESTS, access::DEPTH_WRITE, Some(Layout::DepthAttachment));
+    let discard = |source: (u32, u32)| {
+        barrier(
+            source,
+            (DEPTH_TESTS, access::DEPTH_READ | access::DEPTH_WRITE),
+            Some(Transition { from: Layout::Undefined, to: Layout::DepthAttachment }),
+        )
+    };
+    let start = discard((0, 0));
+    assert!(last_result(&[start, draw, discard((DEPTH_TESTS, access::DEPTH_WRITE)), draw]) == Ok(()));
+    assert!(last_result(&[start, draw, discard((DEPTH_TESTS, 0))]) == Err(Problem::UnorderedAfterWrite));
+    assert!(last_result(&[start, draw, discard((0, 0))]) == Err(Problem::UnorderedAfterWrite));
+}
+
+#[test]
+#[partial]
+fn a_semaphore_alone_is_enough_without_a_transition()
+    panics_only_if { ⊤ }
+{
+    let write = uses(Queue::AsyncCompute, stage::COMPUTE_SHADER, access::SHADER_WRITE, None);
+    let read = on_graphics(stage::COMPUTE_SHADER, access::SHADER_READ, None);
+    let signalled = signal(Queue::AsyncCompute, 1);
+    assert!(last_result(&[write, signalled, wait(Queue::Graphics, 1, stage::ALL), read]) == Ok(()));
+}
+
+#[test]
+#[partial]
+fn a_transition_on_either_side_of_a_semaphore()
+    panics_only_if { ⊤ }
+{
+    let write = on_graphics(stage::COMPUTE_SHADER, access::SHADER_WRITE, Some(Layout::General));
+    let sample = on_graphics(stage::FRAGMENT_SHADER, access::SHADER_READ, Some(Layout::ShaderReadOnly));
+    let to_sampled = Some(Transition { from: Layout::General, to: Layout::ShaderReadOnly });
+    let Some(start) = into(Layout::General, stage::COMPUTE_SHADER) else { panic!("it is a barrier") };
+    let (signalled, waited) = (signal(Queue::Graphics, 1), wait(Queue::Graphics, 1, stage::ALL));
+
+    let before = barrier(WRITTEN_IN_COMPUTE, (0, 0), to_sampled);
+    assert!(last_result(&[start, write, before, signalled, waited, sample]) == Ok(()));
+
+    // The barrier's source stages have to overlap with the wait's.
+    let after = |stages: u32| barrier((stages, 0), (stage::FRAGMENT_SHADER, access::SHADER_READ), to_sampled);
+    assert!(last_result(&[start, write, signalled, waited, after(stage::ALL), sample]) == Ok(()));
+    let copies = wait(Queue::Graphics, 1, stage::COPY);
+    assert!(
+        last_result(&[start, write, signalled, copies, after(stage::VERTEX_SHADER)])
+            == Err(Problem::UnorderedAfterWrite)
+    );
+}
+
+#[test]
+#[partial]
+fn a_full_barrier_orders_everything()
+    panics_only_if { ⊤ }
+{
+    let full = barrier((stage::ALL, access::ALL), (stage::ALL, access::ALL), None);
+    let write = on_graphics(stage::COPY, access::COPY_WRITE, None);
+    let read = on_graphics(stage::INDIRECT, access::INDIRECT_READ, None);
+    check(None, write, full, read, Problem::UnorderedAfterWrite);
+}

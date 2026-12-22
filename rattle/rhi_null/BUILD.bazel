@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "rhi_null",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//rhi",
+        "//rhi_model",
+        "//rhi_semantics",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "rhi_null_test",
+    size = "small",
+    crate = ":rhi_null",
+)

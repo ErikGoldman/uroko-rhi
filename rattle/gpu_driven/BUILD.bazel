@@ -1,0 +1,59 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//bazel:shaders.bzl", "slang_shader")
+
+[
+    slang_shader(
+        name = entry,
+        src = "shaders/scene.slang",
+        entry = entry,
+        stage = stage,
+    )
+    for entry, stage in [
+        ("cull", "compute"),
+        ("place", "vertex"),
+        ("shade", "fragment"),
+    ]
+]
+
+rattle_binary(
+    name = "gpu_driven",
+    axioms = ["rhi_vulkan::shim::*"],
+    cc_deps = [],
+    # Drivers compile shaders on their caller's stack.
+    foreign_stack = 4194304,
+    deps = [
+        "//rhi",
+        "//rhi_framegraph",
+        "//rhi_null",
+        "//rhi_vulkan",
+        "@rattle//library/std",
+    ],
+)
+
+SHADERS = [
+    ":cull",
+    ":place",
+    ":shade",
+]
+
+sh_test(
+    name = "gpu_driven_null_test",
+    size = "small",
+    srcs = ["run.sh"],
+    args = ["$(rootpath :gpu_driven)", "null"] + ["$(rootpath %s)" % shader for shader in SHADERS],
+    data = [":gpu_driven"] + SHADERS,
+)
+
+# Needs a Vulkan driver, so it isn't part of `//...`.
+sh_test(
+    name = "gpu_driven_vulkan_test",
+    size = "small",
+    srcs = ["run.sh"],
+    args = ["$(rootpath :gpu_driven)", "vulkan"] + ["$(rootpath %s)" % shader for shader in SHADERS],
+    data = [":gpu_driven"] + SHADERS,
+    tags = [
+        "local",
+        "manual",
+    ],
+)

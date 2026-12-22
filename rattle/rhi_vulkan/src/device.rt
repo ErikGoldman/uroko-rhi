@@ -1,0 +1,433 @@
+use std::string::String;
+use std::sync::Arc;
+use std::vec::Vec;
+
+use rhi::backend::{
+    Device, DeviceError, GraphicsPipelineDesc, NativeWindow, QueueKind, Submission, SurfaceError, WindowSystem,
+};
+use rhi::resource::{AddressMode, BufferDesc, Filter, Format, SamplerDesc, TextureDesc};
+
+use crate::list::{VulkanList, VulkanPool};
+use crate::lowering;
+use crate::shim::{
+    self, check, check_surface, ImageDesc, NativeBuffer, NativeImage, SemaphorePoint, SurfaceImage, TableSizes,
+};
+use crate::table::Table;
+
+/// How many resources of each kind there can be at once.
+const CAPACITY: u32 = 16_384;
+const SAMPLERS: u32 = 1_024;
+const TIMELINES: u32 = 64;
+
+#[derive(Clone, Drop)]
+pub struct Texture {
+    pub native: NativeImage,
+    pub desc: TextureDesc,
+    /// A view of each mip of each layer, by layer and then by mip.
+    pub views: Vec<u64>,
+    /// For a texture that belongs to a surface, what orders it with the window.
+    pub presentation: Option<Presentation>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Presentation {
+    acquired: u64,
+    drawn: u64,
+}
+
+impl Texture {
+    pub fn view(&self, mip: u32, layer: u32) -> u64 {
+        match self.views.get(layer as usize * self.desc.mips as usize + mip as usize) {
+            Some(view) => *view,
+            None => panic!("the texture has no such mip or layer"),
+        }
+    }
+}
+
+/// What the device shares with its lists and pools. Vulkan's device closes with the last of them.
+pub struct Shared {
+    pub device: u64,
+    pub buffers: Table<NativeBuffer>,
+    pub textures: Table<Texture>,
+    pub compute_pipelines: Table<u64>,
+    pub graphics_pipelines: Table<u64>,
+    samplers: Table<u64>,
+    timelines: Table<u64>,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // If the device is lost, there is nothing to wait for.
+        let _ = shim::shim_wait_idle(self.device);
+        for buffer in self.buffers.take_all() {
+            shim::shim_destroy_buffer(self.device, buffer.buffer, buffer.allocation);
+        }
+        for texture in self.textures.take_all() {
+            destroy_texture(self.device, &texture);
+        }
+        for pipeline in self.compute_pipelines.take_all() {
+            shim::shim_destroy_pipeline(self.device, pipeline);
+        }
+        for pipeline in self.graphics_pipelines.take_all() {
+            shim::shim_destroy_pipeline(self.device, pipeline);
+        }
+        for sampler in self.samplers.take_all() {
+            shim::shim_destroy_sampler(self.device, sampler);
+        }
+        for timeline in self.timelines.take_all() {
+            shim::shim_destroy_timeline(self.device, timeline);
+        }
+        shim::shim_close(self.device);
+    }
+}
+
+fn destroy_texture(device: u64, texture: &Texture) {
+    if texture.presentation.is_some() {
+        return;
+    }
+    for view in &texture.views {
+        shim::shim_destroy_view(device, *view);
+    }
+    shim::shim_destroy_image(device, texture.native.image, texture.native.view, texture.native.allocation);
+}
+
+/// A view of each mip of each layer. If one fails, it destroys the others.
+fn create_views(device: u64, image: u64, desc: &TextureDesc) -> Result<Vec<u64>, DeviceError> {
+    let (format, aspect) = (lowering::format(desc.format), lowering::aspect(desc.format));
+    let mut views = Vec::new();
+    for layer in 0..desc.layers {
+        for mip in 0..desc.mips {
+            let mut view = 0;
+            if let Err(error) = check(shim::shim_create_view(device, image, format, aspect, mip, layer, &mut view)) {
+                for made in &views {
+                    shim::shim_destroy_view(device, *made);
+                }
+                return Err(error);
+            }
+            views.push(view);
+        }
+    }
+    Ok(views)
+}
+
+#[derive(Drop)]
+pub struct VulkanDevice {
+    shared: Arc<Shared>,
+}
+
+impl VulkanDevice {
+    /// With `validation`, Khronos's layer has to be installed. `cache` is what `pipeline_cache` gave in an earlier run,
+    /// or empty. The driver trusts it, so it has to be whole, as `cache::load` checks.
+    pub fn open(validation: bool, cache: &[u8]) -> Result<VulkanDevice, DeviceError> {
+        let sizes = TableSizes { sampled_images: CAPACITY, storage_images: CAPACITY, samplers: SAMPLERS };
+        let mut status = 0;
+        let device = shim::shim_open(validation, &sizes, cache, &mut status);
+        check(status)?;
+        Ok(VulkanDevice {
+            shared: Arc::new(Shared {
+                device,
+                buffers: Table::new(CAPACITY),
+                textures: Table::new(CAPACITY),
+                compute_pipelines: Table::new(CAPACITY),
+                graphics_pipelines: Table::new(CAPACITY),
+                samplers: Table::new(SAMPLERS),
+                timelines: Table::new(TIMELINES),
+            }),
+        })
+    }
+
+    /// The compiled pipelines so far, to pass to `open` in a later run.
+    pub fn pipeline_cache(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        loop {
+            let size = shim::shim_pipeline_cache(self.shared.device, &mut bytes);
+            if size <= bytes.len() {
+                bytes.truncate(size);
+                return bytes;
+            }
+            bytes.resize(size, 0);
+        }
+    }
+
+    pub fn validation_errors(&self) -> u64 {
+        shim::shim_validation_errors(self.shared.device)
+    }
+
+    pub fn last_message(&self) -> String {
+        message_of(self.shared.device)
+    }
+}
+
+/// Why no device could be opened.
+pub fn opening_message() -> String {
+    message_of(0)
+}
+
+fn message_of(device: u64) -> String {
+    let mut text = [0u8; 1024];
+    let length = shim::shim_message(device, &mut text);
+    String::from_utf8_lossy(&text[..length]).into_owned()
+}
+
+fn queue_index(queue: QueueKind) -> u32 {
+    match queue {
+        QueueKind::Graphics => 0,
+        QueueKind::AsyncCompute => 1,
+        QueueKind::Transfer => 2,
+    }
+}
+
+const NO_IMAGE: SurfaceImage =
+    SurfaceImage { image: 0, view: 0, acquired: 0, drawn: 0, width: 0, height: 0, format: 0, reserved: 0 };
+
+/// The shim offers only these two formats.
+fn desc_of(image: &SurfaceImage) -> TextureDesc {
+    let is_rgba = image.format == lowering::format(Format::Rgba8Unorm);
+    let format = if is_rgba { Format::Rgba8Unorm } else { Format::Bgra8Unorm };
+    TextureDesc { width: image.width, height: image.height, mips: 1, layers: 1, format, storage: false }
+}
+
+fn presentation_of(texture: &Texture) -> Presentation {
+    match texture.presentation {
+        Some(presentation) => presentation,
+        None => panic!("this texture isn't a surface's"),
+    }
+}
+
+/// A binary semaphore between the GPU's work and the window.
+fn everything(semaphore: u64) -> SemaphorePoint {
+    SemaphorePoint { semaphore, value: 0, stages: lowering::semaphore_stages(rhi_model::stage::ALL) }
+}
+
+pub struct VulkanSurface {
+    shared: Arc<Shared>,
+    surface: u64,
+}
+
+impl Drop for VulkanSurface {
+    fn drop(&mut self) {
+        shim::shim_destroy_surface(self.shared.device, self.surface);
+    }
+}
+
+impl Device for VulkanDevice {
+    type List = VulkanList;
+    type Surface = VulkanSurface;
+    type Pool = VulkanPool;
+
+    fn create_buffer(&self, slot: u32, desc: &BufferDesc) -> Result<(), DeviceError> {
+        let mut made = NativeBuffer { buffer: 0, allocation: 0, address: 0 };
+        check(shim::shim_create_buffer(self.shared.device, desc.size, desc.host_visible, &mut made))?;
+        self.shared.buffers.set(slot, made);
+        Ok(())
+    }
+
+    fn create_texture(&self, slot: u32, desc: &TextureDesc) -> Result<(), DeviceError> {
+        let device = self.shared.device;
+        let image = ImageDesc {
+            width: desc.width,
+            height: desc.height,
+            mips: desc.mips,
+            layers: desc.layers,
+            format: lowering::format(desc.format),
+            usage: lowering::image_usage(desc.format, desc.storage),
+            aspect: lowering::aspect(desc.format),
+        };
+        let mut native = NativeImage { image: 0, view: 0, allocation: 0 };
+        check(shim::shim_create_image(device, &image, &mut native))?;
+        let views = match create_views(device, native.image, desc) {
+            Ok(views) => views,
+            Err(error) => {
+                shim::shim_destroy_image(device, native.image, native.view, native.allocation);
+                return Err(error);
+            }
+        };
+        shim::shim_write_sampled_image(device, slot, native.view);
+        self.shared.textures.set(slot, Texture { native, desc: *desc, views, presentation: None });
+        Ok(())
+    }
+
+    fn destroy_buffer(&self, slot: u32) {
+        if let Some(buffer) = self.shared.buffers.take(slot) {
+            shim::shim_destroy_buffer(self.shared.device, buffer.buffer, buffer.allocation);
+        }
+    }
+
+    fn destroy_texture(&self, slot: u32) {
+        if let Some(texture) = self.shared.textures.take(slot) {
+            destroy_texture(self.shared.device, &texture);
+        }
+    }
+
+    fn create_sampler(&self, slot: u32, desc: &SamplerDesc) -> Result<(), DeviceError> {
+        let mut made = 0;
+        let linear = desc.filter == Filter::Linear;
+        let repeat = desc.address == AddressMode::Repeat;
+        check(shim::shim_create_sampler(self.shared.device, slot, linear, repeat, &mut made))?;
+        self.shared.samplers.set(slot, made);
+        Ok(())
+    }
+
+    fn destroy_sampler(&self, slot: u32) {
+        if let Some(sampler) = self.shared.samplers.take(slot) {
+            shim::shim_destroy_sampler(self.shared.device, sampler);
+        }
+    }
+
+    fn write_storage_image(&self, slot: u32, texture: u32, mip: u32) {
+        let view = self.shared.textures.get(texture).view(mip, 0);
+        shim::shim_write_storage_image(self.shared.device, slot, view);
+    }
+
+    fn create_compute_pipeline(&self, slot: u32, code: &[u32]) -> Result<(), DeviceError> {
+        let mut made = 0;
+        check(shim::shim_create_compute_pipeline(self.shared.device, code, &mut made))?;
+        self.shared.compute_pipelines.set(slot, made);
+        Ok(())
+    }
+
+    fn create_graphics_pipeline(&self, slot: u32, desc: &GraphicsPipelineDesc<'_>) -> Result<(), DeviceError> {
+        let mut colors = Vec::new();
+        for color in desc.colors {
+            colors.push(lowering::format(*color));
+        }
+        let depth = match desc.depth {
+            Some(format) => lowering::format(format),
+            None => 0,
+        };
+        let mut made = 0;
+        let device = self.shared.device;
+        check(shim::shim_create_graphics_pipeline(device, desc.vertex, desc.fragment, &colors, depth, &mut made))?;
+        self.shared.graphics_pipelines.set(slot, made);
+        Ok(())
+    }
+
+    fn destroy_compute_pipeline(&self, slot: u32) {
+        if let Some(pipeline) = self.shared.compute_pipelines.take(slot) {
+            shim::shim_destroy_pipeline(self.shared.device, pipeline);
+        }
+    }
+
+    fn destroy_graphics_pipeline(&self, slot: u32) {
+        if let Some(pipeline) = self.shared.graphics_pipelines.take(slot) {
+            shim::shim_destroy_pipeline(self.shared.device, pipeline);
+        }
+    }
+
+    fn create_timeline(&self, slot: u32) -> Result<(), DeviceError> {
+        let mut made = 0;
+        check(shim::shim_create_timeline(self.shared.device, &mut made))?;
+        self.shared.timelines.set(slot, made);
+        Ok(())
+    }
+
+    fn write_buffer(&self, slot: u32, offset: u64, bytes: &[u8]) -> Result<(), DeviceError> {
+        let buffer = self.shared.buffers.get(slot);
+        check(shim::shim_write_buffer(self.shared.device, buffer.allocation, offset, bytes))
+    }
+
+    fn read_buffer(&self, slot: u32, offset: u64, bytes: &mut [u8]) -> Result<(), DeviceError> {
+        let buffer = self.shared.buffers.get(slot);
+        check(shim::shim_read_buffer(self.shared.device, buffer.allocation, offset, bytes))
+    }
+
+    fn buffer_address(&self, slot: u32) -> u64 {
+        self.shared.buffers.get(slot).address
+    }
+
+    fn create_pool(&self, queue: QueueKind) -> Result<VulkanPool, DeviceError> {
+        VulkanPool::new(self.shared.clone(), queue_index(queue))
+    }
+
+    fn reset_pool(&self, pool: &mut VulkanPool) -> Result<(), DeviceError> {
+        pool.reset()
+    }
+
+    fn begin_list(&self, pool: &mut VulkanPool) -> Result<VulkanList, DeviceError> {
+        pool.begin()
+    }
+
+    fn submit(&self, queue: QueueKind, submission: Submission<VulkanList>) -> Result<(), DeviceError> {
+        let mut lists = Vec::new();
+        for list in &submission.lists {
+            lists.push(list.finish()?);
+        }
+        let mut waits = Vec::new();
+        for wait in &submission.waits {
+            waits.push(SemaphorePoint {
+                semaphore: self.shared.timelines.get(wait.timeline),
+                value: wait.value,
+                stages: lowering::semaphore_stages(rhi_semantics::wait_stages(wait.scope)),
+            });
+        }
+        for slot in &submission.acquired {
+            waits.push(everything(presentation_of(&self.shared.textures.get(*slot)).acquired));
+        }
+        let mut signals = Vec::new();
+        for slot in &submission.presented {
+            signals.push(everything(presentation_of(&self.shared.textures.get(*slot)).drawn));
+        }
+        for signal in &submission.signals {
+            signals.push(SemaphorePoint {
+                semaphore: self.shared.timelines.get(signal.timeline),
+                value: signal.value,
+                stages: lowering::semaphore_stages(rhi_model::stage::ALL),
+            });
+        }
+        check(shim::shim_submit(self.shared.device, queue_index(queue), &lists, &waits, &signals))
+    }
+
+    fn create_surface(&self, window: NativeWindow, width: u32, height: u32) -> Result<VulkanSurface, SurfaceError> {
+        let system = match window.system {
+            WindowSystem::Headless => 0,
+            WindowSystem::Xlib => 1,
+            WindowSystem::Wayland => 2,
+        };
+        let device = self.shared.device;
+        let mut surface = 0;
+        let (display, id) = (window.display, window.window);
+        check_surface(shim::shim_create_surface(device, system, display, id, width, height, &mut surface))?;
+        Ok(VulkanSurface { shared: self.shared.clone(), surface })
+    }
+
+    fn resize_surface(&self, surface: &mut VulkanSurface, width: u32, height: u32) -> Result<(), SurfaceError> {
+        check_surface(shim::shim_resize_surface(self.shared.device, surface.surface, width, height))
+    }
+
+    fn surface_desc(&self, surface: &VulkanSurface) -> TextureDesc {
+        let mut desc = NO_IMAGE;
+        shim::shim_describe_surface(surface.surface, &mut desc);
+        desc_of(&desc)
+    }
+
+    fn acquire(&self, surface: &mut VulkanSurface, slot: u32) -> Result<(), SurfaceError> {
+        let mut given = NO_IMAGE;
+        check_surface(shim::shim_acquire(self.shared.device, surface.surface, &mut given))?;
+        let mut views = Vec::new();
+        views.push(given.view);
+        // Its passes can't sample it, so it has no descriptor.
+        self.shared.textures.set(slot, Texture {
+            native: NativeImage { image: given.image, view: given.view, allocation: 0 },
+            desc: desc_of(&given),
+            views,
+            presentation: Some(Presentation { acquired: given.acquired, drawn: given.drawn }),
+        });
+        Ok(())
+    }
+
+    fn present(&self, surface: &mut VulkanSurface) -> Result<(), SurfaceError> {
+        check_surface(shim::shim_present(self.shared.device, surface.surface))
+    }
+
+    fn reached(&self, timeline: u32) -> Result<u64, DeviceError> {
+        let mut value = 0;
+        let native = self.shared.timelines.get(timeline);
+        check(shim::shim_timeline_value(self.shared.device, native, &mut value))?;
+        Ok(value)
+    }
+
+    fn wait(&self, timeline: u32, value: u64) -> Result<(), DeviceError> {
+        let native = self.shared.timelines.get(timeline);
+        check(shim::shim_wait_timeline(self.shared.device, native, value, u64::MAX))
+    }
+}

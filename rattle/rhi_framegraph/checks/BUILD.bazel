@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# The planner's tests run on the null backend, which the planner itself doesn't know.
+rattle_library(
+    name = "checks",
+    deps = [
+        "//rhi",
+        "//rhi_framegraph",
+        "//rhi_model",
+        "//rhi_null",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "checks_test",
+    size = "small",
+    crate = ":checks",
+)

@@ -1,0 +1,18 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use length, ⊤, ◌+◌, ◌≡◌
+from Rattle.rhi_framegraph.crate.given use planner-impl-Planner-plan-given, planner-is_waited_for-given
+from Rattle.rhi_framegraph.specs use Waits
+
+abbrev pub planner-impl-Planner-plan {𝓁} : planner-impl-Planner-plan-given {𝓁, _}
+planner-impl-Planner-plan = record {
+  loop-tracked = λ now. ⊤;
+  loop-rest = λ now. now.index + length now.rest.now ≡ length now.args.passes.now;
+}
+
+abbrev pub planner-is_waited_for {𝓁} : planner-is_waited_for-given {𝓁, _}
+planner-is_waited_for = record {
+  loop-wait = λ now. Waits now.needed.timeline now.needed.value now.wait-iterator
+    → Waits now.needed.timeline now.needed.value now.waits.now;
+}

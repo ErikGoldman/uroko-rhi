@@ -1,0 +1,137 @@
+//! The vocabulary of a command stream. A stream lists commands in an order in which each wait comes after the signal
+//! that satisfies it.
+
+/// Bits of a stage mask.
+pub mod stage {
+    pub const INDIRECT: u32 = 1;
+    pub const INDEX_INPUT: u32 = 2;
+    pub const VERTEX_SHADER: u32 = 4;
+    pub const EARLY_DEPTH: u32 = 8;
+    pub const FRAGMENT_SHADER: u32 = 16;
+    pub const LATE_DEPTH: u32 = 32;
+    pub const COLOR_OUTPUT: u32 = 64;
+    pub const COMPUTE_SHADER: u32 = 128;
+    pub const COPY: u32 = 256;
+    pub const HOST: u32 = 512;
+    pub const ALL: u32 = 1023;
+}
+
+/// Bits of an access mask.
+pub mod access {
+    pub const INDIRECT_READ: u32 = 1;
+    pub const INDEX_READ: u32 = 2;
+    pub const SHADER_READ: u32 = 4;
+    pub const COLOR_READ: u32 = 8;
+    pub const DEPTH_READ: u32 = 16;
+    pub const COPY_READ: u32 = 32;
+    pub const HOST_READ: u32 = 64;
+    pub const READS: u32 = 127;
+
+    pub const SHADER_WRITE: u32 = 128;
+    pub const COLOR_WRITE: u32 = 256;
+    pub const DEPTH_WRITE: u32 = 512;
+    pub const COPY_WRITE: u32 = 1024;
+    pub const HOST_WRITE: u32 = 2048;
+    pub const WRITES: u32 = 3968;
+
+    /// What the CPU can do.
+    pub const HOST: u32 = 2112;
+
+    pub const ALL: u32 = 4095;
+}
+
+/// Where an access happens. The CPU counts as a queue, whose only stage is `stage::HOST`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Queue {
+    Graphics,
+    AsyncCompute,
+    Transfer,
+    Host,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Layout {
+    Undefined,
+    General,
+    ColorAttachment,
+    DepthAttachment,
+    DepthReadOnly,
+    ShaderReadOnly,
+    CopySource,
+    CopyDestination,
+    Present,
+}
+
+/// One mip of one layer of an image, or a whole buffer, which has only mip 0 of layer 0.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Subresource {
+    pub resource: u64,
+    pub mip: u32,
+    pub layer: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Range {
+    pub resource: u64,
+    pub first_mip: u32,
+    pub mips: u32,
+    pub first_layer: u32,
+    pub layers: u32,
+}
+
+impl Range {
+    pub fn covers(&self, at: Subresource) -> bool
+        ensures { result ≡ specs.covers self.now at }
+    {
+        self.resource == at.resource
+            && within(self.first_mip, self.mips, at.mip)
+            && within(self.first_layer, self.layers, at.layer)
+    }
+}
+
+fn within(first: u32, count: u32, index: u32) -> bool
+    ensures { result ≡ specs.within first count index }
+{
+    first <= index && index - first < count
+}
+
+/// One event: what a command does to a range, over all of `stages`. A command that reads in stages that needn't all
+/// finish together, as a vertex and a fragment shader, is an event for each.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Access {
+    pub queue: Queue,
+    pub stages: u32,
+    pub access: u32,
+    pub range: Range,
+    /// The layout that the access needs, or `None` for a buffer.
+    pub layout: Option<Layout>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Transition {
+    /// `Undefined` discards the contents.
+    pub from: Layout,
+    pub to: Layout,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Barrier {
+    pub queue: Queue,
+    pub source_stages: u32,
+    pub source_access: u32,
+    pub destination_stages: u32,
+    pub destination_access: u32,
+    pub range: Range,
+    pub transition: Option<Transition>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Command {
+    Access(Access),
+    Barrier(Barrier),
+    /// The start of a submission, which makes the CPU's earlier writes visible to it.
+    Submit { queue: Queue },
+    Signal { queue: Queue, timeline: u32, value: u64 },
+    Wait { queue: Queue, timeline: u32, value: u64, stages: u32 },
+    HostWait { timeline: u32, value: u64 },
+}

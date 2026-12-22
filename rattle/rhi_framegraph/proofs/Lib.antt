@@ -1,0 +1,24 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use List, [], inl, inr, refl, ℕ, ◌++◌, ◌≡◌, ◌≤◌, ◌∷◌
+from Rattle.rhi.types use Everything, backend-Wait as Wait
+from Rattle.rhi_framegraph.crate.needs use planner-require-returns-goal
+from Rattle.rhi_framegraph.specs use Waits
+from std.Path use subst, sym
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+pushed_waits : (waits : List Wait) (needed : Wait) → needed.scope ≡ Everything
+    → Waits needed.timeline needed.value (waits ++ [ needed ])
+pushed_waits [] needed scope = inl (refl, (let same : needed.value ≤ needed.value = omega in same), scope)
+pushed_waits (_ ∷ rest) needed scope = inr (pushed_waits rest needed scope)
+
+pub planner-require-returns {𝓁} : planner-require-returns-goal {𝓁}
+planner-require-returns known =
+    let needed = known.args.needed in
+    elim known.if-not-is_waited_for.branch [
+      | inl way ↦ subst (Waits needed.timeline needed.value) (sym way.push.ensures.value)
+          (pushed_waits known.args.waits.old needed known.requires)
+      | inr way ↦ subst (Waits needed.timeline needed.value) (sym way.end-waits)
+          (known.is_waited_for.ensures.value way.if-not-is_waited_for.is)
+    ]

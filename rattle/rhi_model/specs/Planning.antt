@@ -1,0 +1,106 @@
+-- A way to synchronize that is always safe (B1 and B2 of SPEC.md), which the frame graph's planner follows.
+--
+-- It remembers one use of a subresource, its current one, and orders each new use after that. These rules give every
+-- history that this may lead to. `proofs/Planning.antt` proves that the checker takes them all.
+
+from RattleGenerated.Prelude use Bool, None, Some, [], bit_and, cond, false, not, true, ℕ, ⊤, ◌&&◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌≤◌
+from Rattle.rhi_model.specs.Ordering use Event, History, Makes
+from Rattle.rhi_model.specs.State use
+    ALL_ACCESS, ALL_STAGES, READ_ACCESS, WRITE_ACCESS, contains, covers, is_host, meets, same_layout, writes
+from Rattle.rhi_model.types use
+    Signal, Undefined, Wait, stream-Access as Access, stream-Barrier as Barrier, stream-Command as Command,
+    stream-Layout as Layout, stream-Queue as Queue, stream-Range as Range, stream-Subresource as Subresource
+use Rattle.rhi_model.types as types
+
+-- The stages and accesses that a use covers, and the layout that it needs of an image.
+pub record Use : Type 0 where
+  pub stages : ℕ
+  pub access : ℕ
+  pub layout : Layout
+
+-- What comes before the first use may be anything.
+abbrev pub unused : Use
+unused = record { stages = ALL_STAGES; access = WRITE_ACCESS; layout = Undefined }
+
+abbrev pub OnlyReads : Use → Type 0
+OnlyReads use_ = meets use_.access WRITE_ACCESS ≡ false
+
+-- An access that is a part of the use.
+pub record IsPartOf (at : Subresource) (is_image : Bool) (queue : Queue) (use_ : Use) (access : Access) : Type 0 where
+  pub covered : covers access.range at ≡ true
+  pub on_queue : access.queue ≡ queue
+  pub some_stage : access.stages ≢ 0
+  pub some_access : access.access ≢ 0
+  pub in_stages : contains use_.stages access.stages ≡ true
+  pub in_access : contains use_.access access.access ≡ true
+  pub layout : access.layout ≡ cond is_image (Some use_.layout) None
+
+abbrev pub barrier_between : (is_image : Bool) → Queue → Range → (before after : Use) → Barrier
+barrier_between is_image queue range before after = record {
+  queue = queue;
+  source_stages = before.stages;
+  source_access = bit_and before.access WRITE_ACCESS;
+  destination_stages = after.stages;
+  destination_access = after.access;
+  range = range;
+  transition = cond is_image (Some (record { from = before.layout; to = after.layout })) None;
+}
+
+-- A transition from `Undefined` discards an image's contents.
+abbrev pub keeps_contents : (is_image : Bool) → Use → Bool → Bool
+keeps_contents is_image before defined =
+    cond is_image (defined && not (same_layout before.layout Undefined)) defined
+
+-- No earlier signal of the timeline has a higher value.
+abbrev pub AllBelow : (timeline value : ℕ) → History → Type 0
+AllBelow _ _ [] = ⊤
+AllBelow timeline value (Signal _ signalled on_value ∷ later) =
+    (signalled ≡ timeline → on_value ≤ value) × AllBelow timeline value later
+AllBelow timeline value (_ ∷ later) = AllBelow timeline value later
+
+pub data Phase : Type 0 where
+  -- Everything so far is ordered before the use's stages. `defined` is whether there are contents to read.
+  ready : Queue → Use → (defined : Bool) → Phase
+  -- A barrier has made way for the use, which hasn't happened yet.
+  opened : Queue → Use → (defined : Bool) → Phase
+  -- It is ready, and the timeline's value comes after everything so far.
+  handed : Queue → Use → (defined : Bool) → (timeline value : ℕ) → Phase
+
+pub data Safe (at : Subresource) (is_image : Bool) : Phase → History → Type 0 where
+  begins : (queue : Queue) → is_host queue ≡ false → Safe at is_image (ready queue unused false) []
+  -- What happens to other subresources changes nothing here.
+  elsewhere : {phase : Phase} {history : History} (command : Command)
+      → ((event : Event) → ¬ Makes at command event)
+      → Safe at is_image phase history → Safe at is_image phase (command ∷ history)
+  makes_way : {queue : Queue} {before : Use} {defined : Bool} {history : History} (range : Range) (after : Use)
+      → covers range at ≡ true → before.stages ≢ 0
+      → Safe at is_image (ready queue before defined) history
+      → Safe at is_image (opened queue after (keeps_contents is_image before defined))
+          (types.Barrier (barrier_between is_image queue range before after) ∷ history)
+  -- `Present` has no stages, so nothing on the queue can follow it.
+  settles : {queue : Queue} {use_ : Use} {defined : Bool} {history : History} → OnlyReads use_ → use_.stages ≢ 0
+      → Safe at is_image (opened queue use_ defined) history → Safe at is_image (ready queue use_ defined) history
+  -- Reads need nothing between them.
+  reads : {queue : Queue} {use_ : Use} {history : History} (access : Access) → OnlyReads use_
+      → IsPartOf at is_image queue use_ access
+      → Safe at is_image (ready queue use_ true) history
+      → Safe at is_image (ready queue use_ true) (types.Access access ∷ history)
+  -- A write needs a barrier before it each time.
+  writes_once : {queue : Queue} {use_ : Use} {defined : Bool} {history : History} (access : Access)
+      → writes access ≡ true → (meets access.access READ_ACCESS ≡ true → defined ≡ true)
+      → IsPartOf at is_image queue use_ access
+      → Safe at is_image (opened queue use_ defined) history
+      → Safe at is_image (ready queue use_ true) (types.Access access ∷ history)
+  signals_it : {queue : Queue} {use_ : Use} {defined : Bool} {history : History} (timeline value : ℕ)
+      → use_.stages ≢ 0 → AllBelow timeline value history → value < 2 ^ 64
+      → Safe at is_image (ready queue use_ defined) history
+      → Safe at is_image (handed queue use_ defined timeline value) (Signal queue timeline value ∷ history)
+  stays : {queue : Queue} {use_ : Use} {defined : Bool} {timeline value : ℕ} {history : History}
+      → Safe at is_image (handed queue use_ defined timeline value) history
+      → Safe at is_image (ready queue use_ defined) history
+  -- Another queue waits for the signal.
+  moves : {queue : Queue} {use_ : Use} {defined : Bool} {timeline value : ℕ} {history : History} (to : Queue)
+      (waited : ℕ) → is_host to ≡ false → use_.stages ≢ 0 → value ≤ waited
+      → contains ALL_STAGES use_.stages ≡ true → contains ALL_ACCESS use_.access ≡ true
+      → Safe at is_image (handed queue use_ defined timeline value) history
+      → Safe at is_image (ready to use_ defined) (Wait to timeline waited ALL_STAGES ∷ history)

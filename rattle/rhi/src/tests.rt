@@ -1,0 +1,40 @@
+use crate::deletion::DeletionQueue;
+use crate::slots::SlotTable;
+
+#[test]
+#[partial]
+fn a_destroyed_handle_stays_stale_when_its_slot_is_reused()
+    panics_only_if { ⊤ }
+{
+    let mut table = SlotTable::new(1);
+    let Some(index) = table.reserve() else { panic!("the table is empty") };
+    let first = table.publish(index);
+    assert!(table.is_live(first));
+    assert!(table.reserve().is_none());
+
+    assert!(table.retire(first));
+    assert!(!table.is_live(first));
+    assert!(!table.retire(first));
+    assert!(table.reserve().is_none());
+
+    table.recycle(index);
+    let Some(again) = table.reserve() else { panic!("the slot was recycled") };
+    let second = table.publish(again);
+    assert!(second.index == first.index);
+    assert!(table.is_live(second));
+    assert!(!table.is_live(first));
+}
+
+#[test]
+#[partial]
+fn a_deletion_waits_for_every_timeline()
+    panics_only_if { ⊤ }
+{
+    let mut queue = DeletionQueue::new();
+    queue.push(7, &[3, 5]);
+    queue.push(8, &[4, 0]);
+    assert!(queue.collect(&[3, 4]).is_empty());
+    assert!(queue.collect(&[3, 5]) == [7]);
+    assert!(queue.collect(&[4, 5]) == [8]);
+    assert!(queue.collect(&[9, 9]).is_empty());
+}

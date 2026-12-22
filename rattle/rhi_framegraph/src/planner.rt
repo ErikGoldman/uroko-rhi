@@ -1,0 +1,447 @@
+//! Plans a frame's barriers and waits.
+//!
+//! The planner remembers one access of each subresource, its current one. All earlier events there are ordered before
+//! the stages of the current access, on its queue. A use that the current access already covers needs nothing. Any other
+//! is ordered after the current access, by a barrier on the same queue, or by a wait and a barrier on another. That
+//! orders it after everything earlier too, and it becomes the current access.
+
+use std::vec::Vec;
+
+ghost { from Rattle.rhi.types use Everything };
+
+use rhi::backend::{QueueKind, Signal, Wait, WaitScope};
+use rhi::command::{Access, Barrier, LoadOp, Stages, Use};
+use rhi::resource::{Buffer, BufferDesc, Handle, ResourceRange, Texture, TextureRange};
+
+/// What one pass touches, in any order. Two uses in a pass mustn't overlap.
+#[derive(Clone, Drop)]
+pub struct Pass {
+    pub queue: QueueKind,
+    pub uses: Vec<Use>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlanError {
+    /// The pass uses something that the planner wasn't told of, or that was destroyed.
+    Unknown { pass: usize },
+    /// Two uses of the pass overlap, so no barrier could order them.
+    UsedTwice { pass: usize },
+    /// The pass reads what nothing has written.
+    ReadsUndefined { pass: usize },
+    /// The pass uses a surface's texture after `Access::Present`, which nothing can be ordered after.
+    Presented { pass: usize },
+}
+
+#[derive(Drop)]
+pub struct PlannedPass {
+    /// Its place among the frame's passes.
+    pub pass: usize,
+    /// These come before the pass's commands.
+    pub barriers: Vec<Barrier>,
+}
+
+/// One submission.
+#[derive(Drop)]
+pub struct Batch {
+    pub queue: QueueKind,
+    pub waits: Vec<Wait>,
+    pub passes: Vec<PlannedPass>,
+    pub signal: Signal,
+    /// The slots of the surfaces' textures that this is the first to use, and those that it presents.
+    pub acquired: Vec<u32>,
+    pub presented: Vec<u32>,
+}
+
+#[derive(Drop)]
+pub struct Plan {
+    pub batches: Vec<Batch>,
+}
+
+/// The submission that an access is in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Place {
+    queue: QueueKind,
+    value: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Current {
+    access: Access,
+    /// `None` until the GPU first uses it.
+    place: Option<Place>,
+}
+
+/// One mip of one layer, or a whole buffer.
+#[derive(Clone, Copy)]
+struct Tracked {
+    part: ResourceRange,
+    current: Current,
+    /// Whether the CPU may have filled it, which the planner doesn't see.
+    host_visible: bool,
+    /// Set for a surface's texture until a submission waits for it.
+    is_acquired: bool,
+    /// The last pass of this frame that used it.
+    used_by: Option<usize>,
+}
+
+#[derive(Drop)]
+pub struct Planner {
+    parts: Vec<Tracked>,
+    signalled: Signalled,
+}
+
+/// The last value that each queue's timeline is to signal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Signalled {
+    pub graphics: u64,
+    pub async_compute: u64,
+    pub transfer: u64,
+}
+
+impl Signalled {
+    fn next(&mut self, queue: QueueKind) -> u64 {
+        let last = match queue {
+            QueueKind::Graphics => &mut self.graphics,
+            QueueKind::AsyncCompute => &mut self.async_compute,
+            QueueKind::Transfer => &mut self.transfer,
+        };
+        let Some(next) = last.checked_add(1) else { panic!("the timeline is out of values") };
+        *last = next;
+        next
+    }
+}
+
+/// Each queue has a timeline, which each of its submissions signals. Its slot is the queue's place in this order.
+pub fn timeline_of(queue: QueueKind) -> u32
+    ensures { result ≡ specs.timeline_of queue }
+{
+    match queue {
+        QueueKind::Graphics => 0,
+        QueueKind::AsyncCompute => 1,
+        QueueKind::Transfer => 2,
+    }
+}
+
+const NEW: Current = Current { access: Access::Undefined, place: None };
+
+impl Planner {
+    pub fn new() -> Planner {
+        Planner { parts: Vec::new(), signalled: Signalled { graphics: 0, async_compute: 0, transfer: 0 } }
+    }
+
+    pub fn track_buffer(&mut self, buffer: Handle<Buffer>, desc: &BufferDesc) {
+        let part = ResourceRange::Buffer(buffer);
+        self.parts.push(Tracked { part, current: NEW, host_visible: desc.host_visible, is_acquired: false, used_by: None });
+    }
+
+    pub fn track_texture(&mut self, texture: Handle<Texture>, mips: u32, layers: u32) {
+        for first_layer in 0..layers {
+            for first_mip in 0..mips {
+                let part = TextureRange { texture, first_mip, mips: 1, first_layer, layers: 1 };
+                let part = ResourceRange::Texture(part);
+                self.parts.push(Tracked { part, current: NEW, host_visible: false, is_acquired: false, used_by: None });
+            }
+        }
+    }
+
+    /// Starts anew with a texture that a surface has just given.
+    pub fn track_acquired(&mut self, texture: Handle<Texture>) {
+        let part =
+            ResourceRange::Texture(TextureRange { texture, first_mip: 0, mips: 1, first_layer: 0, layers: 1 });
+        self.forget(part);
+        self.parts.push(Tracked { part, current: NEW, host_visible: false, is_acquired: true, used_by: None });
+    }
+
+    pub fn forget(&mut self, resource: ResourceRange) {
+        self.parts.retain(|tracked| !contains(resource, tracked.part));
+    }
+
+    /// What is destroyed now has to wait for these.
+    pub fn assigned(&self) -> Signalled {
+        self.signalled
+    }
+
+    /// Plans the passes in the order given, which each queue keeps. After an error, the planner is as it was.
+    pub fn plan(&mut self, passes: &[Pass]) -> Result<Plan, PlanError> {
+        let mut parts = self.parts.clone();
+        for tracked in &mut parts {
+            tracked.used_by = None;
+        }
+        let mut signalled = self.signalled;
+        let mut batches = Vec::new();
+        let mut index = 0;
+        let mut rest = passes;
+        while let Some((pass, later)) = rest.split_first() {
+            let batch = batch_on(&mut batches, &mut signalled, pass.queue);
+            plan_pass(&mut parts, batch, pass, later, index)?;
+            index += 1;
+            rest = later;
+        }
+        self.parts = parts;
+        self.signalled = signalled;
+        Ok(Plan { batches })
+    }
+}
+
+/// The last submission if it is on this queue, or else a new one.
+fn batch_on<'a>(batches: &'a mut Vec<Batch>, signalled: &mut Signalled, queue: QueueKind) -> &'a mut Batch {
+    let is_new = match batches.last() {
+        Some(batch) => batch.queue != queue,
+        None => true,
+    };
+    if is_new {
+        let signal = Signal { timeline: timeline_of(queue), value: signalled.next(queue) };
+        let (acquired, presented) = (Vec::new(), Vec::new());
+        batches.push(Batch { queue, waits: Vec::new(), passes: Vec::new(), signal, acquired, presented });
+    }
+    match batches.last_mut() {
+        Some(batch) => batch,
+        None => unreachable!(),
+    }
+}
+
+fn plan_pass(
+    parts: &mut Vec<Tracked>,
+    batch: &mut Batch,
+    pass: &Pass,
+    later: &[Pass],
+    index: usize,
+) -> Result<(), PlanError> {
+    let mut barriers = Vec::new();
+    for used in &pass.uses {
+        let after = with_later_readers(pass.queue, later, *used);
+        let mut found = false;
+        for tracked in &mut *parts {
+            if !contains(used.resource, tracked.part) {
+                continue;
+            }
+            found = true;
+            if tracked.used_by == Some(index) {
+                return Err(PlanError::UsedTwice { pass: index });
+            }
+            if reads_undefined(tracked, *used) {
+                return Err(PlanError::ReadsUndefined { pass: index });
+            }
+            if tracked.current.access == Access::Present {
+                return Err(PlanError::Presented { pass: index });
+            }
+            tracked.used_by = Some(index);
+            note_surface(tracked, batch, used.access);
+            if let Some(barrier) = use_part(tracked, batch, used.access, after) {
+                add_barrier(&mut barriers, used.resource, barrier);
+            }
+        }
+        if !found {
+            return Err(PlanError::Unknown { pass: index });
+        }
+    }
+    batch.passes.push(PlannedPass { pass: index, barriers });
+    Ok(())
+}
+
+fn note_surface(tracked: &mut Tracked, batch: &mut Batch, access: Access)
+    ensures { (batch.new.queue ≡ batch.old.queue) × (batch.new.signal ≡ batch.old.signal) }
+{
+    let ResourceRange::Texture(range) = tracked.part else { return };
+    if tracked.is_acquired {
+        batch.acquired.push(range.texture.key.index);
+        tracked.is_acquired = false;
+    }
+    if access == Access::Present {
+        batch.presented.push(range.texture.key.index);
+    }
+}
+
+/// Orders the use after the part's current access. A barrier is to `after`, which includes `access`.
+fn use_part(tracked: &mut Tracked, batch: &mut Batch, access: Access, after: Access) -> Option<Barrier>
+    ensures stays {
+        result ≡ None → (specs.covers tracked.old.current.access access ≡ true)
+          × (specs.is_elsewhere tracked.old.current.place batch.old.queue ≡ false)
+          × (tracked.new.current.access ≡ tracked.old.current.access)
+    }
+    ensures moves {
+        (barrier : _) → result ≡ Some barrier → (barrier.resource ≡ tracked.old.part)
+          × (barrier.before ≡ tracked.old.current.access) × (barrier.after ≡ after)
+          × (tracked.new.current.access ≡ after)
+    }
+    ensures place {
+        tracked.new.current.place ≡ Some (record { queue = batch.old.queue; value = batch.old.signal.value })
+    }
+    ensures waits { specs.WaitsFor tracked.old.current.place batch.old.queue batch.new.waits }
+    ensures keeps { (batch.new.queue ≡ batch.old.queue) × (batch.new.signal ≡ batch.old.signal) }
+{
+    let before = tracked.current;
+    let moved = wait_for(batch, before.place);
+    let place = Some(Place { queue: batch.queue, value: batch.signal.value });
+    if !moved && covers(before.access, access) {
+        tracked.current.place = place;
+        return None;
+    }
+    tracked.current = Current { access: after, place };
+    Some(Barrier { resource: tracked.part, before: before.access, after })
+}
+
+/// Makes the submission wait for the earlier one, if that is on another queue. Gives whether it is.
+fn wait_for(batch: &mut Batch, earlier: Option<Place>) -> bool
+    ensures { result ≡ specs.is_elsewhere earlier batch.old.queue }
+    ensures waits { specs.WaitsFor earlier batch.old.queue batch.new.waits }
+    ensures keeps { (batch.new.queue ≡ batch.old.queue) × (batch.new.signal ≡ batch.old.signal) }
+{
+    let Some(earlier) = earlier else { return false };
+    if same_queue(earlier.queue, batch.queue) {
+        return false;
+    }
+    let timeline = timeline_of(earlier.queue);
+    require(&mut batch.waits, Wait { timeline, value: earlier.value, scope: WaitScope::Everything });
+    true
+}
+
+fn same_queue(one: QueueKind, other: QueueKind) -> bool
+    ensures { result ≡ specs.same_queue one other }
+{
+    one == other
+}
+
+fn require(waits: &mut Vec<Wait>, needed: Wait)
+    requires { needed.scope ≡ Everything }
+    ensures { specs.Waits needed.timeline needed.value waits.new }
+{
+    if !is_waited_for(waits, needed) {
+        waits.push(needed);
+    }
+}
+
+/// Whether some wait does for this one. A wait for a value is also one for each lower value.
+fn is_waited_for(waits: &Vec<Wait>, needed: Wait) -> bool
+    ensures { result ≡ true → specs.Waits needed.timeline needed.value waits.now }
+{
+    for wait in waits {
+        if wait.timeline == needed.timeline && wait.value >= needed.value && holds_everything(wait.scope) {
+            return true;
+        }
+    }
+    false
+}
+
+fn holds_everything(scope: WaitScope) -> bool
+    ensures { result ≡ true → scope ≡ Everything }
+{
+    scope == WaitScope::Everything
+}
+
+/// Joins the barrier with the last one if that differs only in its part, and they cover the whole use together.
+fn add_barrier(barriers: &mut Vec<Barrier>, whole: ResourceRange, barrier: Barrier) {
+    barriers.push(barrier);
+    let count = parts_of(whole);
+    if count < 2 || barriers.len() < count {
+        return;
+    }
+    let first = barriers.len() - count;
+    for other in &barriers[first..] {
+        if !contains(whole, other.resource) || other.before != barrier.before || other.after != barrier.after {
+            return;
+        }
+    }
+    barriers.truncate(first);
+    barriers.push(Barrier { resource: whole, ..barrier });
+}
+
+fn parts_of(range: ResourceRange) -> usize {
+    match range {
+        ResourceRange::Buffer(_) => 1,
+        ResourceRange::Texture(range) => range.mips as usize * range.layers as usize,
+    }
+}
+
+/// `part` is one part.
+fn contains(range: ResourceRange, part: ResourceRange) -> bool {
+    match (range, part) {
+        (ResourceRange::Buffer(buffer), ResourceRange::Buffer(other)) => buffer == other,
+        (ResourceRange::Texture(range), ResourceRange::Texture(part)) => {
+            range.texture == part.texture
+                && within(range.first_mip, range.mips, part.first_mip)
+                && within(range.first_layer, range.layers, part.first_layer)
+        }
+        _ => false,
+    }
+}
+
+fn within(first: u32, count: u32, index: u32) -> bool {
+    first <= index && index - first < count
+}
+
+/// Whether a barrier to `current` also orders and shows everything to `next`, and there is no write for it to follow.
+fn covers(current: Access, next: Access) -> bool
+    ensures { result ≡ specs.covers current next }
+{
+    match (current, next) {
+        (Access::ShaderRead(all), Access::ShaderRead(some)) => {
+            (all.vertex || !some.vertex) && (all.fragment || !some.fragment) && (all.compute || !some.compute)
+        }
+        (Access::DepthRead, Access::DepthRead)
+        | (Access::IndexRead, Access::IndexRead)
+        | (Access::IndirectArgs, Access::IndirectArgs)
+        | (Access::CopySrc, Access::CopySrc)
+        | (Access::HostRead, Access::HostRead) => true,
+        _ => false,
+    }
+}
+
+fn reads_undefined(tracked: &Tracked, used: Use) -> bool {
+    let reads = match used.access {
+        Access::ShaderRead(_)
+        | Access::ShaderReadWrite(_)
+        | Access::RenderTarget(LoadOp::Load)
+        | Access::DepthWrite(LoadOp::Load)
+        | Access::DepthRead
+        | Access::IndexRead
+        | Access::IndirectArgs
+        | Access::CopySrc
+        | Access::HostRead
+        | Access::Present => true,
+        _ => false,
+    };
+    reads && !tracked.host_visible && tracked.current.access == Access::Undefined
+}
+
+/// Adds the stages of the shader reads that come next on this queue, so that one barrier does for all of them.
+fn with_later_readers(queue: QueueKind, later: &[Pass], used: Use) -> Access {
+    let Access::ShaderRead(stages) = used.access else { return used.access };
+    let mut all = stages;
+    for pass in later {
+        for next in &pass.uses {
+            if !overlaps(next.resource, used.resource) {
+                continue;
+            }
+            match next.access {
+                Access::ShaderRead(more) if pass.queue == queue => all = union(all, more),
+                _ => return Access::ShaderRead(all),
+            }
+        }
+    }
+    Access::ShaderRead(all)
+}
+
+fn union(some: Stages, more: Stages) -> Stages {
+    Stages {
+        vertex: some.vertex || more.vertex,
+        fragment: some.fragment || more.fragment,
+        compute: some.compute || more.compute,
+    }
+}
+
+fn overlaps(some: ResourceRange, other: ResourceRange) -> bool {
+    match (some, other) {
+        (ResourceRange::Buffer(buffer), ResourceRange::Buffer(other)) => buffer == other,
+        (ResourceRange::Texture(some), ResourceRange::Texture(other)) => {
+            some.texture == other.texture
+                && meet(some.first_mip, some.mips, other.first_mip, other.mips)
+                && meet(some.first_layer, some.layers, other.first_layer, other.layers)
+        }
+        _ => false,
+    }
+}
+
+fn meet(first: u32, count: u32, other: u32, other_count: u32) -> bool {
+    if first <= other { other - first < count } else { first - other < other_count }
+}

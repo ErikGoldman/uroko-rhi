@@ -1,0 +1,134 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! Shows a changing color, in a window or in none, for a number of frames.
+//!
+//! usage: presenting window|headless FRAMES [CACHE]
+
+use std::env;
+use std::process::ExitCode;
+use std::string::String;
+use std::sync::Arc;
+use std::vec::Vec;
+
+use rhi::backend::{NativeWindow, QueueKind, SurfaceError, WindowSystem};
+use rhi::command::{Access, Attachment, CommandList, LoadOp, RenderingDesc, StoreOp, TextureView, Use};
+use rhi::resource::{Handle, ResourceRange, Texture, TextureRange};
+use rhi_framegraph::{Frames, Gpu, Pass, Recorder};
+use rhi_vulkan::{cache, VulkanDevice};
+use window::Window;
+
+const SIZE: (u32, u32) = (320, 240);
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = env::args().collect();
+    if arguments.len() < 3 {
+        eprintln!("usage: presenting window|headless FRAMES [CACHE]");
+        return ExitCode::FAILURE;
+    }
+    let frames = arguments[2].parse::<u32>().expect("the number of frames is a number");
+    let saved = match arguments.get(3) {
+        Some(path) => cache::load(path),
+        None => Vec::new(),
+    };
+    let device = match VulkanDevice::open(env::var("RHI_VALIDATION").is_ok(), &saved) {
+        Ok(device) => device,
+        Err(error) => {
+            println!("no device: {error:?}: {}", rhi_vulkan::opening_message());
+            return ExitCode::FAILURE;
+        }
+    };
+    let gpu = Arc::new(Gpu::new(device).expect("the device can make timelines"));
+    let shown = if arguments[1] == "window" {
+        let mut window = Window::open("Uroko RHI", SIZE.0, SIZE.1).expect("there is a display");
+        show(&gpu, Some(&mut window), frames)
+    } else {
+        show(&gpu, None, frames)
+    };
+    if let Some(path) = arguments.get(3) {
+        cache::save(path, &gpu.device().pipeline_cache()).expect("the cache can be written");
+        println!("cache: {} bytes were loaded", saved.len());
+    }
+    let errors = gpu.device().validation_errors();
+    println!("{shown:?}, {errors} validation errors {}", gpu.device().last_message());
+    if shown.is_ok() && errors == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// Gives how many frames were shown, and how often the surface was resized.
+fn show(
+    gpu: &Arc<Gpu<VulkanDevice>>,
+    mut window: Option<&mut Window>,
+    count: u32,
+) -> Result<(u32, u32), SurfaceError> {
+    let mut frames = Frames::new(gpu.clone(), 2, 256).map_err(SurfaceError::Device)?;
+    let native = match &window {
+        Some(window) => window.native(),
+        None => NativeWindow { system: WindowSystem::Headless, display: 0, window: 0 },
+    };
+    let mut surface = frames.create_surface(native, SIZE.0, SIZE.1)?;
+    let (mut shown, mut resized) = (0, 0);
+    while shown < count {
+        if let Some(window) = &mut window {
+            if !window.poll() {
+                break;
+            }
+        }
+        let size = match &window {
+            Some(window) => window.size(),
+            None => SIZE,
+        };
+        let texture = match frames.acquire(&mut surface) {
+            Ok(texture) => texture,
+            Err(SurfaceError::OutOfDate) => {
+                frames.resize_surface(&mut surface, size.0, size.1)?;
+                resized += 1;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let desc = frames.surface_desc(&surface);
+        let mut clear = Clear { texture, size: (desc.width, desc.height), shade: shown as f32 / count as f32 };
+        frames.run(&passes(texture), &mut clear).expect("the frame is valid");
+        match frames.present(&mut surface) {
+            Ok(()) => {}
+            Err(SurfaceError::OutOfDate) => {
+                frames.resize_surface(&mut surface, size.0, size.1)?;
+                resized += 1;
+            }
+            Err(error) => return Err(error),
+        }
+        frames.next().map_err(SurfaceError::Device)?;
+        shown += 1;
+    }
+    frames.destroy_surface(surface)?;
+    Ok((shown, resized))
+}
+
+fn passes(texture: Handle<Texture>) -> [Pass; 2] {
+    let resource =
+        ResourceRange::Texture(TextureRange { texture, first_mip: 0, mips: 1, first_layer: 0, layers: 1 });
+    let pass = |access: Access| Pass { queue: QueueKind::Graphics, uses: [Use { resource, access }].to_vec() };
+    [pass(Access::RenderTarget(LoadOp::Clear)), pass(Access::Present)]
+}
+
+#[derive(Drop)]
+struct Clear {
+    texture: Handle<Texture>,
+    size: (u32, u32),
+    shade: f32,
+}
+
+impl<L: CommandList> Recorder<L> for Clear {
+    fn record(&mut self, pass: usize, list: &mut L) {
+        if pass != 0 {
+            return;
+        }
+        let view = TextureView { texture: self.texture, mip: 0, layer: 0 };
+        let clear = [self.shade, 0.25, 1.0 - self.shade, 1.0];
+        let mut colors = Vec::new();
+        colors.push(Attachment { view, load: LoadOp::Clear, store: StoreOp::Store, clear });
+        let (width, height) = self.size;
+        list.begin_rendering(&RenderingDesc { width, height, colors, depth: None, depth_read_only: false });
+        list.end_rendering();
+    }
+}

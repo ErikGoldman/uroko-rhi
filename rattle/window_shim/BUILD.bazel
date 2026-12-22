@@ -1,0 +1,10 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "window_shim",
+    srcs = ["window_shim.c"],
+    hdrs = ["window_shim.h"],
+    copts = ["-Wall"],
+    visibility = ["//visibility:public"],
+    deps = ["@glfw"],
+)

@@ -1,0 +1,137 @@
+//! Turns recorded commands into the model's events.
+
+use std::vec::Vec;
+
+use rhi::command::{
+    Access, Barrier, CommandList, IndexFormat, RenderingDesc, Stages, TextureView, Use,
+};
+use rhi::resource::{BufferRange, ComputePipeline, GraphicsPipeline, Handle, ResourceRange, TextureRange};
+use rhi_model::{Command, Queue};
+
+#[derive(Drop)]
+pub struct NullList {
+    queue: Queue,
+    commands: Vec<Command>,
+    indices: Option<BufferRange>,
+}
+
+impl NullList {
+    pub(crate) fn new(queue: Queue) -> NullList {
+        NullList { queue, commands: Vec::new(), indices: None }
+    }
+
+    pub fn commands(&self) -> &[Command] {
+        &self.commands
+    }
+
+    /// Records an access without a command that makes it, for tests.
+    pub fn declare(&mut self, used: &Use) {
+        self.touch(used.resource, used.access);
+    }
+
+    fn touch(&mut self, resource: ResourceRange, use_as: Access) {
+        let meaning = rhi_semantics::meaning(use_as);
+        self.commands.push(Command::Access(rhi_model::Access {
+            queue: self.queue,
+            stages: meaning.stages,
+            access: meaning.access,
+            range: rhi_semantics::range(resource),
+            layout: rhi_semantics::layout(resource, use_as),
+        }));
+    }
+
+    /// Shader stages don't wait for each other, so each reads by itself.
+    fn read_in_each(&mut self, resource: ResourceRange, stages: Stages) {
+        if stages.vertex {
+            self.touch(resource, Access::ShaderRead(Stages::VERTEX));
+        }
+        if stages.fragment {
+            self.touch(resource, Access::ShaderRead(Stages::FRAGMENT));
+        }
+        if stages.compute {
+            self.touch(resource, Access::ShaderRead(Stages::COMPUTE));
+        }
+    }
+}
+
+fn whole_view(view: TextureView) -> ResourceRange {
+    ResourceRange::Texture(TextureRange {
+        texture: view.texture,
+        first_mip: view.mip,
+        mips: 1,
+        first_layer: view.layer,
+        layers: 1,
+    })
+}
+
+fn whole_buffer(range: BufferRange) -> ResourceRange {
+    ResourceRange::Buffer(range.buffer)
+}
+
+impl CommandList for NullList {
+    fn begin_rendering(&mut self, desc: &RenderingDesc) {
+        for color in &desc.colors {
+            self.touch(whole_view(color.view), Access::RenderTarget(color.load));
+        }
+        if let Some(depth) = &desc.depth {
+            let use_as = if desc.depth_read_only { Access::DepthRead } else { Access::DepthWrite(depth.load) };
+            self.touch(whole_view(depth.view), use_as);
+        }
+    }
+
+    fn end_rendering(&mut self) {}
+
+    fn set_graphics_pipeline(&mut self, _pipeline: Handle<GraphicsPipeline>) {}
+
+    fn set_compute_pipeline(&mut self, _pipeline: Handle<ComputePipeline>) {}
+
+    fn set_index_buffer(&mut self, indices: BufferRange, _format: IndexFormat) {
+        self.indices = Some(indices);
+    }
+
+    fn push_constants(&mut self, _bytes: &[u8]) {}
+
+    fn draw_indexed_indirect_count(&mut self, args: BufferRange, count: BufferRange, _max: u32) {
+        if let Some(indices) = self.indices {
+            self.touch(whole_buffer(indices), Access::IndexRead);
+        }
+        self.touch(whole_buffer(args), Access::IndirectArgs);
+        self.touch(whole_buffer(count), Access::IndirectArgs);
+    }
+
+    fn dispatch(&mut self, _groups: [u32; 3]) {}
+
+    fn dispatch_indirect(&mut self, args: BufferRange) {
+        self.touch(whole_buffer(args), Access::IndirectArgs);
+    }
+
+    fn copy_buffer(&mut self, source: BufferRange, destination: BufferRange) {
+        self.touch(whole_buffer(source), Access::CopySrc);
+        self.touch(whole_buffer(destination), Access::CopyDst);
+    }
+
+    fn copy_buffer_to_texture(&mut self, source: BufferRange, destination: TextureView) {
+        self.touch(whole_buffer(source), Access::CopySrc);
+        self.touch(whole_view(destination), Access::CopyDst);
+    }
+
+    fn copy_texture_to_buffer(&mut self, source: TextureView, destination: BufferRange) {
+        self.touch(whole_view(source), Access::CopySrc);
+        self.touch(whole_buffer(destination), Access::CopyDst);
+    }
+
+    fn barrier(&mut self, barriers: &[Barrier]) {
+        for barrier in barriers {
+            self.commands.push(Command::Barrier(rhi_semantics::barrier(self.queue, *barrier)));
+        }
+    }
+
+    fn declare_shader_access(&mut self, uses: &[Use]) {
+        for used in uses {
+            match used.access {
+                Access::ShaderRead(stages) => self.read_in_each(used.resource, stages),
+                other => self.touch(used.resource, other),
+            }
+        }
+    }
+}

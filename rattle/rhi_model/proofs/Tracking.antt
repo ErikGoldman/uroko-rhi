@@ -1,0 +1,160 @@
+-- What the checker remembers of an event is true of it, and of every event that is ordered before it.
+
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, inl, inr, leb, not, refl, true, ℕ, ◌&&◌, ◌++◌, ◌-◌, ◌^◌, ◌||◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from Rattle.rhi_model.crate.proofs.Masks use
+    both, contains_has, either, in_added, meets_has, not_zero, same_queue_is, some_bit
+from Rattle.rhi_model.specs.Ordering use
+    Adds, BeforeSignal, Event, Extends, Follows, Has, History, orders, queue_of, signals
+from Rattle.rhi_model.specs.State use
+    ALL_STAGES, HOST_STAGE, before_signal, chains_to, contains, event_after, in_first_scope, is_host, on, reaching,
+    same_queue, signalled_by, signalling
+from Rattle.rhi_model.types use
+    Host, HostWait, Signal, Submit, Wait, stream-Barrier as Barrier, stream-Command as Command, stream-Queue as Queue,
+    subresource-Event as Record, subresource-Signalled as Signalled
+use Rattle.rhi_model.types as types
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub record Tracks (it : Record) (event : Event) (later : History) : Type 0 where
+  pub first : (barrier : Barrier) → in_first_scope it barrier ≡ true → Extends event (Follows event later) barrier
+  pub queue : BeforeSignal event (Follows event later) it.queue
+  pub reached : (queue : Queue) (stage : ℕ) → Has (on it.reached queue) stage → Follows event later (orders queue stage)
+  pub signalled : (timeline value : ℕ) → signalled_by it.signals timeline value ≡ true
+      → Follows event later (signals timeline value)
+  -- The CPU's own accesses are in order.
+  pub host : is_host it.queue ≡ true → it.stages ≢ 0 → (stage : ℕ) → Has HOST_STAGE stage
+      → Follows event later (orders Host stage)
+
+-- ---- What is known stays known
+
+pub extends_still : (event : Event) (later : History) (command : Command) (barrier : Barrier)
+    → Extends event (Follows event later) barrier → Extends event (Follows event (command ∷ later)) barrier
+extends_still _ _ _ _ (inl own) = inl own
+extends_still _ _ _ _ (inr (stage, known, source)) = inr (stage, inl known, source)
+
+pub before_still : (event : Event) (later : History) (command : Command) (queue : Queue)
+    → BeforeSignal event (Follows event later) queue → BeforeSignal event (Follows event (command ∷ later)) queue
+before_still _ _ _ _ (inl own) = inl own
+before_still _ _ _ _ (inr (stage, known)) = inr (stage, inl known)
+
+pub tracks_still : {it : Record} {event : Event} {later : History} (command : Command)
+    → Tracks it event later → Tracks it event (command ∷ later)
+tracks_still {event} {later} command tracks = record {
+  first = λ barrier is. extends_still event later command barrier (tracks.first barrier is);
+  queue = before_still event later command _ tracks.queue;
+  reached = λ queue stage has. inl (tracks.reached queue stage has);
+  signalled = λ timeline value is. inl (tracks.signalled timeline value is);
+  host = λ is some stage has. inl (tracks.host is some stage has);
+}
+
+-- ---- What the checker's tests mean
+
+pub chains : (it : Record) (event : Event) (later : History) (barrier : Barrier) → Tracks it event later
+    → chains_to it barrier ≡ true → Extends event (Follows event later) barrier
+chains it event later barrier tracks is = elim (either is) [
+    | inl own ↦ tracks.first barrier own
+    | inr met ↦
+        let (stage, has, source) = meets_has (on it.reached barrier.queue) barrier.source_stages met in
+        inr (stage, tracks.reached barrier.queue stage has, source)
+  ]
+
+pub comes_before : (it : Record) (event : Event) (later : History) (queue : Queue) → Tracks it event later
+    → before_signal it queue ≡ true → BeforeSignal event (Follows event later) queue
+comes_before it event later queue tracks is = elim (either is) [
+    | inl same ↦ subst (BeforeSignal event (Follows event later)) (same_queue_is it.queue queue same) tracks.queue
+    | inr some ↦
+        let (stage, has) = some_bit (on it.reached queue) (not_zero (on it.reached queue) some) in
+        inr (stage, tracks.reached queue stage has)
+  ]
+
+-- ---- Following a command
+
+pub reaches_more : (it : Record) (event : Event) (later : History) (to : Queue) (stages : ℕ) → Tracks it event later
+    → ((stage : ℕ) → Has stages stage → Follows event later (orders to stage))
+    → Tracks (reaching it to stages) event later
+reaches_more it event later to stages tracks new = record {
+  first = tracks.first;
+  queue = tracks.queue;
+  reached = λ queue stage has. elim (in_added it.reached to queue stages stage has) [
+    | inl old ↦ tracks.reached queue stage old
+    | inr (same, in_new) ↦ subst (λ at. Follows event later (orders at stage)) (sym same) (new stage in_new)
+  ];
+  signalled = tracks.signalled;
+  host = tracks.host;
+}
+
+pub signalled_pushed : (all : List Signalled) (last : Signalled) (timeline value : ℕ)
+    → signalled_by (all ++ [ last ]) timeline value ≡ true
+    → (signalled_by all timeline value ≡ true) ⊎ ((last.timeline ≡ timeline) × (last.value ≤ value))
+signalled_pushed [] last timeline value is = elim (either is) [
+    | inl now ↦ 
+        let (same, below) = both {a = eqb last.timeline timeline} {b = leb last.value value} now in
+        inr (grind only same, grind only below)
+    | inr never ↦ absurd (grind only never)
+  ]
+signalled_pushed (first ∷ rest) last timeline value is = elim (either is) [
+    | inl now ↦ inl (ap (λ b. b || signalled_by rest timeline value) now)
+    | inr later ↦ elim (signalled_pushed rest last timeline value later) [
+      | inl old ↦ inl (grind only old)
+      | inr new ↦ inr new
+    ]
+  ]
+
+pub event_follows : (it : Record) (event : Event) (later : History) (command : Command) → Tracks it event later
+    → Tracks (event_after it command) event (command ∷ later)
+event_follows it event later (types.Access access) tracks = tracks_still (types.Access access) tracks
+event_follows it event later (types.Barrier barrier) tracks = go (chains_to it barrier) refl
+  where
+    still : Tracks it event (types.Barrier barrier ∷ later)
+    still = tracks_still (types.Barrier barrier) tracks
+    go : (b : Bool) → chains_to it barrier ≡ b
+        → Tracks (cond b (reaching it barrier.queue barrier.destination_stages) it) event (types.Barrier barrier ∷ later)
+    go false _ = still
+    go true is = reaches_more it event (types.Barrier barrier ∷ later) barrier.queue barrier.destination_stages still
+      λ stage has. inr (refl, has, chains it event later barrier tracks is)
+event_follows it event later (Submit to) tracks = go (before_signal it Host) refl
+  where
+    still : Tracks it event (Submit to ∷ later)
+    still = tracks_still (Submit to) tracks
+    go : (b : Bool) → before_signal it Host ≡ b
+        → Tracks (cond b (reaching it to ALL_STAGES) it) event (Submit to ∷ later)
+    go false _ = still
+    go true is = reaches_more it event (Submit to ∷ later) to ALL_STAGES still
+      λ stage has. inr (refl, has, comes_before it event later Host tracks is)
+event_follows it event later (Wait to timeline value stages) tracks = go (signalled_by it.signals timeline value) refl
+  where
+    still : Tracks it event (Wait to timeline value stages ∷ later)
+    still = tracks_still (Wait to timeline value stages) tracks
+    go : (b : Bool) → signalled_by it.signals timeline value ≡ b
+        → Tracks (cond b (reaching it to stages) it) event (Wait to timeline value stages ∷ later)
+    go false _ = still
+    go true is = reaches_more it event (Wait to timeline value stages ∷ later) to stages still
+      λ stage has. inr (refl, has, tracks.signalled timeline value is)
+event_follows it event later (HostWait timeline value) tracks = go (signalled_by it.signals timeline value) refl
+  where
+    still : Tracks it event (HostWait timeline value ∷ later)
+    still = tracks_still (HostWait timeline value) tracks
+    go : (b : Bool) → signalled_by it.signals timeline value ≡ b
+        → Tracks (cond b (reaching it Host HOST_STAGE) it) event (HostWait timeline value ∷ later)
+    go false _ = still
+    go true is = reaches_more it event (HostWait timeline value ∷ later) Host HOST_STAGE still
+      λ stage has. inr (refl, has, tracks.signalled timeline value is)
+event_follows it event later (Signal on_queue timeline value) tracks =
+    go (before_signal it on_queue && not (signalled_by it.signals timeline (2 ^ 64 - 1))) refl
+  where
+    still : Tracks it event (Signal on_queue timeline value ∷ later)
+    still = tracks_still (Signal on_queue timeline value) tracks
+    go : (b : Bool) → (before_signal it on_queue && not (signalled_by it.signals timeline (2 ^ 64 - 1))) ≡ b
+        → Tracks (cond b (signalling it timeline value) it) event (Signal on_queue timeline value ∷ later)
+    go false _ = still
+    go true is = record {
+      first = still.first;
+      queue = still.queue;
+      reached = still.reached;
+      signalled = λ waited reached_value found.
+        elim (signalled_pushed it.signals (record { timeline = timeline; value = value }) waited reached_value found) [
+          | inl old ↦ still.signalled waited reached_value old
+          | inr (same, below) ↦ inr (same, below, comes_before it event later on_queue tracks (both is).0)
+        ];
+      host = still.host;
+    }

@@ -1,0 +1,73 @@
+//! Hands out memory that the CPU writes and the GPU reads, and takes it back a frame at a time.
+//!
+//! Positions only grow, as if the memory went on for ever. A position's place in the memory is its remainder by the
+//! capacity.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Region {
+    /// Where it starts in the memory.
+    pub offset: u64,
+    pub size: u64,
+    /// Where it starts among all positions.
+    pub start: u64,
+}
+
+pub struct Ring {
+    capacity: u64,
+    /// The first position that is still in use.
+    tail: u64,
+    /// The first position that hasn't been handed out.
+    head: u64,
+    ghost some: { 0 < capacity },
+    ghost ordered: { tail ≤ head },
+    ghost fits: { head ≤ tail + capacity },
+}
+
+impl Drop for Ring {
+    #[total]
+    fn drop(&mut self) {}
+}
+
+impl Ring {
+    pub fn new(capacity: u64) -> Ring
+        requires { 0 < capacity }
+        ensures { (result.capacity ≡ capacity) × (result.tail ≡ 0) × (result.head ≡ 0) }
+    {
+        Ring { capacity, tail: 0, head: 0 }
+    }
+
+    /// The position after everything handed out so far. Once the GPU is done with that, pass it to `release`.
+    pub fn head(&self) -> u64
+        ensures { result ≡ self.now.head }
+    {
+        self.head
+    }
+
+    /// Gives a region in one piece, or `None` if too much is still in use.
+    pub fn take(&mut self, size: u64) -> Option<Region>
+        ensures full { result ≡ None → self.new ≡ self.old }
+        ensures taken { (region : types.ring-Region) → result ≡ Some region → specs.Takes self.old size region self.new }
+    {
+        if size > self.capacity {
+            return None;
+        }
+        let place = self.head % self.capacity;
+        let skipped = if size <= self.capacity - place { 0 } else { self.capacity - place };
+        let free = self.capacity - (self.head - self.tail);
+        if skipped > free || size > free - skipped || self.head > u64::MAX - self.capacity {
+            return None;
+        }
+        let start = self.head + skipped;
+        self.head = start + size;
+        Some(Region { offset: start % self.capacity, size, start })
+    }
+
+    /// Takes back every region before this position.
+    pub fn release(&mut self, until: u64)
+        ensures { self.new ≡ specs.released self.old until }
+    {
+        if until > self.tail && until <= self.head {
+            self.tail = until;
+        }
+    }
+}

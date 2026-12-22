@@ -1,0 +1,52 @@
+#![targets("x86_64-linux")]
+
+//! A window to draw in. On Wayland it goes through XWayland.
+
+mod shim;
+
+use rhi::backend::{NativeWindow, WindowSystem};
+
+use shim::Description;
+
+/// It isn't `Send`, as the library wants every call on one thread.
+pub struct Window {
+    id: u64,
+    /// Keeps the window on its thread.
+    _here: std::marker::PhantomData<*mut ()>,
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        shim::shim_close_window(self.id);
+    }
+}
+
+impl Window {
+    /// Gives `None` if there is no display.
+    pub fn open(title: &str, width: u32, height: u32) -> Option<Window> {
+        let id = shim::shim_open_window(title.as_bytes(), width, height);
+        if id == 0 { None } else { Some(Window { id, _here: std::marker::PhantomData }) }
+    }
+
+    /// Handles what has happened to the window, and gives whether it stays open.
+    pub fn poll(&mut self) -> bool {
+        shim::shim_poll_window(self.id)
+    }
+
+    pub fn native(&self) -> NativeWindow {
+        let desc = self.describe();
+        NativeWindow { system: WindowSystem::Xlib, display: desc.display, window: desc.window }
+    }
+
+    /// In pixels. It is nothing while the window is hidden.
+    pub fn size(&self) -> (u32, u32) {
+        let desc = self.describe();
+        (desc.width, desc.height)
+    }
+
+    fn describe(&self) -> Description {
+        let mut desc = Description { display: 0, window: 0, width: 0, height: 0 };
+        shim::shim_describe_window(self.id, &mut desc);
+        desc
+    }
+}

@@ -1,0 +1,403 @@
+-- A new event's record is true of the event itself, and of the older ones that are ordered before it.
+
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], bit_and, bit_or, cond, eqb, false, inl, inr, not, refl, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌-◌, ◌^◌, ◌||◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌⊎◌
+from Rattle.rhi_model.crate.proofs.Masks use
+    both, contains_has, either, has_and, has_none, has_or, in_added, not_zero, now_on, or_left, or_right, same_queue_is,
+    some_bit, still_on
+from Rattle.rhi_model.crate.proofs.Memory use Every, IsShown, Recalls, every_map, every_pushed, memory_keeps_event
+from Rattle.rhi_model.crate.proofs.Tracking use Tracks
+from Rattle.rhi_model.specs.Ordering use
+    Available, Event, Extends, Follows, Has, History, InFirstScope, StartsAvailable, Visible, Writes, accesses, orders,
+    queue_of, transitions
+from Rattle.rhi_model.specs.State use
+    ALL_ACCESS, ALL_STAGES, HOST_ACCESS, HOST_STAGE, WRITE_ACCESS, available_after, before_signal, chains_to, contains,
+    covers, event_after, host_access, in_first_scope, is_host, memory_after, needed, new_event, nowhere, on, reaching,
+    same_queue, showing, shown_by, signalled_by, transition_event, visible_to, well_formed, write_after, write_by,
+    write_by_transition, writes
+from Rattle.rhi_model.types use
+    AsyncCompute, Graphics, Host, HostWait, Signal, Submit, Transfer, Wait, stream-Access as Access,
+    stream-Barrier as Barrier, stream-Command as Command, stream-Queue as Queue, stream-Subresource as Subresource,
+    subresource-Event as Record, subresource-Scope as Scope, subresource-Visibility as Visibility,
+    subresource-Write as Write
+use Rattle.rhi_model.types as types
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Visible writes are available
+
+host_available : (at : Subresource) (event : Event) (later : History) → queue_of event ≡ Host → Available at event later
+host_available _ (accesses _) [] is = is
+host_available _ (transitions _) [] _ = tt
+host_available at event (_ ∷ later) is = inl (host_available at event later is)
+
+pub visible_available : (at : Subresource) (event : Event) (later : History) (queue : Queue) (stage access : ℕ)
+    → Visible at event later queue stage access → Available at event later
+visible_available _ (accesses _) [] _ _ _ (by_host, _, _, _) = by_host
+visible_available _ (transitions _) [] _ _ _ _ = tt
+visible_available at event (_ ∷ later) queue stage access (inl before) =
+    inl (visible_available at event later queue stage access before)
+visible_available _ _ (types.Barrier _ ∷ _) _ _ _ (inr (_, _, _, _, _, available)) = available
+visible_available at event (Submit _ ∷ later) _ _ _ (inr (_, _, _, by_host)) =
+    inl (host_available at event later by_host)
+visible_available _ _ (Wait _ _ _ _ ∷ _) _ _ _ (inr (_, _, _, _, available)) = inl available
+visible_available _ _ (HostWait _ _ ∷ _) _ _ _ (inr (_, _, _, available, _, _)) = inl available
+visible_available _ _ (types.Access _ ∷ _) _ _ _ (inr never) = absurd never
+visible_available _ _ (Signal _ _ _ ∷ _) _ _ _ (inr never) = absurd never
+
+-- ---- What is shown is also ordered
+
+abbrev pub IsInside : Scope → Visibility → Type 0
+IsInside scope seen = (stage : ℕ) → Has seen.stages stage → Has (on scope seen.queue) stage
+
+pub record Grounded (it : Write) : Type 0 where
+  pub inside : Every (IsInside it.event.reached) it.visible
+  pub only_host : it.only_host ≡ true → it.event.queue ≡ Host
+
+grows : (it : Record) (to : Queue) (stages : ℕ) (seen : Visibility) → IsInside it.reached seen
+    → IsInside (reaching it to stages).reached seen
+grows it to stages seen inside stage has = still_on it.reached to seen.queue stages stage (inside stage has)
+
+showing_inside : (it : Write) (scope : Scope) (shown : Visibility) → Every (IsInside scope) it.visible
+    → IsInside scope shown → Every (IsInside scope) (showing it shown).visible
+showing_inside it scope shown all new = go (it.available && not (visible_to it.visible shown.queue shown.stages shown.access))
+  where
+    go : (b : Bool) → Every (IsInside scope) (cond b (record it { visible = it.visible ++ [ shown ] }) it).visible
+    go false = all
+    go true = every_pushed it.visible shown all new
+
+inside_follows : (it : Write) (command : Command) (at : Subresource) → Grounded it
+    → Every (IsInside (event_after it.event command).reached) (memory_after it command at).visible
+inside_follows it (types.Access _) _ grounded = grounded.inside
+inside_follows it (types.Barrier barrier) at grounded = go (covers barrier.range at) (chains_to it.event barrier)
+  where
+    go : (covered chained : Bool) → Every
+        (IsInside (cond chained (reaching it.event barrier.queue barrier.destination_stages) it.event).reached)
+        (cond (covered && chained)
+          (showing (record it { available = available_after it barrier (covers barrier.range at) }) (shown_by barrier))
+          (record it { available = available_after it barrier (covers barrier.range at) })).visible
+    go false false = grounded.inside
+    go true false = grounded.inside
+    go false true = every_map it.visible (grows it.event barrier.queue barrier.destination_stages) grounded.inside
+    go true true = showing_inside (record it { available = available_after it barrier (covers barrier.range at) })
+      (reaching it.event barrier.queue barrier.destination_stages).reached (shown_by barrier)
+      (every_map it.visible (grows it.event barrier.queue barrier.destination_stages) grounded.inside)
+      λ stage has. now_on it.event.reached barrier.queue barrier.destination_stages stage has
+inside_follows it (Submit to) _ grounded = go it.only_host refl (before_signal it.event Host) refl
+  where
+    go : (host : Bool) → it.only_host ≡ host → (before : Bool) → before_signal it.event Host ≡ before
+        → Every (IsInside (cond before (reaching it.event to ALL_STAGES) it.event).reached)
+            (cond host (showing it (record { queue = to; stages = ALL_STAGES; access = ALL_ACCESS })) it).visible
+    go false _ false _ = grounded.inside
+    go false _ true _ = every_map it.visible (grows it.event to ALL_STAGES) grounded.inside
+    go true is false not_before =
+      let from_host : before_signal it.event Host ≡ true =
+        ap (λ q. same_queue q Host || not (eqb (on it.event.reached Host) 0)) (grounded.only_host is) in
+      absurd (grind only (from_host, not_before))
+    go true _ true _ = showing_inside it (reaching it.event to ALL_STAGES).reached
+      (record { queue = to; stages = ALL_STAGES; access = ALL_ACCESS })
+      (every_map it.visible (grows it.event to ALL_STAGES) grounded.inside)
+      λ stage has. now_on it.event.reached to ALL_STAGES stage has
+inside_follows it (Signal queue timeline value) _ grounded =
+    go (before_signal it.event queue) (not (signalled_by it.event.signals timeline (2 ^ 64 - 1)))
+  where
+    go : (before new : Bool) → Every
+        (IsInside (cond (before && new)
+          (record it.event { signals = it.event.signals ++ [ record { timeline = timeline; value = value } ] })
+          it.event).reached)
+        (cond before (record it { available = true }) it).visible
+    go false _ = grounded.inside
+    go true false = grounded.inside
+    go true true = grounded.inside
+inside_follows it (Wait to timeline value stages) _ grounded = go (signalled_by it.event.signals timeline value)
+  where
+    go : (done : Bool) → Every (IsInside (cond done (reaching it.event to stages) it.event).reached)
+        (cond done (showing it (record { queue = to; stages = stages; access = ALL_ACCESS })) it).visible
+    go false = grounded.inside
+    go true = showing_inside it (reaching it.event to stages).reached
+      (record { queue = to; stages = stages; access = ALL_ACCESS })
+      (every_map it.visible (grows it.event to stages) grounded.inside)
+      λ stage has. now_on it.event.reached to stages stage has
+inside_follows it (HostWait timeline value) _ grounded = go (signalled_by it.event.signals timeline value)
+  where
+    go : (done : Bool) → Every (IsInside (cond done (reaching it.event Host HOST_STAGE) it.event).reached)
+        (cond done (showing it (record { queue = Host; stages = HOST_STAGE; access = host_access it.visible 0 })) it).visible
+    go false = grounded.inside
+    go true = showing_inside it (reaching it.event Host HOST_STAGE).reached
+      (record { queue = Host; stages = HOST_STAGE; access = host_access it.visible 0 })
+      (every_map it.visible (grows it.event Host HOST_STAGE) grounded.inside)
+      λ stage has. now_on it.event.reached Host HOST_STAGE stage has
+
+same_queue_after : (it : Record) (command : Command) → (event_after it command).queue ≡ it.queue
+same_queue_after it command = grind
+
+same_host_after : (it : Write) (command : Command) (at : Subresource)
+    → (memory_after it command at).only_host ≡ it.only_host
+same_host_after it command at = grind
+
+pub grounded_follows : (it : Write) (command : Command) (at : Subresource) → Grounded it
+    → Grounded (write_after it command at)
+grounded_follows it command at grounded = record {
+  inside = inside_follows it command at grounded;
+  only_host = λ is. same_queue_after it.event command ∙ grounded.only_host (sym (same_host_after it command at) ∙ is);
+}
+
+-- ---- The entry that a check finds
+
+pub record Finds (P : Visibility → Type 0) (queue : Queue) (stages access : ℕ) : Type 0 where
+  pub seen : Visibility
+  pub holds : P seen
+  pub queue_is : seen.queue ≡ queue
+  pub in_stages : (stage : ℕ) → Has stages stage → Has seen.stages stage
+  pub in_access : (bit : ℕ) → Has access bit → Has seen.access bit
+
+pub finds : {P : Visibility → Type 0} (all : List Visibility) (queue : Queue) (stages access : ℕ) → Every P all
+    → visible_to all queue stages access ≡ true → Finds P queue stages access
+finds [] _ _ _ _ never = absurd (grind only never)
+finds (seen ∷ rest) queue stages access (first, others) is =
+    elim (either {a = same_queue seen.queue queue && (contains seen.stages stages && contains seen.access access)} is) [
+      | inr later ↦ finds rest queue stages access others later
+      | inl here ↦
+          let (same, inner) = both {a = same_queue seen.queue queue} here in
+          let (stages_in, access_in) = both {a = contains seen.stages stages} inner in
+          record {
+            seen = seen;
+            holds = first;
+            queue_is = same_queue_is seen.queue queue same;
+            in_stages = λ stage. contains_has seen.stages stages stage stages_in;
+            in_access = λ bit. contains_has seen.access access bit access_in;
+          }
+    ]
+
+-- ---- A new access
+
+pub record WellFormed (access : Access) : Type 0 where
+  pub some_stage : access.stages ≢ 0
+  pub some_access : access.access ≢ 0
+  pub host : access.queue ≡ Host → access.stages ≡ HOST_STAGE
+
+pub is_well_formed : (access : Access) → well_formed access ≡ true → WellFormed access
+is_well_formed access is =
+    let (stage, rest) = both {a = not (eqb access.stages 0)} is in
+    let (kind, host) = both {a = not (eqb access.access 0)} rest in
+    record {
+      some_stage = not_zero access.stages stage;
+      some_access = not_zero access.access kind;
+      host = λ queue_is.
+        let on_host : is_host access.queue ≡ true = ap (λ q. same_queue q Host) queue_is in
+        grind only (host, on_host);
+    }
+
+-- All of the access's stages come after the event.
+abbrev pub Precedes : Event → History → Access → Type 0
+Precedes event later access = (stage : ℕ) → Has access.stages stage → Follows event later (orders access.queue stage)
+
+-- What a new event's record says it reaches.
+pub new_reaches : (access : Access) (queue : Queue) (stage : ℕ)
+    → Has (on (new_event access.queue access.stages).reached queue) stage
+    → (access.queue ≡ Host) × (queue ≡ Host) × Has HOST_STAGE stage
+new_reaches _ Graphics stage has = absurd (has_none stage has)
+new_reaches _ AsyncCompute stage has = absurd (has_none stage has)
+new_reaches _ Transfer stage has = absurd (has_none stage has)
+new_reaches access Host stage has = go (is_host access.queue) refl has
+  where
+    go : (b : Bool) → is_host access.queue ≡ b → Has (cond b HOST_STAGE 0) stage
+        → (access.queue ≡ Host) × (Host ≡ Host) × Has HOST_STAGE stage
+    go false _ none = absurd (has_none stage none)
+    go true is here = (same_queue_is access.queue Host is, refl, here)
+
+on_host : (event : Event) (later : History) (access : Access) → WellFormed access → Precedes event later access
+    → access.queue ≡ Host → (stage : ℕ) → Has HOST_STAGE stage → Follows event later (orders Host stage)
+on_host event later access formed precedes queue_is stage has =
+    subst (λ q. Follows event later (orders q stage)) queue_is
+      (precedes stage (subst (λ mask. Has mask stage) (sym (formed.host queue_is)) has))
+
+pub tracks_older : (event : Event) (later : History) (access : Access) (command : Command) → WellFormed access
+    → Precedes event later access → Tracks (new_event access.queue access.stages) event (command ∷ later)
+tracks_older event later access command formed precedes =
+    let (some, has_some) = some_bit access.stages formed.some_stage in
+    record {
+      first = λ barrier is.
+        let (same, rest) = both {a = same_queue access.queue barrier.queue} is in
+        let (_, source) = both {a = not (eqb access.stages 0)} rest in
+        inr (some,
+          inl (subst (λ q. Follows event later (orders q some)) (same_queue_is access.queue barrier.queue same)
+            (precedes some has_some)),
+          contains_has barrier.source_stages access.stages some source has_some);
+      queue = inr (some, inl (precedes some has_some));
+      reached = λ queue stage has.
+        let (by_host, queue_is, in_host) = new_reaches access queue stage has in
+        inl (subst (λ q. Follows event later (orders q stage)) (sym queue_is)
+          (on_host event later access formed precedes by_host stage in_host));
+      signalled = λ _ _ never. absurd (grind only never);
+      host = λ is _ stage has.
+        inl (on_host event later access formed precedes (same_queue_is access.queue Host is) stage has);
+    }
+
+pub tracks_itself : (access : Access) → WellFormed access
+    → Tracks (new_event access.queue access.stages) (accesses access) []
+tracks_itself access formed = record {
+  first = λ barrier is.
+    let (same, rest) = both {a = same_queue access.queue barrier.queue} is in
+    let (_, source) = both {a = not (eqb access.stages 0)} rest in
+    inl (same_queue_is access.queue barrier.queue same, formed.some_stage,
+      λ stage. contains_has barrier.source_stages access.stages stage source);
+  queue = inl refl;
+  reached = λ queue stage has. new_reaches access queue stage has;
+  signalled = λ _ _ never. absurd (grind only never);
+  host = λ is _ stage has. (same_queue_is access.queue Host is, refl, has);
+}
+
+-- The write that a new access leaves, which only has something visible if the CPU made it.
+new_visible : (at : Subresource) (event : Event) (later : History) (access : Access) (only_host : Bool)
+    → (is_host access.queue ≡ true
+        → IsShown at event later (record { queue = Host; stages = HOST_STAGE; access = HOST_ACCESS }))
+    → Every (IsShown at event later) (write_by access only_host).visible
+new_visible at event later access _ shown = go (is_host access.queue) refl
+  where
+    go : (b : Bool) → is_host access.queue ≡ b → Every (IsShown at event later)
+        (cond b [ record { queue = Host; stages = HOST_STAGE; access = HOST_ACCESS } ] [])
+    go false _ = tt
+    go true is = (shown is, tt)
+
+pub recalls_itself : (at : Subresource) (access : Access) (only_host : Bool) → WellFormed access
+    → Recalls (write_by access only_host) at (accesses access) []
+recalls_itself at access only_host formed = record {
+  available = λ is. same_queue_is access.queue Host is;
+  flushed = λ barrier covered is source.
+    let (same, rest) = both {a = same_queue access.queue barrier.queue} is in
+    let (_, stages) = both {a = not (eqb access.stages 0)} rest in
+    inr (covered,
+      (same_queue_is access.queue barrier.queue same, formed.some_stage,
+        λ stage. contains_has barrier.source_stages access.stages stage stages),
+      λ bit in_access in_writes. contains_has barrier.source_access (bit_and access.access WRITE_ACCESS) bit source
+        (has_and access.access WRITE_ACCESS bit in_access in_writes));
+  visible = new_visible at (accesses access) [] access only_host
+    λ is stage bit in_stages in_access. (same_queue_is access.queue Host is, refl, in_stages, in_access);
+  only_host = λ is. same_queue_is access.queue Host (both {a = only_host} is).1;
+}
+
+-- Every use that a check allows sees the older write.
+abbrev pub Sees : Subresource → Event → History → Access → Type 0
+Sees at event later access = (stage bit : ℕ) → Has access.stages stage → Has (needed access) bit
+    → Visible at event later access.queue stage bit
+
+pub in_needed : (access : Access) (bit : ℕ) → Has access.access bit → Has (needed access) bit
+in_needed access bit has = go (is_host access.queue && writes access)
+  where
+    go : (b : Bool) → Has (cond b (bit_or access.access HOST_ACCESS) access.access) bit
+    go false = has
+    go true = or_left access.access HOST_ACCESS bit has
+
+pub sees_available : (at : Subresource) (event : Event) (later : History) (access : Access) → WellFormed access
+    → Sees at event later access → Available at event later
+sees_available at event later access formed sees =
+    let (stage, in_stages) = some_bit access.stages formed.some_stage in
+    let (bit, in_access) = some_bit access.access formed.some_access in
+    visible_available at event later access.queue stage bit (sees stage bit in_stages (in_needed access bit in_access))
+
+pub recalls_older : (at : Subresource) (event : Event) (later : History) (access : Access) (only_host : Bool)
+    (command : Command) → WellFormed access → writes access ≡ true → Sees at event later access
+    → (only_host ≡ true → queue_of event ≡ Host)
+    → Recalls (write_by access only_host) at event (command ∷ later)
+recalls_older at event later access only_host command formed is_write sees by_host =
+    let available = sees_available at event later access formed sees in
+    record {
+      available = λ _. inl available;
+      flushed = λ _ _ _ _. inl (inl available);
+      visible = new_visible at event (command ∷ later) access only_host
+        λ is stage bit in_stages in_access.
+          let queue_is = same_queue_is access.queue Host is in
+          let both_are : (is_host access.queue && writes access) ≡ true = grind only (is, is_write) in
+          let wants : Has (needed access) bit =
+            subst (λ b. Has (cond b (bit_or access.access HOST_ACCESS) access.access) bit)
+              (sym both_are) (or_right access.access HOST_ACCESS bit in_access) in
+          inl (subst (λ q. Visible at event later q stage bit) queue_is
+            (sees stage bit (subst (λ mask. Has mask stage) (sym (formed.host queue_is)) in_stages) wants));
+      only_host = λ is. by_host (both {a = only_host} is).0;
+    }
+
+pub grounded_new : (access : Access) (only_host : Bool) → Grounded (write_by access only_host)
+grounded_new access only_host = record {
+  inside = go (is_host access.queue);
+  only_host = λ is. same_queue_is access.queue Host (both {a = only_host} is).1;
+}
+  where
+    go : (b : Bool)
+        → Every (IsInside (record { graphics = 0; compute = 0; transfer = 0; host = cond b HOST_STAGE 0 }))
+            (cond b [ record { queue = Host; stages = HOST_STAGE; access = HOST_ACCESS } ] [])
+    go false = tt
+    go true = (λ _ has. has, tt)
+
+-- ---- A layout transition
+
+nowhere_is_empty : (queue : Queue) (stage : ℕ) → ¬ Has (on nowhere queue) stage
+nowhere_is_empty Graphics stage has = has_none stage has
+nowhere_is_empty AsyncCompute stage has = has_none stage has
+nowhere_is_empty Transfer stage has = has_none stage has
+nowhere_is_empty Host stage has = has_none stage has
+
+transition_reaches : (barrier : Barrier) (queue : Queue) (stage : ℕ)
+    → Has (on (transition_event barrier).reached queue) stage
+    → (queue ≡ barrier.queue) × Has barrier.destination_stages stage
+transition_reaches barrier queue stage has =
+    elim (in_added nowhere barrier.queue queue barrier.destination_stages stage has) [
+      | inl none ↦ absurd (nowhere_is_empty queue stage none)
+      | inr here ↦ here
+    ]
+
+no_scope : (barrier other : Barrier) → ¬ (in_first_scope (transition_event barrier) other ≡ true)
+no_scope barrier other is = grind only (both {a = same_queue barrier.queue other.queue} is)
+
+queue_of_first : (event : Event) (barrier : Barrier) → InFirstScope event barrier → queue_of event ≡ barrier.queue
+queue_of_first (accesses _) _ (same, _, _) = same
+queue_of_first (transitions _) _ never = absurd never
+
+pub transition_tracks_older : (event : Event) (later : History) (barrier : Barrier)
+    → Extends event (Follows event later) barrier
+    → Tracks (transition_event barrier) event (types.Barrier barrier ∷ later)
+transition_tracks_older event later barrier extends = record {
+  first = λ other is. absurd (no_scope barrier other is);
+  queue = elim extends [
+    | inl own ↦ inl (queue_of_first event barrier own)
+    | inr (stage, known, _) ↦ inr (stage, inl known)
+  ];
+  reached = λ queue stage has.
+    let (same, in_stages) = transition_reaches barrier queue stage has in inr (same, in_stages, extends);
+  signalled = λ _ _ never. absurd (grind only never);
+  host = λ _ some. absurd (some refl);
+}
+
+pub transition_tracks_itself : (barrier : Barrier) → Tracks (transition_event barrier) (transitions barrier) []
+transition_tracks_itself barrier = record {
+  first = λ other is. absurd (no_scope barrier other is);
+  queue = inl refl;
+  reached = transition_reaches barrier;
+  signalled = λ _ _ never. absurd (grind only never);
+  host = λ _ some. absurd (some refl);
+}
+
+pub transition_recalls_older : (at : Subresource) (event : Event) (later : History) (barrier : Barrier)
+    → covers barrier.range at ≡ true → Extends event (Follows event later) barrier
+    → Available at event (types.Barrier barrier ∷ later)
+    → Recalls (write_by_transition barrier) at event (types.Barrier barrier ∷ later)
+transition_recalls_older at event later barrier covered extends available = record {
+  available = λ _. available;
+  flushed = λ other _ is _. absurd (no_scope barrier other is);
+  visible = (λ stage bit in_stages in_access. inr (refl, in_stages, in_access, covered, extends, available), tt);
+  only_host = λ never. absurd (grind only never);
+}
+
+pub transition_recalls_itself : (at : Subresource) (barrier : Barrier)
+    → Recalls (write_by_transition barrier) at (transitions barrier) []
+transition_recalls_itself at barrier = record {
+  available = λ _. tt;
+  flushed = λ other _ is _. absurd (no_scope barrier other is);
+  visible = (λ stage bit in_stages in_access. (refl, in_stages, in_access), tt);
+  only_host = λ never. absurd (grind only never);
+}
+
+pub grounded_transition : (barrier : Barrier) → Grounded (write_by_transition barrier)
+grounded_transition barrier = record {
+  inside = (λ stage has. now_on nowhere barrier.queue barrier.destination_stages stage has, tt);
+  only_host = λ never. absurd (grind only never);
+}
