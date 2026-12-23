@@ -1,0 +1,2 @@
+//! What the RHI guarantees of what Vulkan is told. There is no code here: `specs/Lib.antt` has the theorems, which are
+//! about the code of `rhi_framegraph` and `rhi_vulkan`, by the contracts that it is proved to keep.

@@ -1,0 +1,82 @@
+-- The RHI's theorems, as far as Vulkan does what `vulkan_model` says.
+--
+-- The first two are about the histories of `Lives.antt`. The last is about whatever comes of a frame's submissions, as the
+-- contracts of the framegraph and of the Vulkan backend describe them, and so shows that those histories leave nothing out.
+-- Of the caller's work they ask only that each pass keeps to its declaration (`CallersKeep`).
+
+from RattleGenerated.Prelude use List, ◌++◌, ◌≡◌
+from Rattle.guarantees.specs.Frames use AllDid, CallersKeep, Did, SubmissionsRun, batches_did, onto
+from Rattle.guarantees.specs.Lemmas.Following use followed
+from Rattle.guarantees.specs.Lemmas.Hazards use hazard_free
+from Rattle.guarantees.specs.Lemmas.Layouts use apart, layouts_match
+from Rattle.guarantees.specs.Lemmas.Pace use timely
+from Rattle.guarantees.specs.Lemmas.Splitting use covered
+use Rattle.guarantees.specs.Lemmas.Timing as timing
+from Rattle.guarantees.specs.Lives use Lives, Runs, frame
+from Rattle.guarantees.specs.Passes use subresource
+from Rattle.rhi.types use backend-QueueKind as QueueKind, backend-Submission as Submission
+from Rattle.rhi_framegraph.specs.Lemmas.Safety use lives_safely
+from Rattle.rhi_framegraph.specs.Lemmas.Timing use never_deadlocks
+from Rattle.rhi_framegraph.specs.Lives use is_odd
+from Rattle.rhi_framegraph.specs.Planning use Plans
+from Rattle.rhi_framegraph.specs.Recording use Held, Submits, upload_passes
+from Rattle.rhi_framegraph.types use
+    planner-Pass as Pass, planner-Plan as Plan, planner-Planner as Planner, uploads-Upload as Upload
+from Rattle.rhi_model.specs.Lemmas.Own use safe_alone
+from Rattle.rhi_model.specs.Lemmas.Safety use safe_is_accepted, safe_is_hazard_free
+from Rattle.rhi_vulkan.specs.Commands use ListAdds, ListFresh
+from Rattle.rhi_vulkan.types use list-VulkanList as VulkanList
+from Rattle.vulkan_model.specs use BarriersApart, HazardFree, History, LayoutsMatch, Memory, Timely
+use Rattle.vulkan_model.specs as vulkan
+from std.Path use subst, sym
+
+pub record Sound (at : Memory) (history : History) : Type 0 where
+  -- Each two accesses that conflict, and each access and layout transition, have the dependency between them that Vulkan
+  -- asks for: there is no data race.
+  pub no_hazard : HazardFree at history
+  -- Each command finds the image in the layout that it was told, and each transition starts from the layout that it has.
+  pub layouts : LayoutsMatch at history
+  -- No barrier command has two barriers for the memory.
+  pub apart : BarriersApart at history
+
+pub every_life_is_sound : {at : Memory} {planner : Planner} {history : History} → Lives at planner history
+    → Sound at history
+every_life_is_sound {at} {history = told} lives =
+    let it = followed at lives in
+    let (phase, safe) = lives_safely it.lives in
+    let own = safe_alone safe in
+    let image = is_odd (subresource at).resource in
+    let (state, runs) = safe_is_accepted (subresource at) image phase _ own in
+    record {
+      no_hazard = hazard_free at it.mirrors (safe_is_hazard_free (subresource at) image phase _ own);
+      layouts = (layouts_match at state it.mirrors runs).match;
+      apart = apart at it.mirrors;
+    }
+
+-- Every timeline only goes up, and every wait is for a value that was already submitted, so nothing waits for ever.
+pub every_run_is_timely : {planner : Planner} {history : History} → Runs planner history → Timely history
+every_run_is_timely runs = let it = timing.followed runs in timely it.paced (never_deadlocks it.runs)
+
+pub record FrameIsSound (at : Memory) (after : Planner) (history : History) : Type 0 where
+  pub sound : Sound at history
+  -- So the same holds of the frames to come.
+  pub lives_on : Lives at after history
+
+-- A frame is planned, and its submissions are what the framegraph made of the plan. Vulkan then does `all`, by nothing but
+-- what the command buffers hold and what the submissions say. If the passes keep to what they declare, in that and in any
+-- way to tell their work apart, then all of it is sound, together with everything before it.
+pub every_frame_is_sound : {at : Memory} {before after : Planner} {history : History} {uploads : List Upload}
+    {passes : List Pass} {plan : Plan} {submissions : List
+        (QueueKind × Submission VulkanList)} {all : List vulkan.Command}
+    → Lives at before history
+    → Plans before (upload_passes uploads ++ passes) plan after
+    → Submits (Held ListFresh ListAdds uploads) submissions plan.batches
+    → SubmissionsRun submissions all
+    → ((did : Did) → AllDid uploads passes did → all ≡ batches_did did plan.batches → CallersKeep at uploads passes did)
+    → FrameIsSound at after (onto all history)
+every_frame_is_sound {at} {after = after} {history = told} {all = all} lives plans submits ran keep =
+    let it = covered plans submits ran in
+    let lives_on : Lives at after (onto all told) =
+      subst (λ done. Lives at after (onto done told)) (sym it.are)
+        (frame it.did plans it.all_did (keep it.did it.all_did it.are) lives) in
+    record { sound = every_life_is_sound lives_on; lives_on = lives_on }

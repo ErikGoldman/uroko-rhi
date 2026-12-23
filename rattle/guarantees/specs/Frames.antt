@@ -1,0 +1,111 @@
+-- What Vulkan does with the submissions of a frame.
+
+from RattleGenerated.Prelude use List, Some, [], drop, length, take, ℕ, ⊤, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌
+from Rattle.guarantees.specs.Commands use Contains, Effects, dependencies
+from Rattle.guarantees.specs.Passes use Keeps
+from Rattle.rhi.types use backend-QueueKind as QueueKind, backend-Submission as Submission, command-Barrier as Barrier
+from Rattle.rhi_framegraph.specs.Recording use steps_of_upload, upload_passes
+from Rattle.rhi_framegraph.types use
+    planner-Batch as Batch, planner-Pass as Pass, planner-PlannedPass as PlannedPass, uploads-Upload as Upload
+from Rattle.rhi_vulkan.specs use queue_index
+from Rattle.rhi_vulkan.specs.Commands use Command, IsWork, PipelineBarrier, Says, buffers_wanted, images_wanted
+from Rattle.rhi_vulkan.specs.Commands use CopyBuffer, CopyBufferToImage, CopyImageToBuffer
+from Rattle.rhi_vulkan.specs.Submission use Point, Tells, point_told, signal_wanted, wait_wanted
+from Rattle.rhi_vulkan.types use list-VulkanList as VulkanList, submission-NativeSubmission as NativeSubmission
+from Rattle.vulkan_model.specs use History, pipeline_barrier, signal, submit, wait
+use Rattle.vulkan_model.specs as vulkan
+from native.List use get_elem?
+from std.List use map
+
+-- The history once more has been done, the first of it first.
+abbrev pub onto : List vulkan.Command → History → History
+onto [] history = history
+onto (first ∷ later) history = onto later (first ∷ history)
+
+abbrev pub wait_at : (queue : ℕ) → Point → vulkan.Command
+wait_at queue point = wait queue point.slot point.value point.stages
+
+abbrev pub signal_at : (queue : ℕ) → Point → vulkan.Command
+signal_at queue point = signal queue point.slot point.value point.stages
+
+-- ---- By what Vulkan is told
+
+pub data ListsRun (queue : ℕ) : List VulkanList → List vulkan.Command → Type 0 where
+  none : ListsRun queue [] []
+  another : {list : VulkanList} {lists : List VulkanList} {commands : List Command} {did later : List vulkan.Command}
+      → Contains list.commands commands → Effects queue commands did → ListsRun queue lists later
+      → ListsRun queue (list ∷ lists) (did ++ later)
+
+-- A submission's timelines. Its binary semaphores, for the window, come after its waits and before its signals. They
+-- aren't in the model, where that leaves less in order than there is.
+abbrev pub timeline_waits : Submission VulkanList → NativeSubmission → List Point
+timeline_waits asked told = map point_told (take (length asked.waits) told.waits)
+
+abbrev pub timeline_signals : Submission VulkanList → NativeSubmission → List Point
+timeline_signals asked told = map point_told (drop (length asked.presented) told.signals)
+
+pub data SubmissionRuns (submitted : QueueKind × Submission VulkanList) : List vulkan.Command → Type 0 where
+  runs : (told : NativeSubmission) {did : List vulkan.Command} → Tells submitted.1 told
+      → ListsRun (queue_index submitted.0) submitted.1.lists did
+      → SubmissionRuns submitted ((submit (queue_index submitted.0)
+          ∷ map (wait_at (queue_index submitted.0)) (timeline_waits submitted.1 told))
+        ++ (did ++ map (signal_at (queue_index submitted.0)) (timeline_signals submitted.1 told)))
+
+pub data SubmissionsRun : List (QueueKind × Submission VulkanList) → List vulkan.Command → Type 0 where
+  none : SubmissionsRun [] []
+  another : {submissions : List (QueueKind × Submission VulkanList)} {submitted : QueueKind × Submission VulkanList}
+      {before did : List vulkan.Command} → SubmissionsRun submissions before → SubmissionRuns submitted did
+      → SubmissionsRun (submissions ++ [ submitted ]) (before ++ did)
+
+-- ---- By pass
+
+-- A pass that needs no barrier has none.
+abbrev pub barriers_did : (queue : ℕ) → List Barrier → List vulkan.Command
+barriers_did _ [] = []
+barriers_did queue (first ∷ rest) =
+    [ pipeline_barrier queue (dependencies (buffers_wanted (first ∷ rest)) (images_wanted (first ∷ rest))) ]
+
+-- What a pass may record: draws, dispatches, copies and what they need. A barrier for nothing does nothing.
+abbrev pub IsPassCommand : Command → Type 0
+IsPassCommand (CopyBuffer _) = ⊤
+IsPassCommand (CopyBufferToImage _) = ⊤
+IsPassCommand (CopyImageToBuffer _) = ⊤
+IsPassCommand (PipelineBarrier buffers images) = (buffers ≡ []) × (images ≡ [])
+IsPassCommand command = IsWork command
+
+-- What a pass's own commands did. An upload's are just its copy.
+pub record PassDid (queue : ℕ) (uploads : List Upload) (index : ℕ) (did : List vulkan.Command) : Type 0 where
+  pub commands : List Command
+  pub effects : Effects queue commands did
+  pub no_barrier : vulkan.Every IsPassCommand commands
+  pub copies : (upload : Upload) → get_elem? uploads index ≡ Some upload
+      → (copy : Command) × (commands ≡ [ copy ]) × Says (steps_of_upload upload) commands
+
+-- What each of the frame's passes did, by its place.
+abbrev pub Did : Type 0
+Did = (pass : ℕ) → List vulkan.Command
+
+abbrev pub passes_did : (queue : ℕ) → Did → List PlannedPass → List vulkan.Command
+passes_did _ _ [] = []
+passes_did queue did (first ∷ rest) =
+    (barriers_did queue first.barriers ++ did first.pass) ++ passes_did queue did rest
+
+abbrev pub batch_did : Did → Batch → List vulkan.Command
+batch_did did batch =
+    (submit (queue_index batch.queue) ∷ map (wait_at (queue_index batch.queue)) (map wait_wanted batch.waits))
+    ++ (passes_did (queue_index batch.queue) did batch.passes
+      ++ [ signal_at (queue_index batch.queue) (signal_wanted batch.signal) ])
+
+abbrev pub batches_did : Did → List Batch → List vulkan.Command
+batches_did _ [] = []
+batches_did did (first ∷ rest) = batch_did did first ++ batches_did did rest
+
+-- Each pass's commands did what `did` says.
+abbrev pub AllDid : List Upload → List Pass → Did → Type 0
+AllDid uploads passes did = (index : ℕ) (pass : Pass) → get_elem? (upload_passes uploads ++ passes) index ≡ Some pass
+    → PassDid (queue_index pass.queue) uploads index (did index)
+
+-- The caller's passes, which come after the uploads, keep to what they declared.
+abbrev pub CallersKeep : vulkan.Memory → List Upload → List Pass → Did → Type 0
+CallersKeep at uploads passes did =
+    (index : ℕ) (pass : Pass) → get_elem? passes index ≡ Some pass → Keeps at pass (did (length uploads + index))

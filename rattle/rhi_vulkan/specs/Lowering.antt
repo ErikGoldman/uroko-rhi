@@ -33,10 +33,7 @@ flags_of_stages mask = flag mask 1 0x2 or flag mask 2 0x1000000000 or flag mask 
     or flag mask 256 0x100000000 or flag mask 512 0x4000
 
 abbrev pub stages : ℕ → ℕ
-stages mask = cond (eqb mask 1023) (bit_or 0x10000 0x4000) (flags_of_stages mask)
-
-abbrev pub semaphore_stages : ℕ → ℕ
-semaphore_stages mask = cond (eqb mask 1023) 0x10000 (stages mask)
+stages mask = cond (eqb mask 1023) (bit_or 0x10000 0x4000) (cond (eqb mask 511) 0x10000 (flags_of_stages mask))
 
 abbrev pub accesses : ℕ → ℕ
 accesses mask = flag mask 1 0x1 or flag mask 2 0x2 or flag mask 4 0x20 or flag mask 8 0x80 or flag mask 16 0x200

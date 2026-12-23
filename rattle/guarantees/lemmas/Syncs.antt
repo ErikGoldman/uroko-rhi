@@ -1,0 +1,316 @@
+-- That the barriers of a pass, and the waits and signals of a submission, mirror what Vulkan is told of them.
+
+from RattleGenerated.Prelude use
+    Bool, List, [], eqb, false, inl, inr, refl, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌≡◌, ◌≢◌, ◌<◌, ◌∷◌, ◌⊎◌
+from Rattle.guarantees.specs.Commands use dependencies, of_buffer_sync, of_image_sync
+from Rattle.guarantees.specs.Frames use barriers_did, onto, wait_at
+from Rattle.guarantees.specs.Lemmas.Mirrors use Among, Mirrors, barrier, both, idle, of_another, silent, unmet, wait
+from Rattle.guarantees.specs.Lemmas.Names use
+    Names, access_named, below, device_names, meaning_names, shader_names, shaders, waited_names
+from Rattle.guarantees.specs.Passes use subresource
+use Rattle.rhi.types as types
+from Rattle.rhi.types use
+    Copies, Everything, Shaders, backend-QueueKind as QueueKind, backend-Wait as Wait, backend-WaitScope as WaitScope,
+    command-Barrier as Barrier, resource-ResourceRange as ResourceRange
+from Rattle.rhi_framegraph.specs.Lemmas.Quiet use Quiet
+use Rattle.rhi_framegraph.specs.Lemmas.Quiet as quiet_lemmas
+from Rattle.rhi_framegraph.specs.Lemmas.Single use AtMostOne
+from Rattle.rhi_framegraph.specs.Streams use barriers_of, waits_of
+use Rattle.rhi_framegraph.specs.Streams as streams
+use Rattle.rhi_model.specs.Ordering as model
+use Rattle.rhi_model.specs.State as state
+use Rattle.rhi_model.types as rhi
+from Rattle.rhi_semantics.specs use queue, range, source, wait_stages
+use Rattle.rhi_semantics.specs as semantics
+from Rattle.rhi_vulkan.specs use queue_index, stages
+use Rattle.rhi_vulkan.specs as lowered
+from Rattle.rhi_vulkan.specs.Commands use buffer_wanted, buffers_wanted, image_wanted, images_wanted
+from Rattle.rhi_vulkan.specs.Submission use wait_wanted
+from Rattle.vulkan_model.specs use
+    Dependency, Every, Extent, History, Memory, Misses, of_buffer, of_image, pipeline_barrier, subresources,
+    whole_buffer
+use Rattle.vulkan_model.specs as vulkan
+from std.List use append_assoc, map, map-append
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- One barrier
+
+source_names : (it : Barrier) → Names (source it.before it.is_waited_for).stages
+    (stages (source it.before it.is_waited_for).stages)
+source_names it = go it.is_waited_for
+  where
+    go : (waited : Bool) → Names (source it.before waited).stages (stages (source it.before waited).stages)
+    go true = waited_names
+    go false = meaning_names it.before
+
+abbrev pub extent_of : ResourceRange → Extent
+extent_of (types.Buffer buffer) = whole_buffer buffer.key.index
+extent_of (types.Texture it) = subresources it.texture.key.index it.first_mip it.mips it.first_layer it.layers
+
+pub covers_same : (at : Memory) (resource : ResourceRange)
+    → vulkan.covers (extent_of resource) at ≡ state.covers (range resource) (subresource at)
+covers_same (of_buffer other) (types.Buffer buffer) = grind
+covers_same (of_image other mip layer) (types.Buffer buffer) =
+    let apart : eqb (buffer.key.index * 2) (other * 2 + 1) ≡ false = grind only (even_odd buffer.key.index other) in
+    sym (ap (λ b. b && (state.within 0 1 mip && state.within 0 1 layer)) apart)
+  where
+    even_odd : (one two : ℕ) → one * 2 ≢ two * 2 + 1
+    even_odd one two is = absurd (omega only is)
+covers_same (of_buffer other) (types.Texture it) =
+    let apart : eqb (it.texture.key.index * 2 + 1) (other * 2) ≡ false =
+        grind only (odd_even it.texture.key.index other) in
+    sym (ap (λ b. b && (state.within it.first_mip it.mips 0 && state.within it.first_layer it.layers 0)) apart)
+  where
+    odd_even : (one two : ℕ) → one * 2 + 1 ≢ two * 2
+    odd_even one two is = absurd (omega only is)
+covers_same (of_image other mip layer) (types.Texture it) =
+    ap (λ b. b && (state.within it.first_mip it.mips mip && state.within it.first_layer it.layers layer))
+      (same it.texture.key.index other)
+  where
+    same : (one two : ℕ) → eqb one two ≡ eqb (one * 2 + 1) (two * 2 + 1)
+    same one two = grind
+
+mod _ (at : Memory) where
+  abbrev Covers : Barrier → Type 0
+  Covers it = state.covers (range it.resource) (subresource at) ≡ true
+
+  abbrev Leaves : Barrier → Type 0
+  Leaves it = state.covers (range it.resource) (subresource at) ≡ false
+
+  abbrev to_buffers : List Barrier → List Dependency
+  to_buffers all = map of_buffer_sync (buffers_wanted all)
+
+  abbrev to_images : List Barrier → List Dependency
+  to_images all = map of_image_sync (images_wanted all)
+
+  -- What the two lists have for one barrier.
+  abbrev to_buffer : Barrier → List Dependency
+  to_buffer it = map of_buffer_sync (buffer_wanted it it.resource)
+
+  abbrev to_image : Barrier → List Dependency
+  to_image it = map of_image_sync (image_wanted it it.resource)
+
+  every_append : {A : Type 0} {P : A → Type 0} (one other : List A) → Every P one → Every P other
+      → Every P (one ++ other)
+  every_append [] _ _ other = other
+  every_append (_ ∷ rest) other (first, one) more = (first, every_append rest other one more)
+
+  leaves_misses : (it : Barrier) → Leaves it → Every (Misses at) (to_buffer it) × Every (Misses at) (to_image it)
+  leaves_misses it none = go it.resource none
+    where
+      go : (resource : ResourceRange) → state.covers (range resource) (subresource at) ≡ false
+          → Every (Misses at) (map of_buffer_sync (buffer_wanted it resource))
+            × Every (Misses at) (map of_image_sync (image_wanted it resource))
+      go (types.Buffer buffer) misses = ((covers_same at (types.Buffer buffer) ∙ misses, tt), tt)
+      go (types.Texture texture) misses = (tt, (covers_same at (types.Texture texture) ∙ misses, tt))
+
+  all_leave : (all : List Barrier) → Every Leaves all
+      → Every (Misses at) (to_buffers all) × Every (Misses at) (to_images all)
+  all_leave [] _ = (tt, tt)
+  all_leave (first ∷ rest) (none, others) =
+      let (buffer, image) = leaves_misses first none in
+      let (buffers, images) = all_leave rest others in
+      (subst (Every (Misses at))
+          (sym (map-append of_buffer_sync (buffer_wanted first first.resource) (buffers_wanted rest)))
+          (every_append (to_buffer first) (to_buffers rest) buffer buffers),
+        subst (Every (Misses at))
+            (sym (map-append of_image_sync (image_wanted first first.resource) (images_wanted rest)))
+          (every_append (to_image first) (to_images rest) image images))
+
+  -- ---- Among the others
+
+  among_after : {meant : rhi.stream-Barrier} {all : List Dependency} (before : List Dependency)
+      → Every (Misses at) before
+      → Among at meant all → Among at meant (before ++ all)
+  among_after before none it = record {
+    before = before ++ it.before;
+    it = it.it;
+    after = it.after;
+    all_are = ap (λ l. before ++ l) it.all_are ∙ sym (append_assoc before it.before (it.it ∷ it.after));
+    told = it.told;
+    none_before = every_append before it.before none it.none_before;
+    none_after = it.none_after;
+  }
+
+  among_before : {meant : rhi.stream-Barrier} {all : List Dependency} (after : List Dependency)
+      → Every (Misses at) after
+      → Among at meant all → Among at meant (all ++ after)
+  among_before after none it = record {
+    before = it.before;
+    it = it.it;
+    after = it.after ++ after;
+    all_are = ap (λ l. l ++ after) it.all_are ∙ append_assoc it.before (it.it ∷ it.after) after;
+    told = it.told;
+    none_before = it.none_before;
+    none_after = every_append it.after after it.none_after none;
+  }
+
+  -- It is in the list of its kind, and the other list has nothing for the memory.
+  abbrev InOne : rhi.stream-Barrier → (buffers images : List Dependency) → Type 0
+  InOne meant buffers images =
+      (Among at meant buffers × Every (Misses at) images) ⊎ (Every (Misses at) buffers × Among at meant images)
+
+  one_told : (on : QueueKind) (it : Barrier) → InOne (semantics.barrier (queue on) it) (to_buffer it) (to_image it)
+  one_told on it = go it.resource
+    where
+      go : (resource : ResourceRange) → InOne (semantics.barrier (queue on) (record it { resource = resource }))
+          (map of_buffer_sync (buffer_wanted it resource))
+          (map of_image_sync (image_wanted it resource))
+      go (types.Buffer buffer) = inl (record {
+          before = [];
+          it = _;
+          after = [];
+          all_are = refl;
+          told = record {
+            source = source_names it;
+            destination = meaning_names it.after;
+            source_access = record { named = λ bit small has. access_named _ bit small has };
+            destination_access = record { named = λ bit small has. access_named _ bit small has };
+            covered = covers_same at (types.Buffer buffer);
+            transition_is = refl;
+          };
+          none_before = tt;
+          none_after = tt;
+        }, tt)
+      go (types.Texture texture) = inr (tt, record {
+          before = [];
+          it = _;
+          after = [];
+          all_are = refl;
+          told = record {
+            source = source_names it;
+            destination = meaning_names it.after;
+            source_access = record { named = λ bit small has. access_named _ bit small has };
+            destination_access = record { named = λ bit small has. access_named _ bit small has };
+            covered = covers_same at (types.Texture texture);
+            transition_is = refl;
+          };
+          none_before = tt;
+          none_after = tt;
+        })
+
+  -- The one barrier of the list that is for the memory.
+  data Only : Barrier → List Barrier → Type 0 where
+    here : {rest : List Barrier} (it : Barrier) → Covers it → Every Leaves rest → Only it (it ∷ rest)
+    later : {it : Barrier} {rest : List Barrier} (other : Barrier) → Leaves other → Only it rest
+        → Only it (other ∷ rest)
+
+  in_one : (on : QueueKind) {it : Barrier} {all : List Barrier} → Only it all
+      → InOne (semantics.barrier (queue on) it) (to_buffers all) (to_images all)
+  in_one on (here {rest} it _ others) =
+      let (buffers, images) = all_leave rest others in
+      subst (λ l. InOne (semantics.barrier (queue on) it) l (to_images (it ∷ rest)))
+          (sym (map-append of_buffer_sync (buffer_wanted it it.resource) (buffers_wanted rest)))
+        (subst (InOne (semantics.barrier (queue on) it) (to_buffer it ++ to_buffers rest))
+            (sym (map-append of_image_sync (image_wanted it it.resource) (images_wanted rest)))
+          (elim (one_told on it) [
+            | inl (buffer, none) ↦
+                inl (among_before (to_buffers rest) buffers buffer,
+                    every_append (to_image it) (to_images rest) none images)
+            | inr (none, image) ↦
+                inr (every_append (to_buffer it) (to_buffers rest) none buffers,
+                    among_before (to_images rest) images image)
+          ]))
+  in_one on (later {it} {rest} other none only) =
+      let (buffer, image) = leaves_misses other none in
+      subst (λ l. InOne (semantics.barrier (queue on) it) l (to_images (other ∷ rest)))
+          (sym (map-append of_buffer_sync (buffer_wanted other other.resource) (buffers_wanted rest)))
+        (subst (InOne (semantics.barrier (queue on) it) (to_buffer other ++ to_buffers rest))
+            (sym (map-append of_image_sync (image_wanted other other.resource) (images_wanted rest)))
+          (elim (in_one on only) [
+            | inl (buffers, images) ↦
+                inl (among_after (to_buffer other) buffer buffers,
+                    every_append (to_image other) (to_images rest) image images)
+            | inr (buffers, images) ↦
+                inr (every_append (to_buffer other) (to_buffers rest) buffer buffers,
+                    among_after (to_image other) image images)
+          ]))
+
+  among_all : (on : QueueKind) {it : Barrier} {all : List Barrier} → Only it all
+      → Among at (semantics.barrier (queue on) it) (dependencies (buffers_wanted all) (images_wanted all))
+  among_all on {all = all} only = elim (in_one on only) [
+    | inl (buffers, images) ↦ among_before (to_images all) images buffers
+    | inr (buffers, images) ↦ among_after (to_buffers all) buffers images
+  ]
+
+  -- ---- The barriers of a pass
+
+  only_covers : {it : Barrier} {all : List Barrier} → Only it all → Covers it
+  only_covers (here _ covered _) = covered
+  only_covers (later _ _ only) = only_covers only
+
+  quiet_leaves : (on : QueueKind) (all : List Barrier) → Quiet (subresource at) (barriers_of on all) → Every Leaves all
+  quiet_leaves _ [] _ = tt
+  quiet_leaves on (_ ∷ rest) (first, others) = (first, quiet_leaves on rest others)
+
+  alone_only : (on : QueueKind) (all : List Barrier) (before rest : List rhi.stream-Command) (it : rhi.stream-Barrier)
+      → barriers_of on all ≡ before ++ (rhi.Barrier it ∷ rest) → state.covers it.range (subresource at) ≡ true
+      → Quiet (subresource at) before → Quiet (subresource at) rest → (one : Barrier) × Only one all
+  alone_only _ [] [] _ _ never _ _ _ = absurd (grind only never)
+  alone_only _ [] (_ ∷ _) _ _ never _ _ _ = absurd (grind only never)
+  alone_only on (first ∷ others) [] rest it is covered _ quiet =
+      let same : semantics.barrier (queue on) first ≡ it = grind only is in
+      let others_are : barriers_of on others ≡ rest = grind only is in
+      (first, here first (ap (λ (b : rhi.stream-Barrier). state.covers b.range (subresource at)) same ∙ covered)
+        (quiet_leaves on others (subst (Quiet (subresource at)) (sym others_are) quiet)))
+  alone_only on (first ∷ others) (command ∷ before) rest it is covered (misses, quiet) quiet' =
+      let same : rhi.Barrier (semantics.barrier (queue on) first) ≡ command = grind only is in
+      let others_are : barriers_of on others ≡ before ++ (rhi.Barrier it ∷ rest) = grind only is in
+      let (one, only) = alone_only on others before rest it others_are covered quiet quiet' in
+      (one, later first (subst (quiet_lemmas.Misses (subresource at)) (sym same) misses) only)
+
+  silents : (on : QueueKind) (all : List Barrier) → Every Leaves all → (history : model.History) (told : History)
+      → Mirrors at history told → Mirrors at (streams.onto (barriers_of on all) history) told
+  silents _ [] _ _ _ mirrors = mirrors
+  silents on (first ∷ rest) (none, others) history told mirrors =
+      silents on rest others _ told (silent (of_another (semantics.barrier (queue on) first) none) mirrors)
+
+  one_mirrored : (on : QueueKind) {it : Barrier} {all : List Barrier} → Only it all → (deps : List Dependency)
+      → Among at (semantics.barrier (queue on) it) deps → (history : model.History) (told : History)
+          → Mirrors at history told
+      → Mirrors at (streams.onto (barriers_of on all) history) (pipeline_barrier (queue_index on) deps ∷ told)
+  one_mirrored on (here {rest} it covered others) deps among history told mirrors =
+      silents on rest others _ _ (both (barrier on refl covered among) mirrors)
+  one_mirrored on (later other none only) deps among history told mirrors =
+      one_mirrored on only deps among _ told (silent (of_another (semantics.barrier (queue on) other) none) mirrors)
+
+  pub barriers_mirrored : (on : QueueKind) (all : List Barrier) → AtMostOne (subresource at) (barriers_of on all)
+      → (history : model.History) (told : History) → Mirrors at history told
+      → Mirrors at (streams.onto (barriers_of on all) history) (onto (barriers_did (queue_index on) all) told)
+  barriers_mirrored _ [] _ _ _ mirrors = mirrors
+  barriers_mirrored on (first ∷ rest) (inl quiet) history told mirrors =
+      let leaves = quiet_leaves on (first ∷ rest) quiet in
+      let (buffers, images) = all_leave (first ∷ rest) leaves in
+      silents on (first ∷ rest) leaves history _
+        (idle (unmet (queue_index on) _ (every_append (to_buffers (first ∷ rest))
+            (to_images (first ∷ rest)) buffers images)) mirrors)
+  barriers_mirrored on (first ∷ rest) (inr alone) history told mirrors =
+      let (_, only) =
+          alone_only on (first ∷ rest) alone.before alone.rest alone.barrier alone.commands_are alone.covered
+        alone.before_quiet alone.rest_quiet in
+      one_mirrored on only _ (among_all on only) history told mirrors
+
+  -- ---- Waits
+
+  wait_names : (scope : WaitScope) → Names (wait_stages scope) (stages (wait_stages scope))
+  wait_names Everything = waited_names
+  wait_names (Shaders some) = shaders some
+  wait_names Copies = device_names 256 omega
+
+  no_host : (scope : WaitScope) (stage : ℕ) → model.Has (wait_stages scope) stage → stage ≢ 9
+  no_host scope stage has host =
+      let past = below (wait_stages scope) 9 9 (small scope) (subst (model.Has (wait_stages scope)) host has) in
+      absurd (omega only past)
+    where
+      small : (it : WaitScope) → wait_stages it < 512
+      small Everything = omega
+      small (Shaders some) = let less = shader_names some in omega only less
+      small Copies = omega
+
+  pub waits_mirrored : (on : QueueKind) (all : List Wait) (history : model.History) (told : History)
+      → Mirrors at history told
+      → Mirrors at (streams.onto (waits_of on all) history)
+          (onto (map (wait_at (queue_index on)) (map wait_wanted all)) told)
+  waits_mirrored _ [] _ _ mirrors = mirrors
+  waits_mirrored on (first ∷ rest) history told mirrors = waits_mirrored on rest _ _
+      (both (wait on first.timeline first.value (wait_names first.scope) (no_host first.scope)) mirrors)

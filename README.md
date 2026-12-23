@@ -1,8 +1,22 @@
 # Uroko RHI
 
 A bindless-first rendering interface in [Rattle](https://github.com/anthropics/rattle), with a Vulkan backend and a
-frame graph whose barriers are proved free of hazards. [SPEC.md](SPEC.md) has the design, the synchronization model and
-what is and isn't proved.
+frame graph that is proved free of hazards. [SPEC.md](SPEC.md) has the design, the synchronization model and what is and
+isn't proved.
+
+## What is proved
+
+If Vulkan does what our formal model of it says, and each pass touches only what it declared, then in every frame:
+
+- no two accesses to a buffer or an image are a data race, between passes, queues, frames or the GPU and the CPU;
+- every access and layout transition finds the image in the right layout;
+- every wait on a timeline is for something already submitted;
+- a stale handle never reaches a live resource, and nothing is freed or reused while the GPU may use it.
+
+The model covers the part of Vulkan's synchronization that the backend uses, and quotes the specification for its rules.
+It's tested against Khronos's validation layer, not proved to match Vulkan. The C shim that calls Vulkan, the driver, the
+shader compiler and Rattle itself are trusted. SPEC.md lists
+[everything that is assumed](SPEC.md#proof-obligations).
 
 ## What a frame looks like
 
@@ -47,6 +61,8 @@ shows a window.
 | `rhi_framegraph` | The planner, the frame loop, uploads and surfaces |
 | `rhi_model` | The synchronization model, its checker and its theorems |
 | `rhi_semantics` | What the interface's accesses and barriers mean in the model |
+| `vulkan_model` | A formal model of the Vulkan that the backend uses, from the specification's text |
+| `guarantees` | The theorems about what Vulkan does with every frame |
 | `rhi_vulkan`, `vk_shim` | The Vulkan backend, and the C that calls Vulkan |
 | `rhi_null` | A backend without a GPU, which runs each submission through the checker |
 | `window`, `window_shim` | A window to draw to |

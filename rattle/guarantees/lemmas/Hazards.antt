@@ -1,0 +1,256 @@
+-- If the model's history has no hazard, Vulkan's has no data race.
+
+from RattleGenerated.Prelude use List, None, Option, Some, [], inl, inr, refl, true, ◌++◌, ◌≡◌, ◌∷◌, ◌⊎◌
+from Rattle.guarantees.specs.Lemmas.Mirrors use
+    Idle, Mirrors, Same, Stands, access, accesses, alone, barrier, both, host_wait, idle, place, place_of_queue, signal,
+    silent, start, submit, transition_of, transitions, unmet, untouched, wait
+from Rattle.guarantees.specs.Passes use subresource
+from Rattle.guarantees.specs.Lemmas.Names use written_access
+from Rattle.guarantees.specs.Lemmas.Orders use extends, flushes, not_host, ordered, waits
+from Rattle.guarantees.specs.Lemmas.Sight use shown
+from Rattle.rhi.types use AsyncCompute, Graphics, Transfer, backend-QueueKind as QueueKind
+from Rattle.rhi_model.specs.Lemmas.Own use own_append, own_keeps
+use Rattle.rhi_model.specs.Ordering as model
+use Rattle.rhi_model.types as rhi
+from Rattle.rhi_semantics.specs use queue
+from Rattle.rhi_vulkan.specs use access_bit, queue_index, stage_bit
+from Rattle.vulkan_model.specs use
+    Any, Command, Dependency, Does, Event, Every, HOST, Has, History, Memory, Misses, Moves, WRITES
+use Rattle.vulkan_model.specs as vulkan
+from std.Path use ap, subst, sym, ◌∙◌
+
+device_or_host : (it : rhi.stream-Queue) → ((on : QueueKind) × (it ≡ queue on)) ⊎ (it ≡ rhi.Host)
+device_or_host rhi.Graphics = inl (Graphics, refl)
+device_or_host rhi.AsyncCompute = inl (AsyncCompute, refl)
+device_or_host rhi.Transfer = inl (Transfer, refl)
+device_or_host rhi.Host = inr refl
+
+mod _ (at : Memory) where
+  -- ---- Which of the model's commands an event is by
+
+  none_moves : (it : Dependency) (all : List Dependency) → Every (Misses at) all
+      → Any (λ dependency. (it ≡ dependency) × (vulkan.covers dependency.extent at ≡ true)
+          × Moves dependency.transition) all → ⊥
+  none_moves _ [] _ never = never
+  none_moves it (_ ∷ rest) (misses, _) (inl (_, covered, _)) = absurd (grind only (misses, covered))
+  none_moves it (_ ∷ rest) (_, others) (inr later) = none_moves it rest others later
+
+  the_one_moves : (it only : Dependency) (before after : List Dependency) → Every (Misses at) before
+      → Every (Misses at) after
+      → Any (λ dependency. (it ≡ dependency) × (vulkan.covers dependency.extent at ≡ true)
+          × Moves dependency.transition)
+          (before ++ (only ∷ after))
+      → (it ≡ only) × Moves only.transition
+  the_one_moves it only [] after _ none (inl (is, _, moves)) = (is, moves)
+  the_one_moves it only [] after _ none (inr later) = absurd (none_moves it after none later)
+  the_one_moves it only (_ ∷ rest) after (misses, _) _ (inl (_, covered, _)) = absurd (grind only (misses, covered))
+  the_one_moves it only (_ ∷ rest) after (_, none) others (inr later) =
+      the_one_moves it only rest after none others later
+
+  pub record Found (history : model.History) (newer' : List Command) (rest' : History) (event' : Event) : Type 0 where
+    pub newer : model.History
+    pub command : rhi.stream-Command
+    pub rest : model.History
+    pub event : model.Event
+    pub history_is : history ≡ newer ++ (command ∷ rest)
+    pub newer_mirrors : Mirrors at newer newer'
+    pub rest_mirrors : Mirrors at rest rest'
+    pub makes : model.Makes (subresource at) command event
+    pub same : Same at event event'
+
+  is_idle : (command : Command) (event' : Event) → Idle at command → Does at command event' → ⊥
+  is_idle _ (vulkan.accesses _) (untouched it misses) (_, covered) = absurd (grind only (misses, covered))
+  is_idle _ (vulkan.transitions _ _) (untouched _ _) never = never
+  is_idle _ (vulkan.accesses _) (unmet _ _ _) never = never
+  is_idle _ (vulkan.transitions _ it) (unmet _ all none) (_, some) = none_moves it all none some
+
+  made_by : {command : rhi.stream-Command} {command' : Command} (event' : Event) → Stands at command command'
+      → Does at command' event' → (event : model.Event) × model.Makes (subresource at) command event
+          × Same at event event'
+  made_by (vulkan.accesses it) (access {meant} same) (is, covered) =
+      (model.accesses meant, (refl, same.covered covered),
+          subst (λ t. Same at (model.accesses meant) (vulkan.accesses t))
+        (sym is) (accesses same))
+  made_by (vulkan.transitions _ _) (access _) never = absurd never
+  made_by (vulkan.accesses _) (barrier _ _ _ _) never = absurd never
+  made_by (vulkan.transitions on it) (barrier {meant} by is_queue here among) (on_is, some) =
+      let (it_is, moves) = the_one_moves it among.it among.before among.after among.none_before among.none_after
+        (subst (Any λ dependency. (it ≡ dependency) × (vulkan.covers dependency.extent at ≡ true)
+            × Moves dependency.transition)
+          among.all_are some) in
+      (model.transitions meant,
+        (refl, here, moved meant.transition (subst Moves among.told.transition_is moves)),
+        subst (λ q. Same at (model.transitions meant) (vulkan.transitions q it)) (sym on_is)
+          (subst (λ d. Same at (model.transitions meant) (vulkan.transitions (queue_index by) d)) (sym it_is)
+            (transitions by is_queue among.told)))
+    where
+      moved : (transition : Option rhi.stream-Transition) → Moves (transition_of transition)
+          → model.IsTransition transition
+      moved None never = never
+      moved (Some _) _ = tt
+  made_by (vulkan.accesses _) (submit _) never = absurd never
+  made_by (vulkan.transitions _ _) (submit _) never = absurd never
+  made_by (vulkan.accesses _) (signal _ _ _) never = absurd never
+  made_by (vulkan.transitions _ _) (signal _ _ _) never = absurd never
+  made_by (vulkan.accesses _) (wait _ _ _ _ _) never = absurd never
+  made_by (vulkan.transitions _ _) (wait _ _ _ _ _) never = absurd never
+  made_by (vulkan.accesses _) (host_wait _ _) never = absurd never
+  made_by (vulkan.transitions _ _) (host_wait _ _) never = absurd never
+
+  find : {history : model.History} {told : History} (newer' : List Command) (command' : Command) (rest' : History)
+      (event' : Event) → Mirrors at history told → told ≡ newer' ++ (command' ∷ rest') → Does at command' event'
+      → Found history newer' rest' event'
+  find [] _ _ _ start is _ = absurd (grind only is)
+  find (_ ∷ _) _ _ _ start is _ = absurd (grind only is)
+  find newer' command' rest' event' (silent {command = command} quiet mirrors) is does =
+      let found = find newer' command' rest' event' mirrors is does in
+      record {
+        newer = command ∷ found.newer;
+        command = found.command;
+        rest = found.rest;
+        event = found.event;
+        history_is = ap (λ l. command ∷ l) found.history_is;
+        newer_mirrors = silent quiet found.newer_mirrors;
+        rest_mirrors = found.rest_mirrors;
+        makes = found.makes;
+        same = found.same;
+      }
+  find [] command' _ event' (idle {command = command} still _) is does =
+      let same : command ≡ command' = grind only is in
+      absurd (is_idle command event' still (subst (λ c. Does at c event') (sym same) does))
+  find (first ∷ newer') command' rest' event' (idle {told = told} {command} still mirrors) is does =
+      let same : command ≡ first = grind only is in
+      let rest_is : told ≡ newer' ++ (command' ∷ rest') = grind only is in
+      let found = find newer' command' rest' event' mirrors rest_is does in
+      record {
+        newer = found.newer;
+        command = found.command;
+        rest = found.rest;
+        event = found.event;
+        history_is = found.history_is;
+        newer_mirrors = subst (λ c. Mirrors at found.newer (c ∷ newer')) same (idle still found.newer_mirrors);
+        rest_mirrors = found.rest_mirrors;
+        makes = found.makes;
+        same = found.same;
+      }
+  find [] command' rest' event' (both {history} {told} {command} {command' = made} stands mirrors) is does =
+      let same : made ≡ command' = grind only is in
+      let rest_is : told ≡ rest' = grind only is in
+      let (event, makes, same_event) = made_by event' stands (subst (λ c. Does at c event') (sym same) does) in
+      record {
+        newer = [];
+        command = command;
+        rest = history;
+        event = event;
+        history_is = refl;
+        newer_mirrors = start;
+        rest_mirrors = subst (Mirrors at history) rest_is mirrors;
+        makes = makes;
+        same = same_event;
+      }
+  find (first ∷ newer') command' rest' event' (both {told = told} {command} {command' = made} stands mirrors) is does =
+      let same : made ≡ first = grind only is in
+      let rest_is : told ≡ newer' ++ (command' ∷ rest') = grind only is in
+      let found = find newer' command' rest' event' mirrors rest_is does in
+      record {
+        newer = command ∷ found.newer;
+        command = found.command;
+        rest = found.rest;
+        event = found.event;
+        history_is = ap (λ l. command ∷ l) found.history_is;
+        newer_mirrors = subst (λ c. Mirrors at (command ∷ found.newer) (c ∷ newer')) same
+            (both stands found.newer_mirrors);
+        rest_mirrors = found.rest_mirrors;
+        makes = found.makes;
+        same = found.same;
+      }
+
+  -- ---- Data races
+
+  writes_too : {event : model.Event} {event' : Event} → Same at event event' → vulkan.Writes event' → model.Writes event
+  writes_too (accesses same) (flag, has, is_write) =
+      let (bit, in_access, small, flag_is) = same.access flag has in
+      (bit, in_access, written_access bit small (subst (Has WRITES) flag_is is_write))
+  writes_too (transitions _ _ _) _ = tt
+
+  after_write : {event next : model.Event} {event' next' : Event} {between : model.History} {between' : History}
+      → Same at event event' → Mirrors at between between' → Same at next next'
+      → model.Writes event
+      → model.AfterWrite (subresource at) event (alone at between) next → vulkan.AfterWrite at event' between' next'
+  after_write {event} {event' = event'} {between} {between'} same mirrors (accesses {meant} {told} it) writes sees =
+      λ flag flag' in_stages in_access.
+      let (stage, has_stage, _, stage_is) = it.stages flag in_stages in
+      let (bit, has_bit, small, bit_is) = it.access flag' in_access in
+      let known = sees stage bit has_stage has_bit in
+      let all = shown at same writes mirrors in
+      subst (λ f. vulkan.ShownTo at event' between' (vulkan.in_stage told.place f) flag') (sym stage_is)
+        (subst (vulkan.ShownTo at event' between' (vulkan.in_stage told.place (stage_bit stage))) (sym bit_is)
+          (elim (device_or_host meant.queue) [
+            | inl (on, is) ↦
+                subst (λ p. vulkan.ShownTo at event' between' (vulkan.in_stage p (stage_bit stage)) (access_bit bit))
+                  (sym (it.same_place ∙ ap place is ∙ place_of_queue on))
+                  (all.on_device on stage bit (it.on_device (λ host. not_host on (sym is ∙ host)) stage has_stage) small
+                    (subst (λ q. model.Visible (subresource at) event (alone at between) q stage bit) is known))
+            | inr is ↦
+                let only = it.host_stage is stage has_stage in
+                subst (λ s. vulkan.ShownTo at event' between' (vulkan.in_stage told.place (stage_bit s))
+                    (access_bit bit)) (sym only)
+                  (subst (λ p. vulkan.ShownTo at event' between' (vulkan.in_stage p HOST) (access_bit bit))
+                    (sym (it.same_place ∙ ap place is))
+                    (all.on_cpu bit small (it.host_access is bit has_bit)
+                      (subst (λ q. model.Visible (subresource at) event (alone at between) q 9 bit) is
+                        (subst (λ s. model.Visible (subresource at) event
+                            (alone at between) meant.queue s bit) only known))))
+          ]))
+  after_write same mirrors (transitions on is_queue it) writes extends_ =
+      let flushed = flushes at same writes in
+      extends at on same flushed mirrors (ordered at same flushed mirrors) is_queue it extends_
+
+  after_read : {event next : model.Event} {event' next' : Event} {between : model.History} {between' : History}
+      → Same at event event' → Mirrors at between between' → Same at next next'
+      → model.AfterRead (subresource at) event (alone at between) next → vulkan.AfterRead event' between' next'
+  after_read {event} {event' = event'} {between} {between'} same mirrors (accesses {meant} {told} it) follows =
+      λ flag in_stages.
+      let (stage, has_stage, _, stage_is) = it.stages flag in_stages in
+      let known = follows stage has_stage in
+      let all = ordered at same (waits at same) mirrors in
+      subst (λ f. vulkan.Ended event' between' (vulkan.orders told.place f)) (sym stage_is)
+        (elim (device_or_host meant.queue) [
+          | inl (on, is) ↦
+              subst (λ p. vulkan.Ended event' between' (vulkan.orders p (stage_bit stage)))
+                (sym (it.same_place ∙ ap place is ∙ place_of_queue on))
+                (all.on_device on stage (it.on_device (λ host. not_host on (sym is ∙ host)) stage has_stage)
+                  (subst (λ q. model.Follows (subresource at) event (alone at between)
+                      (model.orders q stage)) is known))
+          | inr is ↦
+              let only = it.host_stage is stage has_stage in
+              subst (λ s. vulkan.Ended event' between' (vulkan.orders told.place (stage_bit s))) (sym only)
+                (subst (λ p. vulkan.Ended event' between' (vulkan.orders p HOST)) (sym (it.same_place ∙ ap place is))
+                  (all.on_cpu (subst (λ q. model.Follows (subresource at) event (alone at between)
+                      (model.orders q 9)) is
+                    (subst (λ s. model.Follows (subresource at) event (alone at between)
+                        (model.orders meant.queue s)) only known))))
+        ])
+  after_read same mirrors (transitions on is_queue it) extends_ =
+      extends at on same (waits at same) mirrors (ordered at same (waits at same) mirrors) is_queue it extends_
+
+  pub hazard_free : {history : model.History} {told : History} → Mirrors at history told
+      → model.HazardFree (subresource at) (alone at history) → vulkan.HazardFree at told
+  hazard_free {history} mirrors free newer' between' older' second' first' next' event' is does_next does_event =
+      let next = find newer' second' (between' ++ (first' ∷ older')) next' mirrors is does_next in
+      let event = find between' first' older' event' next.rest_mirrors refl does_event in
+      let history_is : alone at history
+          ≡ alone at next.newer ++ (next.command ∷ (alone at event.newer ++ (event.command ∷ alone at event.rest))) =
+        ap (alone at) next.history_is
+          ∙ own_append (subresource at) next.newer (next.command ∷ next.rest)
+          ∙ ap (λ l. alone at next.newer ++ l) (own_keeps (subresource at) next.command next.event next.rest next.makes
+              ∙ ap (λ l. next.command ∷ l) (ap (alone at) event.history_is
+                ∙ own_append (subresource at) event.newer (event.command ∷ event.rest)
+                ∙ ap (λ l. alone at event.newer ++ l)
+                    (own_keeps (subresource at) event.command event.event event.rest event.makes))) in
+      let (write_first, read_first) = free (alone at next.newer) (alone at event.newer)
+          (alone at event.rest) next.command
+        event.command next.event event.event history_is next.makes event.makes in
+      ((λ writes. let written = writes_too event.same writes in
+         after_write event.same event.newer_mirrors next.same written (write_first written)),
+       (λ writes. after_read event.same event.newer_mirrors next.same (read_first (writes_too next.same writes))))

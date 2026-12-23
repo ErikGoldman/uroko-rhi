@@ -1,33 +1,34 @@
 -- What the planner's memory of one part says of the stream so far, and that each step keeps it true.
 
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], bit_and, cond, eqb, false, inl, inr, leb, not, refl, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌<◌, ◌^◌, ◌||◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌≤◌, ◌⊎◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, not, refl, true, ◌&&◌, ◌++◌, ◌<◌, ◌^◌, ◌||◌,
+    ◌≡◌, ◌≢◌, ◌∷◌, ◌≤◌, ◌⊎◌
 from Rattle.rhi.types use
     CopyDst, CopySrc, Copies, DepthRead, DepthWrite, Everything, HostRead, IndexRead, IndirectArgs, Present,
-    RenderTarget, ShaderRead, ShaderReadWrite, ShaderWrite, Shaders, Undefined, backend-WaitScope as WaitScope, backend-QueueKind as QueueKind, backend-Wait as Wait, command-Access as Access,
-    command-Barrier as Barrier, command-Use as Use
+    RenderTarget, ShaderRead, ShaderReadWrite, ShaderWrite, Shaders, Undefined, backend-WaitScope as WaitScope,
+    backend-QueueKind as QueueKind, backend-Wait as Wait, command-Access as Access, command-Barrier as Barrier,
+    command-Use as Use
 from Rattle.rhi_framegraph.specs.Lemmas.Meanings use
-    Includes, covers_reader, handover_reads, includes_itself, keeps_layout, not_host, not_presented, only_reads,
-    reader_reads, reads_if_meant, same_queue_is, supported_stages,
-    widened, widened_is, widened_supported, within_access, within_stages,
-    writes_itself
+    Includes, covers_reader, handover_reads, keeps_layout, not_host, not_presented, only_reads, reader_reads,
+    reads_if_meant, same_queue_is, supported_stages, widened, widened_is, widened_supported, within_access,
+    within_stages, writes_itself
 from Rattle.rhi_framegraph.specs.Lemmas.Quiet use
-    Quiet, access_elsewhere, accesses_append, accesses_quiet, buffer_barrier, onto_append, passes_by, quiet_append, signal_quiet,
-    submit_quiet, wait_quiet, waits_quiet
+    Idle, Quiet, access_elsewhere, accesses_append, accesses_quiet, buffer_barrier, idle_append, idles_by, onto_append,
+    passes_by, quiet_is_idle, signal_quiet, submit_quiet, wait_quiet, waits_quiet
 from Rattle.rhi_framegraph.specs.Parts use
-    Widens, awaited_at, can_host, covers as access_covers, gpu_writes, is_host_read, is_present, is_some, is_supported, is_waited_for_at,
-    part_after, reads, refuses, same_queue, source_of, timeline_of, value_on
+    Widens, awaited_at, can_host, covers as access_covers, gpu_writes, is_host_read, is_present, is_some, is_supported,
+    is_waited_for_at, part_after, reads, refuses, same_queue, source_of, timeline_of, value_on
 from Rattle.rhi_framegraph.specs.Resources use holds_everything, is_waited_for, wait_for
 from Rattle.rhi_framegraph.specs.Streams use
     Follows, NoneCovers, OnlyThese, WritesOnce, accesses_of, is_handover, onto, use_of, waits_of
 from Rattle.rhi_framegraph.types use
-    part-Part as Part, part-Place as Place, part-Source as Source, part-Step as Step, planner-Signalled as Signalled
+    part-Part as Part, part-Place as Place, part-Source as Source, planner-Signalled as Signalled
 from Rattle.rhi_model.specs.Lemmas.Masks use both, contains_has, contains_trans, meets_has, meets_if
 from Rattle.rhi_model.specs.Ordering use History
 from Rattle.rhi_model.specs.Planning use
     AllBelow, IsPartOf, OnlyReads, Phase, Safe, Use as Purpose, barrier_between, handed, hosted, keeps_contents, lent,
     offered, opened, ready, waited_for
-from Rattle.rhi_model.specs.State use READ_ACCESS, contains, covers, is_host, meets, same_layout
+from Rattle.rhi_model.specs.State use READ_ACCESS, contains, covers, same_layout
 use Rattle.rhi_model.types as model
 from Rattle.rhi_semantics.specs use is_image, queue, wait_stages
 from std.Path use Path, ap, subst, sym, ◌∙◌
@@ -35,14 +36,14 @@ from std.Path use Path, ap, subst, sym, ◌∙◌
 abbrev pub Kept : (image : Bool) → Part → Type 0
 Kept image part = image ≡ true → part.is_filled ≡ true → same_layout (use_of part.access).layout model.Undefined ≡ false
 
-all_stages : (scope : WaitScope) → holds_everything scope ≡ true → wait_stages scope ≡ 1023
+all_stages : (scope : WaitScope) → holds_everything scope ≡ true → wait_stages scope ≡ 511
 all_stages Everything _ = refl
 all_stages (Shaders _) never = absurd (grind only never)
 all_stages Copies never = absurd (grind only never)
 
 matches : (needed wait : Wait)
     → (eqb wait.timeline needed.timeline && (leb needed.value wait.value && holds_everything wait.scope)) ≡ true
-    → (wait.timeline ≡ needed.timeline) × (needed.value ≤ wait.value) × (wait_stages wait.scope ≡ 1023)
+    → (wait.timeline ≡ needed.timeline) × (needed.value ≤ wait.value) × (wait_stages wait.scope ≡ 511)
 matches needed wait is =
     let (timeline_, rest) = both {a = eqb wait.timeline needed.timeline} is in
     let (value_, scope_) = both {a = leb needed.value wait.value} rest in
@@ -86,7 +87,8 @@ follows_it part place access after source some =
     go (not (is_waited_for_at part.place place.queue) && access_covers part.access access) some
   where
     go : (b : Bool) → Path (Option Source) (cond b None
-          (Some (record { before = part.access; is_waited_for = is_waited_for_at part.place place.queue }))) (Some source)
+          (Some (record { before = part.access; is_waited_for = is_waited_for_at part.place place.queue })))
+              (Some source)
         → source ≡ record { before = part.access; is_waited_for = is_waited_for_at part.place place.queue }
     go true never = absurd (grind only never)
     go false is = grind only is
@@ -137,7 +139,8 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
         → Between waited part history
     placed : (place : Place) → part.place ≡ Some place → part.is_filled ≡ true → (use_of part.access).stages ≢ 0
         → Kept image part
-        → Safe at image (handed (queue place.queue) (use_of part.access) true (timeline_of place.queue) place.value) history
+        → Safe at image (handed (queue place.queue) (use_of part.access) true
+            (timeline_of place.queue) place.value) history
         → (mapped ≡ true → Shared waited part place history) → Between waited part history
     hosted_ : image ≡ false → (part.only_host ≡ false → is_host_read part.access ≡ true)
         → (use_of part.access).stages ≢ 0 → Safe at image (hosted part.only_host part.is_filled) history
@@ -174,18 +177,22 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
       → Safe at image (ready (queue on) (waited_for purpose.layout) defined) (onto (waits_of on waits) history)
   wait_reaches _ _ _ _ [] _ never _ = absurd (grind only never)
   wait_reaches on place purpose defined (wait ∷ rest) history is safe =
-      go (eqb wait.timeline (timeline_of place.queue) && (leb place.value wait.value && holds_everything wait.scope)) refl
+      go (eqb wait.timeline (timeline_of place.queue) &&
+          (leb place.value wait.value && holds_everything wait.scope)) refl
         (λ later. wait_reaches on place purpose defined rest
           (model.Wait (queue on) wait.timeline wait.value (wait_stages wait.scope) ∷ history) later
           (Safe.elsewhere _ (wait_quiet at (queue on) wait.timeline wait.value (wait_stages wait.scope)) safe))
     where
       go : (b : Bool)
-          → (eqb wait.timeline (timeline_of place.queue) && (leb place.value wait.value && holds_everything wait.scope)) ≡ b
+          → (eqb wait.timeline (timeline_of place.queue) &&
+              (leb place.value wait.value && holds_everything wait.scope)) ≡ b
           → (is_waited_for rest (wait_for place) ≡ true
             → Safe at image (ready (queue on) (waited_for purpose.layout) defined)
-                (onto (waits_of on rest) (model.Wait (queue on) wait.timeline wait.value (wait_stages wait.scope) ∷ history)))
+                (onto (waits_of on rest) (model.Wait (queue on) wait.timeline wait.value
+                    (wait_stages wait.scope) ∷ history)))
           → Safe at image (ready (queue on) (waited_for purpose.layout) defined)
-              (onto (waits_of on rest) (model.Wait (queue on) wait.timeline wait.value (wait_stages wait.scope) ∷ history))
+              (onto (waits_of on rest) (model.Wait (queue on) wait.timeline wait.value
+                  (wait_stages wait.scope) ∷ history))
       go false isn't again = again (grind only (is, isn't))
       go true it_is _ =
         let (timeline_, below, stages_) = matches (wait_for place) wait it_is in
@@ -194,7 +201,8 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
               (model.Wait (queue on) t wait.value (wait_stages wait.scope) ∷ history)) (sym timeline_)
             (subst (λ s. Safe at image (ready (queue on) (waited_for purpose.layout) defined)
                 (model.Wait (queue on) (timeline_of place.queue) wait.value s ∷ history)) (sym stages_)
-              (Safe.moves (queue on) wait.value (waited_for purpose.layout) (not_host on) (λ none. absurd (omega only none))
+              (Safe.moves (queue on) wait.value (waited_for purpose.layout) (not_host on) (λ none.
+                  absurd (omega only none))
                 below refl refl refl safe)))
 
   shared_stays : {waited : Signalled} {part : Part} {place : Place} (commands : List model.stream-Command)
@@ -221,7 +229,8 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
 
   -- The waits do for the part, if it was last used on another queue.
   abbrev pub Awaits : List Wait → Part → QueueKind → Type 0
-  Awaits waits part on = (place : Place) → awaited_at part.place on ≡ Some place → is_waited_for waits (wait_for place) ≡ true
+  Awaits waits part on = (place : Place) → awaited_at part.place on ≡ Some place
+      → is_waited_for waits (wait_for place) ≡ true
 
   pub begins : {waited : Signalled} {part : Part} (on : QueueKind) (waits : List Wait) (history : History)
       → is_present part.access ≡ false → Awaits waits part on → Between waited part history
@@ -272,7 +281,8 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
         (within_access part.access)
         (λ only _. never_writes part.only_host refl only) safe);
     waited_ = λ _. passes_by (waits_of on waits) _ (waits_quiet at on waits)
-      (Safe.submits (queue on) (waited_for (use_of part.access).layout) (not_host on) (λ none. absurd (omega only none)) refl
+      (Safe.submits (queue on) (waited_for (use_of part.access).layout) (not_host on) (λ none.
+          absurd (omega only none)) refl
         refl (λ _ used_. absurd (used_ refl)) safe);
     lent_ = λ _ only. passes_by (waits_of on waits) _ (waits_quiet at on waits)
       (Safe.elsewhere _ (submit_quiet at (queue on))
@@ -317,7 +327,8 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
       go : (b : Bool) → covers first.range at ≡ b
           → (Safe at image (ready (queue on) (use_of now) true) (model.Access first ∷ history)
             → (AlsoLent → Safe at image (lent true) (model.Access first ∷ history))
-            → Safe at image (ready (queue on) (use_of now) true) (onto (accesses_of rest) (model.Access first ∷ history))
+            → Safe at image (ready (queue on) (use_of now) true)
+                (onto (accesses_of rest) (model.Access first ∷ history))
               × (AlsoLent → Safe at image (lent true) (onto (accesses_of rest) (model.Access first ∷ history))))
           → Safe at image (ready (queue on) (use_of now) true) (onto (accesses_of rest) (model.Access first ∷ history))
             × (AlsoLent → Safe at image (lent true) (onto (accesses_of rest) (model.Access first ∷ history)))
@@ -326,9 +337,12 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
       go true inside again =
         let part = these inside in
         let mine : IsPartOf at image (queue on) (use_of now) first = record {
-          covered = part.covered; on_queue = part.on_queue; some_stage = part.some_stage; some_access = part.some_access;
-          in_stages = contains_trans (use_of now).stages (use_of used.access).stages first.stages includes.stages part.in_stages;
-          in_access = contains_trans (use_of now).access (use_of used.access).access first.access includes.access part.in_access;
+          covered = part.covered; on_queue = part.on_queue; some_stage = part.some_stage; some_access =
+              part.some_access;
+          in_stages = contains_trans (use_of now).stages
+              (use_of used.access).stages first.stages includes.stages part.in_stages;
+          in_access = contains_trans (use_of now).access
+              (use_of used.access).access first.access includes.access part.in_access;
           layout = part.layout ∙ ap (λ i. cond i (Some (use_of used.access).layout) None) image_is
             ∙ ap (λ l. cond image (Some l) None) includes.layout;
         } in
@@ -352,23 +366,28 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
       let (here, covered) = needs_nothing part place used.access after none in
       let (includes, no_write, no_handover, does_read) = covers_reader part.access used.access covered in
       let filled : part.is_filled ≡ true = is_filled part used.access accepted does_read in
-      let access_is : cond (is_some (source_of part (record { place = place; access = used.access; after = after }))) after
+      let access_is : cond
+          (is_some (source_of part (record { place = place; access = used.access; after = after }))) after
           part.access ≡ part.access = ap (λ o. cond (is_some o) after part.access) none in
       let only : OnlyReads (use_of part.access) =
         only_reads part.access (includes.same_writes ∙ no_write) (includes.same_handover ∙ no_handover) in
       let these : OnlyThese at place.queue used made = plain_reads made used no_write no_handover follows in
-      let (safe, also) = reads_all part.access used ((mapped ≡ true) × (part.only_host ≡ true)) made (onto commands history)
+      let (safe, also) = reads_all part.access used ((mapped ≡ true) × (part.only_host ≡ true)) made
+          (onto commands history)
         image_is includes only these
         (passes_by commands history quiet
-          (subst (λ b. Safe at image (ready (queue place.queue) (use_of part.access) b) history) filled (usable.same here)))
+          (subst (λ b. Safe at image (ready (queue place.queue) (use_of part.access) b) history) filled
+              (usable.same here)))
         (λ (mapped_, only_host). passes_by commands history quiet
           (subst (λ b. Safe at image (lent b) history) filled (usable.lent_ mapped_ only_host))) in
       record {
         at_place = refl;
         filled = refl;
-        kept = λ image_ _. ap (λ a. same_layout (use_of a).layout model.Undefined) access_is ∙ usable.kept image_ filled;
+        kept = λ image_ _. ap (λ a. same_layout (use_of a).layout model.Undefined) access_is
+            ∙ usable.kept image_ filled;
         state = inr (subst (λ a. (use_of a).stages ≢ 0) (sym access_is) (usable.some here),
-          subst (λ a. Safe at image (ready (queue place.queue) (use_of a) true) (onto (accesses_of made) (onto commands history)))
+          subst (λ a. Safe at image (ready (queue place.queue) (use_of a) true)
+              (onto (accesses_of made) (onto commands history)))
             (sym access_is) safe);
         lent_ = λ mapped_ only_host. also (mapped_, (both {a = part.only_host} only_host).0);
         handing = λ handing. absurd (host_writes part.access (ap is_host_read (sym access_is) ∙ handing) only);
@@ -381,7 +400,8 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
           (onto commands history)
   opens {part} {history} on after commands source source_is usable served =
       let (base, some) = go (is_waited_for_at part.place on) refl in
-      let from : Purpose = cond (is_waited_for_at part.place on) (waited_for (use_of part.access).layout) (use_of part.access) in
+      let from : Purpose = cond (is_waited_for_at part.place on) (waited_for (use_of part.access).layout)
+          (use_of part.access) in
       let same_source : source_use source
           ≡ cond (is_waited_for_at part.place on) (waited_for (use_of part.access).layout) (use_of part.access) =
         ap source_use source_is in
@@ -390,15 +410,19 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
         (passes_by served.before history served.before_quiet
           (subst (λ u. Safe at image (ready (queue on) u part.is_filled) history) (sym same_source) base)) in
       let still = passes_by served.rest _ served.rest_quiet way in
-      subst (λ l. Safe at image (opened (queue on) (use_of after) (keeps_contents image (use_of part.access) part.is_filled))
+      subst (λ l. Safe at image (opened (queue on) (use_of after)
+          (keeps_contents image (use_of part.access) part.is_filled))
           (onto l history)) (sym served.commands_are)
-        (subst (Safe at image (opened (queue on) (use_of after) (keeps_contents image (use_of part.access) part.is_filled)))
+        (subst (Safe at image (opened (queue on) (use_of after)
+            (keeps_contents image (use_of part.access) part.is_filled)))
           (sym (onto_append served.before
-            (model.Barrier (barrier_between image (queue on) served.over (source_use source) (use_of after)) ∷ served.rest)
+            (model.Barrier (barrier_between image (queue on) served.over (source_use source)
+                (use_of after)) ∷ served.rest)
             history))
           (subst (λ l. Safe at image (opened (queue on) (use_of after)
               (cond image (part.is_filled && not (same_layout l model.Undefined)) part.is_filled))
-              (onto served.rest (model.Barrier (barrier_between image (queue on) served.over (source_use source) (use_of after))
+              (onto served.rest
+                  (model.Barrier (barrier_between image (queue on) served.over (source_use source) (use_of after))
                 ∷ onto served.before history)))
             (ap (λ u. u.layout) same_source ∙ same (is_waited_for_at part.place on)) still))
     where
@@ -409,24 +433,27 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
       go false here = (usable.same here, usable.some here)
       go true elsewhere_ = (usable.waited_ elsewhere_, λ none. absurd (omega only none))
       same : (waited : Bool)
-          → (cond waited (waited_for (use_of part.access).layout) (use_of part.access)).layout ≡ (use_of part.access).layout
+          → (cond waited (waited_for (use_of part.access).layout) (use_of part.access)).layout ≡
+              (use_of part.access).layout
       same false = refl
       same true = refl
 
   -- A buffer's barrier doesn't disturb whoever reads what the CPU wrote.
-  served_quiet : {on : QueueKind} {source : Source} {after : Access} (commands : List model.stream-Command)
-      → image ≡ false → Served on source after commands → Quiet at commands
-  served_quiet {on} {source} {after} commands buffer served = subst (Quiet at) (sym served.commands_are)
-      (quiet_append at served.before _ served.before_quiet
+  served_idle : {on : QueueKind} {source : Source} {after : Access} (commands : List model.stream-Command)
+      → image ≡ false → Served on source after commands → Idle at commands
+  served_idle {on} {source} {after} commands buffer served = subst (Idle at) (sym served.commands_are)
+      (idle_append at served.before _ (quiet_is_idle at served.before served.before_quiet)
         (buffer_barrier at (barrier_between image (queue on) served.over (source_use source) (use_of after))
-          (ap (λ b. cond b (Some (record { from = (source_use source).layout; to = (use_of after).layout })) None) buffer),
-         served.rest_quiet))
+          (ap (λ b. cond b
+              (Some (record { from = (source_use source).layout; to = (use_of after).layout })) None) buffer),
+         quiet_is_idle at served.rest served.rest_quiet))
 
   keeps_all : {on : QueueKind} {part : Part} {history : History} → Usable on part history → part.is_filled ≡ true
       → keeps_contents image (use_of part.access) part.is_filled ≡ true
   keeps_all {part = part} usable filled = go image refl
     where
-      go : (b : Bool) → image ≡ b → cond b (part.is_filled && not (same_layout (use_of part.access).layout model.Undefined))
+      go : (b : Bool) → image ≡ b
+          → cond b (part.is_filled && not (same_layout (use_of part.access).layout model.Undefined))
           part.is_filled ≡ true
       go false _ = filled
       go true is = grind only (filled, usable.kept is filled)
@@ -457,10 +484,12 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
       subst (λ l. Safe at image (ready (queue on) (use_of after) true) (onto l history))
         (sym (ap accesses_of once.made_is ∙ accesses_append once.before (once.write ∷ once.after)))
         (subst (Safe at image (ready (queue on) (use_of after) true))
-          (sym (onto_append (accesses_of once.before) (model.Access once.write ∷ accesses_of once.after) history)) after_write)
+          (sym (onto_append (accesses_of once.before)
+              (model.Access once.write ∷ accesses_of once.after) history)) after_write)
 
   busy_after : {part : Part} (place : Place) (access after : Access) (history : History)
-      → cond (is_some (source_of part (record { place = place; access = access; after = after }))) after part.access ≡ after
+      → cond (is_some
+          (source_of part (record { place = place; access = access; after = after }))) after part.access ≡ after
       → same_layout (use_of after).layout model.Undefined ≡ false
       → ((is_present after ≡ true) × (phase : Phase) × Safe at image phase history)
         ⊎ (((use_of after).stages ≢ 0) × Safe at image (ready (queue place.queue) (use_of after) true) history)
@@ -472,7 +501,8 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
     filled = refl;
     kept = λ _ _. ap (λ a. same_layout (use_of a).layout model.Undefined) step_is ∙ kept_;
     state = subst (λ a. ((is_present a ≡ true) × (phase : Phase) × Safe at image phase history)
-        ⊎ (((use_of a).stages ≢ 0) × Safe at image (ready (queue place.queue) (use_of a) true) history)) (sym step_is) state_;
+        ⊎ (((use_of a).stages ≢ 0) × Safe at image (ready (queue place.queue) (use_of a) true) history))
+            (sym step_is) state_;
     lent_ = lent_;
     handing = λ handing. subst (λ a. Safe at image (opened (queue place.queue) (use_of a) true) history) (sym step_is)
       (handing_ (ap is_host_read (sym step_is) ∙ handing));
@@ -490,7 +520,8 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
   moved {part} {history} place used after commands made image_is buffer supported widens accepted usable source some_
       served follows =
       let source_is = follows_it part place used.access after source some_ in
-      let step_is : cond (is_some (source_of part (record { place = place; access = used.access; after = after }))) after
+      let step_is : cond
+          (is_some (source_of part (record { place = place; access = used.access; after = after }))) after
           part.access ≡ after = ap (λ o. cond (is_some o) after part.access) some_ in
       let opened_ = opens {part = part} place.queue after commands source source_is usable served in
       let after_supported = widened_supported place.queue image mapped used.access after widens supported in
@@ -500,9 +531,12 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
         λ does. keeps_all usable (is_filled part used.access accepted does) in
       let kept_ : same_layout (use_of after).layout model.Undefined ≡ false =
         keeps_layout place.queue image mapped after after_supported in
-      let lent_on : mapped ≡ true → part.only_host ≡ true → Safe at image (lent part.is_filled) (onto commands history) =
-        λ mapped_ only. passes_by commands history (served_quiet commands (buffer mapped_) served) (usable.lent_ mapped_ only) in
-      let finish = busy_after {part = part} place used.access after (onto (accesses_of made) (onto commands history)) step_is
+      let lent_on : mapped ≡ true → part.only_host ≡ true
+          → Safe at image (lent part.is_filled) (onto commands history) =
+        λ mapped_ only. idles_by commands history (served_idle commands (buffer mapped_) served)
+            (usable.lent_ mapped_ only) in
+      let finish = busy_after {part = part} place used.access after
+          (onto (accesses_of made) (onto commands history)) step_is
         kept_ in
       by_kind (gpu_writes used.access) (is_handover used.access) refl refl
         (λ does.
@@ -518,14 +552,17 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
         (λ no_write no_handover.
           let these = plain_reads made used no_write no_handover follows in
           let after_hands : is_handover after ≡ false = includes.same_handover ∙ no_handover in
-          let some = supported_stages place.queue image mapped after after_supported (not_presented after after_hands) in
+          let some = supported_stages place.queue image mapped after after_supported
+              (not_presented after after_hands) in
           let does = reader_reads used.access no_write no_handover in
           let filled = is_filled part used.access accepted does in
-          let (safe, also) = reads_all after used ((mapped ≡ true) × (part.only_host ≡ true)) made (onto commands history)
+          let (safe, also) = reads_all after used ((mapped ≡ true) × (part.only_host ≡ true)) made
+              (onto commands history)
             image_is includes (only_reads after (includes.same_writes ∙ no_write) after_hands) these
             (Safe.settles some (subst (λ b. Safe at image (opened (queue place.queue) (use_of after) b)
               (onto commands history)) (filled_if_read does) opened_))
-            (λ (mapped_, only). subst (λ b. Safe at image (lent b) (onto commands history)) filled (lent_on mapped_ only)) in
+            (λ (mapped_, only). subst (λ b. Safe at image (lent b) (onto commands history)) filled
+                (lent_on mapped_ only)) in
           finish (inr (some, safe)) (λ mapped_ only. also (mapped_, (both {a = part.only_host} only).0))
             (λ handing. absurd (grind only (after_hands, hands_over after handing))))
         (λ no_write does_hand.
@@ -533,7 +570,8 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
           let filled = is_filled part used.access accepted does in
           let none = subst (λ b. cond b (NoneCovers at made) (OnlyThese at place.queue used made)) does_hand
             (subst (λ b. cond b (WritesOnce at place.queue used made)
-              (cond (is_handover used.access) (NoneCovers at made) (OnlyThese at place.queue used made))) no_write follows) in
+              (cond (is_handover used.access) (NoneCovers at made)
+                  (OnlyThese at place.queue used made))) no_write follows) in
           let quiet = accesses_quiet at made none in
           let still = passes_by (accesses_of made) (onto commands history) quiet
             (subst (λ b. Safe at image (opened (queue place.queue) (use_of after) b) (onto commands history))
@@ -553,7 +591,8 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
       → is_image used.resource ≡ image → (mapped ≡ true → image ≡ false)
       → is_supported place.queue image mapped used.access ≡ true → Widens place.queue used.access after
       → refuses part used.access ≡ false → Usable place.queue part history
-      → Serves place.queue (source_of part (record { place = place; access = used.access; after = after })) after commands
+      → Serves place.queue
+          (source_of part (record { place = place; access = used.access; after = after })) after commands
       → Follows at place.queue used made
       → Busy place (part_after part (record { place = place; access = used.access; after = after }))
           (onto (accesses_of made) (onto commands history))
@@ -567,7 +606,8 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
               (onto (accesses_of made) (onto commands history))
       go None none quiet = unmoved place used after commands made image_is accepted usable none quiet follows
       go (Some source) some_ served =
-        moved place used after commands made image_is buffer supported widens accepted usable source some_ served follows
+        moved place used after commands made image_is buffer supported widens accepted usable source some_ served
+            follows
 
   -- ---- A submission ends
 

@@ -65,7 +65,8 @@ pub fn meaning(use_as: Access) -> Meaning
         // after the image's transition.
         Access::Present => Meaning { stages: stage::COLOR_OUTPUT, access: 0, layout: Layout::Present },
         // The CPU may also overwrite it.
-        Access::HostRead => Meaning { stages: stage::HOST, access: access::HOST, layout: Layout::General },
+        // On a queue, only the stages of its own can lead on to a later barrier, so the host's alone would lead nowhere.
+        Access::HostRead => Meaning { stages: stage::ALL, access: access::HOST, layout: Layout::General },
     }
 }
 
@@ -99,7 +100,7 @@ pub fn wait_stages(scope: WaitScope) -> u32
     ensures { result ≡ specs.wait_stages scope }
 {
     match scope {
-        WaitScope::Everything => stage::ALL,
+        WaitScope::Everything => stage::DEVICE,
         WaitScope::Shaders(stages) => shader_stages(stages),
         WaitScope::Copies => stage::COPY,
     }
@@ -150,7 +151,7 @@ fn source(before: Access, is_waited_for: bool) -> Meaning
     ensures { result ≡ specs.source before is_waited_for }
 {
     let before = meaning(before);
-    if is_waited_for { Meaning { stages: stage::ALL, access: 0, layout: before.layout } } else { before }
+    if is_waited_for { Meaning { stages: stage::DEVICE, access: 0, layout: before.layout } } else { before }
 }
 
 pub fn barrier(queue: Queue, barrier: rhi::command::Barrier) -> rhi_model::Barrier

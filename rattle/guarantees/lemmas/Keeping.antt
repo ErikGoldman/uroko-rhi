@@ -1,0 +1,35 @@
+-- That commands of the model and of Vulkan, run one after the other, keep a relation between the two histories.
+
+from RattleGenerated.Prelude use List, [], refl, ◌++◌, ◌≡◌, ◌∷◌
+from Rattle.guarantees.specs.Frames use onto
+from Rattle.rhi_framegraph.specs.Lemmas.Quiet use onto_append
+use Rattle.rhi_framegraph.specs.Streams as streams
+use Rattle.rhi_model.specs.Ordering as model
+use Rattle.rhi_model.types as rhi
+from Rattle.vulkan_model.specs use History
+use Rattle.vulkan_model.specs as vulkan
+from std.Path use subst, sym
+
+native_append : (one other : List vulkan.Command) (told : History)
+    → onto (one ++ other) told ≡ onto other (onto one told)
+native_append [] _ _ = refl
+native_append (first ∷ rest) other told = native_append rest other (first ∷ told)
+
+pub record Keeps (Related : model.History → History → Type 0) (meant : List rhi.stream-Command)
+    (did : List vulkan.Command)
+    : Type 0 where
+  pub after : (history : model.History) (told : History) → Related history told
+      → Related (streams.onto meant history) (onto did told)
+
+pub nothing_kept : {Related : model.History → History → Type 0} → Keeps Related [] []
+nothing_kept = record { after = λ _ _ related. related }
+
+pub then_ : {Related : model.History → History
+    → Type 0} {one other : List rhi.stream-Command} {did later : List vulkan.Command}
+    → Keeps Related one did → Keeps Related other later → Keeps Related (one ++ other) (did ++ later)
+then_ {Related} {one} {other} {did} {later} first second = record {
+  after = λ history told related. subst (λ h. Related h (onto (did ++ later) told))
+      (sym (onto_append one other history))
+    (subst (Related (streams.onto other (streams.onto one history))) (sym (native_append did later told))
+      (second.after _ _ (first.after history told related)));
+}

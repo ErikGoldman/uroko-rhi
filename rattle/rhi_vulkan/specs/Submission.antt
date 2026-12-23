@@ -1,9 +1,10 @@
 -- What `vkQueueSubmit2` is told of a submission.
 
-from RattleGenerated.Prelude use List, ℕ, ◌++◌, ◌≡◌
+from RattleGenerated.Prelude use ℕ, ◌++◌, ◌≡◌
 from Rattle.rhi.types use backend-Signal as Signal, backend-Submission as Submission, backend-Wait as Wait
 from Rattle.rhi_semantics.specs use wait_stages
-from Rattle.rhi_vulkan.specs.Lowering use semaphore_stages
+use Rattle.rhi_vulkan.specs.Lowering as vulkan
+from Rattle.rhi_model.specs.State use DEVICE_STAGES
 from Rattle.rhi_vulkan.types use
     list-VulkanList as VulkanList, shim-SemaphorePoint as SemaphorePoint,
     submission-NativeSubmission as NativeSubmission
@@ -17,16 +18,19 @@ pub record Point : Type 0 where
 abbrev pub point_told : SemaphorePoint → Point
 point_told it = record { slot = it.semaphore.slot; value = it.value; stages = it.stages }
 
+abbrev pub everywhere : ℕ
+everywhere = vulkan.stages DEVICE_STAGES
+
 abbrev pub wait_wanted : Wait → Point
 wait_wanted it =
-    record { slot = it.timeline; value = it.value; stages = semaphore_stages (wait_stages it.scope) }
+    record { slot = it.timeline; value = it.value; stages = vulkan.stages (wait_stages it.scope) }
 
 abbrev pub signal_wanted : Signal → Point
-signal_wanted it = record { slot = it.timeline; value = it.value; stages = semaphore_stages 1023 }
+signal_wanted it = record { slot = it.timeline; value = it.value; stages = everywhere }
 
 -- A surface's texture has binary semaphores, which have no value.
 abbrev pub everything : (slot : ℕ) → Point
-everything slot = record { slot = slot; value = 0; stages = semaphore_stages 1023 }
+everything slot = record { slot = slot; value = 0; stages = everywhere }
 
 abbrev pub handle_of : VulkanList → ℕ
 handle_of it = it.commands.handle

@@ -1,0 +1,396 @@
+-- Whatever the model orders after an event, Vulkan does.
+
+from RattleGenerated.Prelude use List, [], inl, inr, refl, ℕ, ◌++◌, ◌<◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.guarantees.specs.Lemmas.Mirrors use
+    Meant, Mirrors, Same, Told, access, accesses, alone, barrier, both, dropped, host_wait, idle, kept, not_made,
+    of_another, place, place_of_queue, signal, silent, start, submit, transitions, undropped, unkept, wait
+from Rattle.guarantees.specs.Lemmas.Names use Names, all_names, host_bit, only_bit, written_access
+from Rattle.guarantees.specs.Passes use subresource
+from Rattle.rhi.types use AsyncCompute, Graphics, Transfer, backend-QueueKind as QueueKind
+from Rattle.rhi_model.specs.Ordering use Follows, orders, signals
+use Rattle.rhi_model.specs.Ordering as model
+use Rattle.rhi_model.types as rhi
+from Rattle.rhi_semantics.specs use queue
+from Rattle.rhi_vulkan.specs use queue_index, stage_bit
+from Rattle.vulkan_model.specs use Any, Dependency, HOST, Has, InStages, Memory, WRITES, on_host, on_queue
+use Rattle.vulkan_model.specs as vulkan
+from native.Bits use test_bit
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Small facts
+
+pub not_host : (on : QueueKind) → queue on ≢ rhi.Host
+not_host Graphics never = absurd (grind only never)
+not_host AsyncCompute never = absurd (grind only never)
+not_host Transfer never = absurd (grind only never)
+
+pub any_there : {P : Dependency → Type 0} (before : List Dependency) (it : Dependency) (after all : List Dependency)
+    → all ≡ before ++ (it ∷ after) → P it → Any P all
+any_there {P} before it after all is here = subst (Any P) (sym is) (go before)
+  where
+    go : (before : List Dependency) → Any P (before ++ (it ∷ after))
+    go [] = inl here
+    go (_ ∷ rest) = inr (go rest)
+
+-- A stage that isn't the host's stays so.
+pub other_stage : {mask flags : ℕ} → Names mask flags → (stage : ℕ) → model.Has mask stage → stage ≢ 9
+    → stage_bit stage ≢ HOST
+other_stage names stage has other is = other (host_bit stage (names.bounded stage has) is)
+
+pub of_every_command : (stage : ℕ) → stage ≢ HOST → InStages 0x10000 stage
+unfolding test_bit
+of_every_command stage other = inr (refl, other)
+
+all_have_first : model.Has 1023 0
+unfolding test_bit
+all_have_first = refl
+
+-- Nothing that a queue runs is in the host's stage.
+pub never_host : (told : vulkan.Event) (Begins : vulkan.Beginning) (history : vulkan.History) (on stage : ℕ)
+    → vulkan.Follows told Begins history (vulkan.orders (on_queue on) stage) → stage ≢ HOST
+never_host (vulkan.accesses _) _ [] _ _ (_, never, _) = absurd (grind only never)
+never_host (vulkan.transitions _ _) _ [] _ _ (_, _, other) = other
+never_host told Begins (_ ∷ before) on stage (inl earlier) = never_host told Begins before on stage earlier
+never_host _ _ (vulkan.makes _ ∷ _) _ _ (inr never) = absurd never
+never_host _ _ (vulkan.pipeline_barrier _ _ ∷ _) _ _ (inr (_, other, _)) = other
+never_host _ _ (vulkan.submit _ ∷ _) _ _ (inr (_, other, _)) = other
+never_host _ _ (vulkan.signal _ _ _ _ ∷ _) _ _ (inr never) = absurd never
+never_host _ _ (vulkan.wait _ _ _ _ ∷ _) _ _ (inr (_, other, _, _)) = other
+never_host _ _ (vulkan.host_wait _ _ ∷ _) _ _ (inr (never, _, _)) = absurd (grind only never)
+
+mod _ (at : Memory) where
+  -- ---- The host's stage
+
+  -- Whatever leads on from the host's stage of a queue leads on from another too.
+  pub leads_on : {event : model.Event} {told : vulkan.Event} {history : model.History} {history' : vulkan.History}
+      → Same at event told → Mirrors at history history' → (on : QueueKind)
+      → Follows (subresource at) event (alone at history) (orders (queue on) 9)
+          → Follows (subresource at) event (alone at history) (orders (queue on) 0)
+  leads_on (accesses _) start on (_, is_host, _) = absurd (not_host on is_host)
+  leads_on (transitions _ _ it) start on (is, has) = (is, it.destination.leads has)
+  leads_on same (silent (not_made _) rest) on (inl before) = inl (leads_on same rest on before)
+  leads_on same (silent (not_made _) rest) on (inr never) = absurd never
+  leads_on {event} same (silent {history} (of_another it none) rest) on known =
+      undropped at (λ h. Follows (subresource at) event h (orders (queue on) 0)) it history none
+        (leads_on same rest on
+            (dropped at (λ h. Follows (subresource at) event h (orders (queue on) 9)) it history none known))
+  leads_on same (idle _ rest) on known = leads_on same rest on known
+  leads_on same (both (access _) rest) on (inl before) = inl (leads_on same rest on before)
+  leads_on same (both (access _) rest) on (inr never) = absurd never
+  leads_on {event} same (both {history} (barrier {meant} by is_queue here among) rest) on known =
+      unkept at (λ h. Follows (subresource at) event h (orders (queue on) 0)) meant history here
+        (elim (kept at (λ h. Follows (subresource at) event h (orders (queue on) 9)) meant history here known) [
+          | inl before ↦ inl (leads_on same rest on before)
+          | inr (is, has, extends) ↦ inr (is, among.told.destination.leads has, extends)
+        ])
+  leads_on same (both (submit _) rest) on (inl before) = inl (leads_on same rest on before)
+  leads_on same (both (submit _) rest) on (inr (is, _, before)) = inr (is, all_have_first, before)
+  leads_on same (both (signal _ _ _) rest) on (inl before) = inl (leads_on same rest on before)
+  leads_on same (both (signal _ _ _) rest) on (inr never) = absurd never
+  leads_on same (both (wait _ _ _ _ _) rest) on (inl before) = inl (leads_on same rest on before)
+  leads_on same (both (wait _ _ _ _ no_host) rest) on (inr (_, has, _)) = absurd (no_host 9 has refl)
+  leads_on same (both (host_wait _ _) rest) on (inl before) = inl (leads_on same rest on before)
+  leads_on same (both (host_wait _ _) rest) on (inr (is, _, _)) = absurd (not_host on is)
+
+  -- A chain that a mask links, it links in a stage that the queue runs.
+  pub linked : {event : model.Event} {told : vulkan.Event} {history : model.History} {history' : vulkan.History}
+      {mask flags : ℕ} → Same at event told → Mirrors at history history' → (on : QueueKind) → Names mask flags
+      → (stage : ℕ) → Follows (subresource at) event (alone at history) (orders (queue on) stage) → model.Has mask stage
+      → (real : ℕ) × (real ≢ 9) × Follows (subresource at) event (alone at history) (orders (queue on) real)
+          × model.Has mask real
+  linked {event} {history = history} {mask = mask} same mirrors on names stage known has = elim (same_or_not stage 9) [
+    | inr other ↦ (stage, other, known, has)
+    | inl host ↦ (0, (λ never. absurd (omega only never)),
+        leads_on same mirrors on
+          (subst (λ s. Follows (subresource at) event (alone at history) (orders (queue on) s)) host known),
+        names.leads (subst (model.Has mask) host has))
+  ]
+
+  -- The CPU has only the one stage.
+  pub host_only : {event : model.Event} {told : vulkan.Event} {history : model.History} {history' : vulkan.History}
+      → Same at event told → Mirrors at history history' → (stage : ℕ)
+      → Follows (subresource at) event (alone at history) (orders rhi.Host stage) → stage ≡ 9
+  host_only (accesses _) start stage (_, _, has) = only_bit 9 stage has
+  host_only (transitions on is_queue _) start stage (is, _) = absurd (not_host on (sym is_queue ∙ sym is))
+  host_only same (silent (not_made _) rest) stage (inl before) = host_only same rest stage before
+  host_only same (silent (not_made _) rest) stage (inr never) = absurd never
+  host_only {event} same (silent {history} (of_another it none) rest) stage known =
+      host_only same rest stage
+          (dropped at (λ h. Follows (subresource at) event h (orders rhi.Host stage)) it history none known)
+  host_only same (idle _ rest) stage known = host_only same rest stage known
+  host_only same (both (access _) rest) stage (inl before) = host_only same rest stage before
+  host_only same (both (access _) rest) stage (inr never) = absurd never
+  host_only {event} same (both {history} (barrier {meant} on is_queue here _) rest) stage known =
+      elim (kept at (λ h. Follows (subresource at) event h (orders rhi.Host stage)) meant history here known) [
+        | inl before ↦ host_only same rest stage before
+        | inr (is, _, _) ↦ absurd (not_host on (sym is_queue ∙ sym is))
+      ]
+  host_only same (both (submit _) rest) stage (inl before) = host_only same rest stage before
+  host_only same (both (submit on) rest) stage (inr (is, _, _)) = absurd (not_host on (sym is))
+  host_only same (both (signal _ _ _) rest) stage (inl before) = host_only same rest stage before
+  host_only same (both (signal _ _ _) rest) stage (inr never) = absurd never
+  host_only same (both (wait _ _ _ _ _) rest) stage (inl before) = host_only same rest stage before
+  host_only same (both (wait on _ _ _ _) rest) stage (inr (is, _, _)) = absurd (not_host on (sym is))
+  host_only same (both (host_wait _ _) rest) stage (inl before) = host_only same rest stage before
+  host_only same (both (host_wait _ _) rest) stage (inr (_, has, _)) = only_bit 9 stage has
+
+  -- The CPU's own accesses are in order from the start.
+  pub host_first : {event : model.Event} {told : vulkan.Event} → Same at event told → model.queue_of event ≡ rhi.Host
+      → (Begins : vulkan.Beginning) (history' : vulkan.History)
+          → vulkan.Follows told Begins history' (vulkan.orders on_host HOST)
+  host_first (accesses {meant} it) by_host _ [] = (it.same_place ∙ ap place by_host, refl, refl)
+  host_first (transitions on is_queue _) by_host _ [] = absurd (not_host on (sym is_queue ∙ by_host))
+  host_first same by_host Begins (_ ∷ rest) = inl (host_first same by_host Begins rest)
+
+  -- ---- Dependencies
+
+  pub same_place_as : {queue_ : rhi.stream-Queue} (on : QueueKind) → queue_ ≡ queue on
+      → place queue_ ≡ on_queue (queue_index on)
+  same_place_as on is = ap place is ∙ place_of_queue on
+
+  device_stage : {meant : rhi.stream-Access} {told : vulkan.Access} (on : QueueKind) → Meant at meant told
+      → meant.queue ≡ queue on → (flag : ℕ) → Has told.stages flag
+      → (stage : ℕ) × model.Has meant.stages stage × (stage ≢ 9) × (stage < 10) × (flag ≡ stage_bit stage)
+  device_stage on it is flag has =
+      let (stage, in_mask, small, flag_is) = it.stages flag has in
+      (stage, in_mask, it.on_device (λ host. not_host on (sym is ∙ host)) stage in_mask, small, flag_is)
+
+  pub first_scope : {event : model.Event} {told : vulkan.Event} {it : rhi.stream-Barrier} {dependency : Dependency}
+      (on : QueueKind) → Same at event told → it.queue ≡ queue on → Told at it dependency
+          → model.InFirstScope (subresource at) event it
+      → vulkan.InFirstScope told (queue_index on) dependency.source_stages
+  first_scope {dependency = dependency} on (accesses {meant} {told} same) is_queue it (by, _, inside, _) =
+      (same.same_place ∙ same_place_as on (by ∙ is_queue), same.some_stage,
+        λ flag has.
+          let (stage, in_mask, _, flag_is) = same.stages flag has in
+          subst (InStages dependency.source_stages) (sym flag_is) (it.source.named stage (inside stage in_mask)))
+  first_scope _ (transitions _ _ _) _ _ never = absurd never
+
+  -- The events that a signal comes after are in the scope of Vulkan's.
+  pub signal_scope : {event : model.Event} {told : vulkan.Event} (on : QueueKind) → Same at event told
+      → model.queue_of event ≡ queue on → vulkan.InSignalScope told (queue_index on) 0x10000
+  unfolding test_bit
+  signal_scope on (accesses same) by = (same.same_place ∙ same_place_as on by, same.some_stage,
+      λ flag has.
+        let (stage, _, other, small, flag_is) = device_stage on same by flag has in
+        subst (InStages 0x10000) (sym flag_is) (of_every_command (stage_bit stage) (λ is.
+            other (host_bit stage small is))))
+  signal_scope on (transitions by_queue is_queue _) by = (one_queue by_queue on (sym is_queue ∙ by), refl)
+    where
+      one_queue : (one other : QueueKind) → queue one ≡ queue other → queue_index one ≡ queue_index other
+      one_queue Graphics Graphics _ = refl
+      one_queue AsyncCompute AsyncCompute _ = refl
+      one_queue Transfer Transfer _ = refl
+      one_queue one other is = grind (is)
+
+  -- ---- All of the model's order is Vulkan's
+
+  -- A barrier that extends the model's chain by itself begins one of Vulkan's.
+  pub record Begun (event : model.Event) (Begins : vulkan.Beginning) : Type 0 where
+    pub begins : {it : rhi.stream-Barrier} {dependency : Dependency} (on : QueueKind) → it.queue ≡ queue on
+        → Told at it dependency → model.InFirstScope (subresource at) event it → Begins (queue_index on) dependency
+
+  pub waits : {event : model.Event} {told : vulkan.Event} → Same at event told → Begun event (vulkan.WaitsFor told)
+  waits same = record { begins = λ on is_queue it scope. first_scope on same is_queue it scope }
+
+  -- What the model says of a write includes that it was flushed.
+  pub flushes : {event : model.Event} {told : vulkan.Event} → Same at event told → model.Writes event
+      → Begun event (vulkan.Flushes at told)
+  flushes (accesses same) (written, in_written, writes) = record {
+    begins = λ {it = meant} {dependency} on is_queue it (by, some, inside, flushed).
+      (it.covered ∙ (flushed written in_written writes).0,
+        first_scope on (accesses same) is_queue it (by, some, inside, flushed),
+        λ flag has is_write.
+          let (bit, in_access, small, flag_is) = same.access flag has in
+          let writes_too : model.Has 3968 bit = written_access bit small (subst (Has WRITES) flag_is is_write) in
+          subst (Has dependency.source_access) (sym flag_is)
+            (it.source_access.named bit small (flushed bit in_access writes_too).1));
+  }
+  flushes (transitions _ _ _) _ = record { begins = λ _ _ _ never. absurd never }
+
+  pub record Ordered (event : model.Event) (told : vulkan.Event) (Begins : vulkan.Beginning) (history : model.History)
+      (history' : vulkan.History) : Type 0 where
+    pub on_device : (on : QueueKind) (stage : ℕ) → stage ≢ 9
+        → Follows (subresource at) event (alone at history) (orders (queue on) stage)
+        → vulkan.Follows told Begins history' (vulkan.orders (on_queue (queue_index on)) (stage_bit stage))
+    pub on_cpu : Follows (subresource at) event (alone at history) (orders rhi.Host 9)
+        → vulkan.Follows told Begins history' (vulkan.orders on_host HOST)
+    pub once : (timeline value : ℕ) → Follows (subresource at) event (alone at history) (signals timeline value)
+        → vulkan.Follows told Begins history' (vulkan.signals timeline value)
+
+  pub extends : {event : model.Event} {told : vulkan.Event} {history : model.History} {history' : vulkan.History}
+      {it : rhi.stream-Barrier} {dependency : Dependency} {Begins : vulkan.Beginning} (on : QueueKind)
+      → Same at event told → Begun event Begins
+      → Mirrors at history history' → Ordered event told Begins history history' → it.queue ≡ queue on
+          → Told at it dependency
+      → model.Extends (subresource at) event (Follows (subresource at) event (alone at history)) it
+      → vulkan.Extends told Begins (vulkan.Follows told Begins history') (queue_index on) dependency
+  extends on _ begun _ _ is_queue it (inl scope) = inl (begun.begins on is_queue it scope)
+  extends {event} {history = history} on same _ mirrors ordered is_queue it (inr (stage, known, has)) =
+      let (real, other, known', has') = linked same mirrors on it.source stage
+        (subst (λ q. Follows (subresource at) event (alone at history) (orders q stage)) is_queue known) has in
+      inr (stage_bit real, ordered.on_device on real other known', it.source.named real has')
+
+  pub before_signal : {event : model.Event} {told : vulkan.Event} {history : model.History} {history' : vulkan.History}
+      {Begins : vulkan.Beginning} (on : QueueKind) → Same at event told → Mirrors at history history'
+          → Ordered event told Begins history history'
+      → model.BeforeSignal (subresource at) event (Follows (subresource at) event (alone at history)) (queue on)
+      → vulkan.InSignalScope told (queue_index on) 0x10000
+        ⊎ vulkan.Chains told Begins (vulkan.Follows told Begins history') (queue_index on) 0x10000
+  before_signal on same _ _ (inl by) = inl (signal_scope on same by)
+  before_signal {event} {told} {history} {history'} {Begins} on same mirrors ordered (inr (stage, known)) = inr
+      (elim (same_or_not stage 9) [
+        | inr other ↦ chained stage other known
+        | inl host ↦ chained 0 (λ never. absurd (omega only never))
+            (leads_on same mirrors on (subst (λ s.
+                Follows (subresource at) event (alone at history) (orders (queue on) s)) host known))
+      ])
+    where
+      chained : (real : ℕ) → real ≢ 9 → Follows (subresource at) event (alone at history) (orders (queue on) real)
+          → vulkan.Chains told Begins (vulkan.Follows told Begins history') (queue_index on) 0x10000
+      chained real other known' =
+        let runs = ordered.on_device on real other known' in
+        (stage_bit real, runs, of_every_command (stage_bit real)
+            (never_host told Begins history' (queue_index on) (stage_bit real) runs))
+
+  pub ordered : {event : model.Event} {told : vulkan.Event} {history : model.History} {history' : vulkan.History}
+      {Begins : vulkan.Beginning} → Same at event told → Begun event Begins → Mirrors at history history'
+      → Ordered event told Begins history history'
+  ordered (accesses it) _ start = record {
+    on_device = λ on _ _ (_, is, _). absurd (not_host on is);
+    on_cpu = λ (by_host, _, _). (it.same_place ∙ ap place by_host, refl, refl);
+    once = λ _ _ never. absurd never;
+  }
+  ordered (transitions on is_queue it) _ start = record {
+    on_device = λ to stage other (is, has).
+      (sym (place_of_queue to) ∙ same_place_as' (is ∙ is_queue), it.destination.named stage has,
+        other_stage it.destination stage has other);
+    on_cpu = λ (is, _). absurd (not_host on (sym is_queue ∙ sym is));
+    once = λ _ _ never. absurd never;
+  }
+    where
+      same_place_as' : {to : rhi.stream-Queue} → to ≡ queue on → place to ≡ on_queue (queue_index on)
+      same_place_as' is = same_place_as on is
+  ordered same begun (idle _ rest) =
+      let before = ordered same begun rest in
+      record {
+        on_device = λ on stage other known. inl (before.on_device on stage other known);
+        on_cpu = λ known. inl (before.on_cpu known);
+        once = λ timeline value known. inl (before.once timeline value known);
+      }
+  ordered same begun (silent (not_made _) rest) =
+      let before = ordered same begun rest in
+      record {
+        on_device = λ on stage other known. elim known [ | inl it ↦ before.on_device on stage other it | inr never ↦
+            absurd never ];
+        on_cpu = λ known. elim known [ | inl it ↦ before.on_cpu it | inr never ↦ absurd never ];
+        once = λ timeline value known. elim known [ | inl it ↦ before.once timeline value it | inr never ↦
+            absurd never ];
+      }
+  ordered {event} same begun (silent {history} (of_another it none) rest) =
+      let before = ordered same begun rest in
+      record {
+        on_device = λ on stage other known. before.on_device on stage other
+          (dropped at (λ h. Follows (subresource at) event h (orders (queue on) stage)) it history none known);
+        on_cpu = λ known.
+            before.on_cpu
+                (dropped at (λ h. Follows (subresource at) event h (orders rhi.Host 9)) it history none known);
+        once = λ timeline value known. before.once timeline value
+          (dropped at (λ h. Follows (subresource at) event h (signals timeline value)) it history none known);
+      }
+  ordered same begun (both (access _) rest) =
+      let before = ordered same begun rest in
+      record {
+        on_device = λ on stage other known.
+          elim known [ | inl it ↦ inl (before.on_device on stage other it) | inr never ↦ absurd never ];
+        on_cpu = λ known. elim known [ | inl it ↦ inl (before.on_cpu it) | inr never ↦ absurd never ];
+        once = λ timeline value known.
+          elim known [ | inl it ↦ inl (before.once timeline value it) | inr never ↦ absurd never ];
+      }
+  ordered {event} same begun (both {history} (barrier {meant} by is_queue here among) rest) =
+      let before = ordered same begun rest in
+      record {
+        on_device = λ on stage other known.
+          elim (kept at (λ h. Follows (subresource at) event h (orders (queue on) stage)) meant history here known) [
+            | inl it ↦ inl (before.on_device on stage other it)
+            | inr (is, has, extends_) ↦ inr (sym (place_of_queue on) ∙ same_place_as by (is ∙ is_queue),
+                other_stage among.told.destination stage has other,
+                any_there among.before among.it among.after _ among.all_are
+                  (among.told.destination.named stage has,
+                      extends by same begun rest before is_queue among.told extends_))
+          ];
+        on_cpu = λ known.
+            elim (kept at (λ h. Follows (subresource at) event h (orders rhi.Host 9)) meant history here known) [
+          | inl it ↦ inl (before.on_cpu it)
+          | inr (is, _, _) ↦ absurd (not_host by (sym is_queue ∙ sym is))
+        ];
+        once = λ timeline value known.
+            elim (kept at (λ h. Follows (subresource at) event h (signals timeline value)) meant history here known) [
+          | inl it ↦ inl (before.once timeline value it)
+          | inr never ↦ absurd never
+        ];
+      }
+  ordered {event} {told} {Begins = Begins} same begun (both {history} {told = history'} (submit to) rest) =
+      let before = ordered same begun rest in
+      let from_cpu : model.BeforeSignal (subresource at) event
+          (Follows (subresource at) event (alone at history)) rhi.Host
+          → vulkan.Follows told Begins history' (vulkan.orders on_host HOST) = λ known. elim known [
+        | inl by_host ↦ host_first same by_host Begins history'
+        | inr (stage, it) ↦
+            before.on_cpu (subst (λ s. Follows (subresource at) event (alone at history) (orders rhi.Host s))
+            (host_only same rest stage it) it)
+      ] in
+      record {
+        on_device = λ on stage other known. elim known [
+          | inl it ↦ inl (before.on_device on stage other it)
+          | inr (is, has, by_host) ↦ inr (sym (place_of_queue on) ∙ same_place_as to is,
+              other_stage all_names stage has other, from_cpu by_host)
+        ];
+        on_cpu = λ known. elim known [
+          | inl it ↦ inl (before.on_cpu it)
+          | inr (is, _, _) ↦ absurd (not_host to (sym is))
+        ];
+        once = λ timeline value known.
+          elim known [ | inl it ↦ inl (before.once timeline value it) | inr never ↦ absurd never ];
+      }
+  ordered same begun (both (signal by of_timeline signalled) rest) =
+      let before = ordered same begun rest in
+      record {
+        on_device = λ on stage other known.
+          elim known [ | inl it ↦ inl (before.on_device on stage other it) | inr never ↦ absurd never ];
+        on_cpu = λ known. elim known [ | inl it ↦ inl (before.on_cpu it) | inr never ↦ absurd never ];
+        once = λ timeline value known. elim known [
+          | inl it ↦ inl (before.once timeline value it)
+          | inr (is, within, before_it) ↦ inr (is, within, before_signal by same rest before before_it)
+        ];
+      }
+  ordered same begun (both (wait by of_timeline waited names no_host) rest) =
+      let before = ordered same begun rest in
+      record {
+        on_device = λ on stage other known. elim known [
+          | inl it ↦ inl (before.on_device on stage other it)
+          | inr (is, has, done) ↦ inr (sym (place_of_queue on) ∙ same_place_as by is, other_stage names stage has other,
+              names.named stage has, before.once of_timeline waited done)
+        ];
+        on_cpu = λ known. elim known [
+          | inl it ↦ inl (before.on_cpu it)
+          | inr (is, _, _) ↦ absurd (not_host by (sym is))
+        ];
+        once = λ timeline value known.
+          elim known [ | inl it ↦ inl (before.once timeline value it) | inr never ↦ absurd never ];
+      }
+  ordered same begun (both (host_wait of_timeline waited) rest) =
+      let before = ordered same begun rest in
+      record {
+        on_device = λ on stage other known. elim known [
+          | inl it ↦ inl (before.on_device on stage other it)
+          | inr (is, _, _) ↦ absurd (not_host on is)
+        ];
+        on_cpu = λ known. elim known [
+          | inl it ↦ inl (before.on_cpu it)
+          | inr (_, _, done) ↦ inr (refl, refl, before.once of_timeline waited done)
+        ];
+        once = λ timeline value known.
+          elim known [ | inl it ↦ inl (before.once timeline value it) | inr never ↦ absurd never ];
+      }

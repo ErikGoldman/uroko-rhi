@@ -1,0 +1,176 @@
+-- That an upload's copy keeps to what its pass declares, so that nothing is asked of the uploads.
+
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, false, inl, inr, refl, true, ℕ, ◌+◌, ◌++◌, ◌≡◌, ◌∷◌
+from Rattle.guarantees.specs.Commands use
+    Effects, another, copies_buffer, copies_from, copies_to, image_of, nothing, works
+use Rattle.guarantees.specs.Commands as effects
+from Rattle.guarantees.specs.Frames use CallersKeep, Did, PassDid
+from Rattle.guarantees.specs.Lemmas.Names use only_bit
+from Rattle.guarantees.specs.Lemmas.Syncs use covers_same, extent_of
+from Rattle.guarantees.specs.Passes use Fits, Keeps, subresource
+use Rattle.rhi.types as types
+from Rattle.rhi.types use CopyDst, CopySrc, command-Use as Use, resource-ResourceRange as ResourceRange
+use Rattle.rhi.specs as rhi
+from Rattle.rhi.specs use Step, synced, touched
+from Rattle.rhi_framegraph.specs.Lemmas.Passes use overlap_if_shared
+from Rattle.rhi_framegraph.specs.Lemmas.Uploads use upload_or_callers
+from Rattle.rhi_framegraph.specs.Planning use any_overlap, overlap
+from Rattle.rhi_framegraph.specs.Recording use upload_passes, upload_uses
+from Rattle.rhi_framegraph.types use planner-Pass as Pass, uploads-Upload as Upload
+from Rattle.rhi_model.specs.State use covers
+from Rattle.rhi_semantics.specs use is_image, range
+from Rattle.rhi_vulkan.specs use accesses, queue_index, stages
+use Rattle.rhi_vulkan.specs as lowered
+from Rattle.rhi_vulkan.specs.Commands use
+    AreNoCopies, Command, IsBuffer, IsView, Says, barriers, buffer_copy, readback, upload, work
+use Rattle.rhi_vulkan.specs.Commands as recorded
+from Rattle.vulkan_model.specs use Access, Extent, Has, Memory, makes, whole_buffer
+use Rattle.vulkan_model.specs as vulkan
+from native.Bits use test_bit
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- One side of a copy
+
+copy_stage : (flag : ℕ) → Has 0x100000000 flag → Has (stages 256) flag
+unfolding test_bit
+copy_stage flag has = subst (Has (stages 256)) (sym (only_bit 32 flag has)) refl
+
+copy_read : (flag : ℕ) → Has 0x800 flag → Has (accesses 32) flag
+unfolding test_bit
+copy_read flag has = subst (Has (accesses 32)) (sym (only_bit 11 flag has)) refl
+
+copy_write : (flag : ℕ) → Has 0x1000 flag → Has (accesses 1024) flag
+unfolding test_bit
+copy_write flag has = subst (Has (accesses 1024)) (sym (only_bit 12 flag has)) refl
+
+reads_fit : (queue : ℕ) (resource : ResourceRange) (extent : Extent) (layout : Option ℕ)
+    → layout ≡ cond (is_image resource) (Some 6) None
+    → Fits (record { resource = resource; access = CopySrc }) (copies_from queue extent layout)
+reads_fit _ _ _ _ is = record {
+  touches = refl;
+  some_stage = λ none. absurd (omega only none);
+  stages = copy_stage;
+  accesses = copy_read;
+  layout = is;
+}
+
+writes_fit : (queue : ℕ) (resource : ResourceRange) (extent : Extent) (layout : Option ℕ)
+    → layout ≡ cond (is_image resource) (Some 7) None
+    → Fits (record { resource = resource; access = CopyDst }) (copies_to queue extent layout)
+writes_fit _ _ _ _ is = record {
+  touches = refl;
+  some_stage = λ none. absurd (omega only none);
+  stages = copy_stage;
+  accesses = copy_write;
+  layout = is;
+}
+
+buffer_extent : (resource : ResourceRange) (slot : ℕ) → IsBuffer resource slot → whole_buffer slot ≡ extent_of resource
+buffer_extent (types.Buffer _) _ is = ap whole_buffer is
+buffer_extent (types.Texture _) _ never = absurd never
+
+buffer_layout : (resource : ResourceRange) (slot layout : ℕ) → IsBuffer resource slot
+    → None ≡ cond (is_image resource) (Some layout) None
+buffer_layout (types.Buffer _) _ _ _ = refl
+buffer_layout (types.Texture _) _ _ never = absurd never
+
+view_extent : (resource : ResourceRange) (copy : _) → IsView resource copy → image_of copy ≡ extent_of resource
+view_extent (types.Buffer _) _ never = absurd never
+view_extent (types.Texture _) _ is = grind only (is)
+
+view_layout : (resource : ResourceRange) (copy : _) (layout : ℕ) → IsView resource copy
+    → Some layout ≡ cond (is_image resource) (Some layout) None
+view_layout (types.Buffer _) _ _ never = absurd never
+view_layout (types.Texture _) _ _ _ = refl
+
+-- ---- A whole one
+
+mod _ (at : Memory) where
+  copy_keeps : (pass : Pass) (from to : ResourceRange) (read write : Access)
+      → pass.uses ≡ [ record { resource = from; access = CopySrc }, record { resource = to; access = CopyDst } ]
+      → overlap from to ≡ false → read.extent ≡ extent_of from → write.extent ≡ extent_of to
+      → Fits (record { resource = from; access = CopySrc }) read
+          → Fits (record { resource = to; access = CopyDst }) write
+      → Keeps at pass [ makes read, makes write ]
+  copy_keeps pass from to read write uses_are apart from_is to_is reads writes_ = record {
+    declared =
+      ((λ touches. (0, _, ap (λ l. get_elem? l 0) uses_are, from_covers touches, reads)),
+        ((λ touches. (1, _, ap (λ l. get_elem? l 1) uses_are, to_covers touches, writes_)), tt));
+    once = λ _ _ _ _ _.
+      ((λ touches. ((λ touches'. absurd (grind only (apart,
+          overlap_if_shared from to (subresource at) (from_covers touches) (to_covers touches')))), tt)),
+        ((λ _. tt), tt));
+  }
+    where
+      from_covers : vulkan.covers read.extent at ≡ true → covers (range from) (subresource at) ≡ true
+      from_covers touches = sym (covers_same at from) ∙ ap (λ e. vulkan.covers e at) (sym from_is) ∙ touches
+      to_covers : vulkan.covers write.extent at ≡ true → covers (range to) (subresource at) ≡ true
+      to_covers touches = sym (covers_same at to) ∙ ap (λ e. vulkan.covers e at) (sym to_is) ∙ touches
+
+  touched_two : (uses : List Use) (one other : Use) → touched uses ≡ touched [ one, other ] → uses ≡ [ one, other ]
+  touched_two [] _ _ never = absurd (grind only never)
+  touched_two (_ ∷ []) _ _ never = absurd (grind only never)
+  touched_two (_ ∷ (_ ∷ [])) _ _ is = grind only is
+  touched_two (_ ∷ (_ ∷ (_ ∷ _))) _ _ never = absurd (grind only never)
+
+  never_synced : (asked : List _) (one other : Use) → synced asked ≡ touched [ one, other ] → ⊥
+  never_synced [] _ _ never = absurd (grind only never)
+  never_synced (_ ∷ _) _ _ never = absurd (grind only never)
+
+  apart_by : (from to : ResourceRange) (uses : List Use)
+      → [ record { resource = from; access = CopySrc }, record { resource = to; access = CopyDst } ] ≡ uses
+      → any_overlap uses ≡ false → overlap from to ≡ false
+  apart_by _ _ _ same is = grind only (ap any_overlap same, is)
+
+  says_keeps : {steps : List Step} {commands : List Command} {did : List vulkan.Command} (pass : Pass) (queue : ℕ)
+      (one other : Use) → Says steps commands → steps ≡ touched [ one, other ] → pass.uses ≡ [ one, other ]
+      → one.access ≡ CopySrc → any_overlap [ one, other ] ≡ false → Effects queue commands did → Keeps at pass did
+  says_keeps _ _ _ _ recorded.nothing never _ _ _ _ = absurd (grind only never)
+  says_keeps _ _ one other (barriers {asked} _ _) never _ _ _ _ = absurd (never_synced asked one other never)
+  says_keeps pass queue one other (buffer_copy {from} {to} {copy} from_is to_is) steps_are uses_are _ apart
+      (another (copies_buffer _) nothing) =
+      let same = sym (touched_two _ one other steps_are) in
+      copy_keeps pass from to _ _ (uses_are ∙ same)
+        (apart_by from to _ (sym same) apart)
+        (buffer_extent from copy.source.slot from_is) (buffer_extent to copy.destination.slot to_is)
+        (reads_fit queue from _ _ (buffer_layout from copy.source.slot 6 from_is))
+        (writes_fit queue to _ _ (buffer_layout to copy.destination.slot 7 to_is))
+  says_keeps _ _ _ _ (buffer_copy _ _) _ _ _ _ (another (works _ never _) _) = absurd never
+  says_keeps pass queue one other (upload {from} {to} {copy} from_is to_is) steps_are uses_are _ apart
+      (another (effects.uploads _) nothing) =
+      let same = sym (touched_two _ one other steps_are) in
+      copy_keeps pass from to _ _ (uses_are ∙ same)
+        (apart_by from to _ (sym same) apart)
+        (buffer_extent from copy.buffer.slot from_is) (view_extent to copy to_is)
+        (reads_fit queue from _ _ (buffer_layout from copy.buffer.slot 6 from_is))
+        (writes_fit queue to _ _ (view_layout to copy 7 to_is))
+  says_keeps _ _ _ _ (upload _ _) _ _ _ _ (another (works _ never _) _) = absurd never
+  says_keeps pass queue one other (readback {from} {to} {copy} from_is to_is) steps_are uses_are _ apart
+      (another (effects.reads_back _) nothing) =
+      let same = sym (touched_two _ one other steps_are) in
+      copy_keeps pass from to _ _ (uses_are ∙ same)
+        (apart_by from to _ (sym same) apart)
+        (view_extent from copy from_is) (buffer_extent to copy.buffer.slot to_is)
+        (reads_fit queue from _ _ (view_layout from copy 6 from_is))
+        (writes_fit queue to _ _ (buffer_layout to copy.buffer.slot 7 to_is))
+  says_keeps _ _ _ _ (readback _ _) _ _ _ _ (another (works _ never _) _) = absurd never
+  says_keeps _ _ one other (work {uses} none _) steps_are _ source _ _ =
+      absurd ((subst AreNoCopies (touched_two uses one other steps_are) none).0 source)
+
+  -- ---- Among the frame's passes
+
+  pub all_keep : (uploads : List Upload) (passes : List Pass) (did : Did) → CallersKeep at uploads passes did
+      → (index : ℕ) (pass : Pass) → get_elem? (upload_passes uploads ++ passes) index ≡ Some pass
+      → any_overlap pass.uses ≡ false → PassDid (queue_index pass.queue) uploads index (did index)
+      → Keeps at pass (did index)
+  all_keep uploads passes did callers index pass found apart it =
+      elim (upload_or_callers uploads passes index pass found) [
+    | inl (upload_, there, pass_is) ↦
+        let (_, _, says) = it.copies upload_ there in
+        let uses_are : pass.uses ≡ upload_uses upload_ = ap (λ (p : Pass). p.uses) pass_is in
+        says_keeps pass (queue_index pass.queue) _ _ says refl uses_are refl
+            (ap any_overlap (sym uses_are) ∙ apart) it.effects
+    | inr (own, index_is, there) ↦
+        subst (λ i. Keeps at pass (did i)) (sym index_is) (callers own pass there)
+  ]

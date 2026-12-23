@@ -6,9 +6,11 @@ pub mod Steps
 pub mod Windows
 pub mod Serving
 pub mod Passes
+pub mod Single
 pub mod Frames
 pub mod Safety
 pub mod Timing
 pub mod Uploads
 pub mod Leading
 pub mod Recording
+pub mod Places

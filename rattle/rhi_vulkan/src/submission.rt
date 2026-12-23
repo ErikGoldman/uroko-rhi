@@ -19,7 +19,7 @@ pub struct NativeSubmission {
 fn everything(semaphore: Object) -> SemaphorePoint
     ensures { specs.submission.point_told result ≡ specs.submission.everything semaphore.slot }
 {
-    SemaphorePoint { semaphore, value: 0, stages: lowering::semaphore_stages(rhi_model::stage::ALL) }
+    SemaphorePoint { semaphore, value: 0, stages: lowering::stages(rhi_model::stage::DEVICE) }
 }
 
 impl NativeSubmission {
@@ -35,7 +35,7 @@ impl NativeSubmission {
             waits.push(SemaphorePoint {
                 semaphore: *shared.timelines.get(wait.timeline),
                 value: wait.value,
-                stages: lowering::semaphore_stages(rhi_semantics::wait_stages(wait.scope)),
+                stages: lowering::stages(rhi_semantics::wait_stages(wait.scope)),
             });
         }
         for slot in &submission.acquired {
@@ -49,7 +49,7 @@ impl NativeSubmission {
             signals.push(SemaphorePoint {
                 semaphore: *shared.timelines.get(signal.timeline),
                 value: signal.value,
-                stages: lowering::semaphore_stages(rhi_model::stage::ALL),
+                stages: lowering::stages(rhi_model::stage::DEVICE),
             });
         }
         Ok(NativeSubmission { lists, waits, signals })

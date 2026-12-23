@@ -1,20 +1,12 @@
 -- What each call of the RHI adds to a command buffer.
 
-from RattleGenerated.Prelude use List, [], refl, ◌++◌, ◌∷◌, ◌≡◌
-from Rattle.rhi.specs use Call, Step, Touches
-from Rattle.rhi_vulkan.specs.Commands use
-    Adds, Asks, Command, Does, Grew, IsWork, Says, Work, nothing, work, written
+from RattleGenerated.Prelude use [], ◌∷◌, ◌≡◌
+from Rattle.rhi.specs use Call, Touches
+from Rattle.rhi_vulkan.specs.Commands use Asks, Command, Does, Grew, IsWork, ListAdds, Work, nothing, work
 from Rattle.rhi_vulkan.types use commands-CommandBuffer as CommandBuffer, list-VulkanList as VulkanList
-from RattleOwnership.Model use Model, listed, unlisted
-from std.List use append-nil, append_assoc
-from std.Path use ap, subst, sym, ◌∙◌
-
-pub read_back : (all : List Model) → unlisted (listed all) ≡ all
-read_back [] = refl
-read_back (first ∷ rest) = ap (λ l. first ∷ l) (read_back rest)
-
-abbrev pub ListAdds : VulkanList → List Step → VulkanList → Type 0
-ListAdds before steps after = Adds before.commands steps after.commands
+from RattleOwnership.Model use unlisted
+from std.List use append-nil
+from std.Path use subst, sym
 
 mod _ {before after : VulkanList} where
   pub worked : Grew before.commands [ Work ] after.commands → Touches ListAdds before after
@@ -26,7 +18,8 @@ mod _ {before after : VulkanList} where
         ([], record { added = []; says = nothing; grew = sym (append-nil (unlisted before.commands.recorded.part)) })
 
 -- Any call that records one command, which is neither a barrier nor a copy.
-pub called : (before after : VulkanList) {now : CommandBuffer} {command : Command} (call : Call) → Grew before.commands [ command ] now
+pub called : (before after : VulkanList) {now : CommandBuffer} {command : Command} (call : Call)
+    → Grew before.commands [ command ] now
     → after.commands ≡ now → IsWork command → Asks call command
     → record { touches : Touches ListAdds before after; does : Does before.commands call after.commands }
 called before after {command = command} call grew_ after_is is_work asked =

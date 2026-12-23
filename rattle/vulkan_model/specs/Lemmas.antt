@@ -1,0 +1,3 @@
+-- What follows from the model.
+
+pub mod Examples

@@ -5,10 +5,10 @@
 
 from RattleGenerated.Prelude use List, None, Option, Some, [], true, ℕ, ⊤, ◌++◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌≤◌, ◌⊎◌
 from Rattle.rhi_model.specs.State use
-    ALL_ACCESS, ALL_STAGES, HOST_ACCESS, HOST_STAGE, READ_ACCESS, WRITE_ACCESS, covers, new_state, runs
+    ALL_ACCESS, ALL_STAGES, HOST_ACCESS, HOST_STAGE, WRITE_ACCESS, covers, new_state, runs
 from Rattle.rhi_model.types use
-    Host, HostWait, Signal, Submit, Wait, stream-Access as Access, stream-Barrier as Barrier,
-    stream-Command as Command, stream-Queue as Queue, stream-Subresource as Subresource, stream-Transition as Transition,
+    Host, HostWait, Signal, Submit, Wait, stream-Access as Access, stream-Barrier as Barrier, stream-Command as Command,
+    stream-Queue as Queue, stream-Subresource as Subresource, stream-Transition as Transition,
     subresource-State as State
 use Rattle.rhi_model.types as types
 from native.Bits use test_bit
@@ -45,33 +45,42 @@ abbrev pub Writes : Event → Type 0
 Writes (accesses access) = (bit : ℕ) × Has access.access bit × Has WRITE_ACCESS bit
 Writes (transitions _) = ⊤
 
--- ---- Execution dependencies
+-- ---- What comes after an event
+--
+-- After a read, that is an execution dependency. What a write needs is a memory dependency, in which "the availability
+-- operation happens-before the visibility operation": an order that starts only once the write has been flushed. So what
+-- comes after a write here comes after its flush. A write that is merely over is of no use to anything that follows it.
 
--- "First synchronization scope". A transition isn't in any stage, so only its own barrier starts a chain from it.
-abbrev pub InFirstScope : Event → Barrier → Type 0
-InFirstScope (accesses access) barrier = (access.queue ≡ barrier.queue) × (access.stages ≢ 0)
+-- The first scopes of a barrier: "synchronization" for the stages and "access" for what it flushes, if there is anything.
+-- A transition isn't in any stage, so only its own barrier starts a chain from it.
+abbrev pub InFirstScope : Subresource → Event → Barrier → Type 0
+InFirstScope at (accesses access) barrier = (access.queue ≡ barrier.queue) × (access.stages ≢ 0)
     × ((stage : ℕ) → Has access.stages stage → Has barrier.source_stages stage)
-InFirstScope (transitions _) _ = ⊥
+    × ((bit : ℕ) → Has access.access bit → Has WRITE_ACCESS bit
+        → (covers barrier.range at ≡ true) × Has barrier.source_access bit)
+InFirstScope _ (transitions _) _ = ⊥
 
 pub data Fact : Type 0 where
-  -- A later command in this stage of this queue has an execution dependency on the event.
+  -- A later command in this stage of this queue comes after the event.
   orders : Queue → (stage : ℕ) → Fact
-  -- The timeline has this value only once the event is over.
+  -- The timeline has this value only once the event is over, and flushed.
   signals : (timeline value : ℕ) → Fact
 
--- What holds of an event from the start. The CPU runs its own accesses in order.
+-- What holds of an event from the start. The CPU runs its own accesses in order, and its memory needs no flush. Nor does a
+-- transition, whose writes "are automatically made available".
 abbrev pub Starts : Event → Fact → Type 0
 Starts (accesses access) (orders queue stage) = (access.queue ≡ Host) × (queue ≡ Host) × Has HOST_STAGE stage
 Starts (transitions barrier) (orders queue stage) = (queue ≡ barrier.queue) × Has barrier.destination_stages stage
 Starts _ (signals _ _) = ⊥
 
-mod _ (event : Event) (Known : Fact → Type 0) where
+mod _ (at : Subresource) (event : Event) (Known : Fact → Type 0) where
   -- The barrier extends a chain of dependencies from the event.
   abbrev pub Extends : Barrier → Type 0
-  Extends barrier = InFirstScope event barrier
+  Extends barrier = InFirstScope at event barrier
       ⊎ ((stage : ℕ) × Known (orders barrier.queue stage) × Has barrier.source_stages stage)
 
-  -- All earlier commands of the queue come before a signal, whatever their stage.
+  -- All earlier commands of the queue come before a signal, whatever their stage. "The first access scope includes all
+  -- memory access performed by the device", so it flushes them too.
   abbrev pub BeforeSignal : Queue → Type 0
   BeforeSignal queue = (queue_of event ≡ queue) ⊎ ((stage : ℕ) × Known (orders queue stage))
 
@@ -88,58 +97,51 @@ mod _ (event : Event) (Known : Fact → Type 0) where
       (timeline ≡ waited) × (signalled ≤ value) × BeforeSignal on
   Adds _ _ = ⊥
 
-abbrev pub Follows : Event → (later : History) → Fact → Type 0
-Follows event [] fact = Starts event fact
-Follows event (command ∷ later) fact = Follows event later fact ⊎ Adds event (Follows event later) command fact
+abbrev pub Follows : Subresource → Event → (later : History) → Fact → Type 0
+Follows _ event [] fact = Starts event fact
+Follows at event (command ∷ later) fact =
+    Follows at event later fact ⊎ Adds at event (Follows at event later) command fact
 
--- ---- Memory dependencies
+-- ---- What an event is visible to
 
--- "Availability operations" of a write. A barrier's cover the accesses that its source mask names.
-abbrev pub Flushes : Subresource → Event → Barrier → Type 0
-Flushes at (accesses access) barrier = (covers barrier.range at ≡ true) × InFirstScope (accesses access) barrier
-    × ((bit : ℕ) → Has access.access bit → Has WRITE_ACCESS bit → Has barrier.source_access bit)
-Flushes _ (transitions _) _ = ⊥
+pub data Viewer : Type 0 where
+  -- A later command in this stage of this queue.
+  in_stage : Queue → (stage : ℕ) → Viewer
+  -- The CPU, once it has waited for the timeline to have the value. A barrier shows a write to the host's stage, and only
+  -- a signal after that barrier says that this is done.
+  once_signalled : (timeline value : ℕ) → Viewer
 
-abbrev pub MakesAvailable : Subresource → Event → (later : History) → Command → Type 0
-MakesAvailable at event _ (types.Barrier barrier) = Flushes at event barrier
-MakesAvailable _ event later (Signal queue _ _) = BeforeSignal event (Follows event later) queue
-MakesAvailable _ _ _ _ = ⊥
-
-abbrev pub StartsAvailable : Event → Type 0
-StartsAvailable (accesses access) = access.queue ≡ Host
-StartsAvailable (transitions _) = ⊤
-
-abbrev pub Available : Subresource → Event → (later : History) → Type 0
-Available _ event [] = StartsAvailable event
-Available at event (command ∷ later) = Available at event later ⊎ MakesAvailable at event later command
-
-abbrev pub StartsVisible : Event → Queue → (stage access : ℕ) → Type 0
-StartsVisible (accesses by) queue stage access =
+abbrev pub StartsVisible : Event → Viewer → (access : ℕ) → Type 0
+StartsVisible (accesses by) (in_stage queue stage) access =
     (by.queue ≡ Host) × (queue ≡ Host) × Has HOST_STAGE stage × Has HOST_ACCESS access
-StartsVisible (transitions barrier) queue stage access =
+StartsVisible (transitions barrier) (in_stage queue stage) access =
     (queue ≡ barrier.queue) × Has barrier.destination_stages stage × Has barrier.destination_access access
+StartsVisible _ (once_signalled _ _) _ = ⊥
 
--- "Visibility operations", which show only what is available.
-mod _ (at : Subresource) (event : Event) (later : History) (Seen : Queue → (stage access : ℕ) → Type 0) where
-  abbrev pub Shows : Command → Queue → (stage access : ℕ) → Type 0
-  Shows (types.Barrier barrier) queue stage access = (queue ≡ barrier.queue)
+-- "Visibility operations", each of which shows only what it comes after.
+mod _ (at : Subresource) (event : Event) (later : History) (Seen : Viewer → (access : ℕ) → Type 0) where
+  abbrev pub Shows : Command → Viewer → (access : ℕ) → Type 0
+  Shows (types.Barrier barrier) (in_stage queue stage) access = (queue ≡ barrier.queue)
       × Has barrier.destination_stages stage × Has barrier.destination_access access
-      × (covers barrier.range at ≡ true) × Extends event (Follows event later) barrier
-      × Available at event (types.Barrier barrier ∷ later)
-  Shows (Submit to) queue stage access =
+      × (covers barrier.range at ≡ true) × Extends at event (Follows at event later) barrier
+  Shows (Submit to) (in_stage queue stage) access =
       (queue ≡ to) × Has ALL_STAGES stage × Has ALL_ACCESS access × (queue_of event ≡ Host)
-  Shows (Wait on timeline value stages) queue stage access = (queue ≡ on) × Has stages stage × Has ALL_ACCESS access
-      × Follows event later (signals timeline value) × Available at event later
-  -- The CPU sees what the GPU showed to the host stage before the signal, once it has waited for that.
-  Shows (HostWait timeline value) queue stage access = (queue ≡ Host) × Has HOST_STAGE stage
-      × Follows event later (signals timeline value) × Available at event later
-      × (on : Queue) × ((host : ℕ) → Has HOST_STAGE host → Seen on host access)
-  Shows _ _ _ _ = ⊥
+  Shows (Wait on timeline value stages) (in_stage queue stage) access =
+      (queue ≡ on) × Has stages stage × Has ALL_ACCESS access
+      × Follows at event later (signals timeline value)
+  Shows (HostWait timeline value) (in_stage queue stage) access = (queue ≡ Host) × Has HOST_STAGE stage
+      × Follows at event later (signals timeline value) × Seen (once_signalled timeline value) access
+  Shows (Signal on timeline signalled) (once_signalled waited value) access = (timeline ≡ waited) × (signalled ≤ value)
+      × ((host : ℕ) → Has HOST_STAGE host → Seen (in_stage on host) access)
+  Shows _ _ _ = ⊥
+
+abbrev pub ShownTo : Subresource → Event → (later : History) → Viewer → (access : ℕ) → Type 0
+ShownTo _ event [] viewer access = StartsVisible event viewer access
+ShownTo at event (command ∷ later) viewer access =
+    ShownTo at event later viewer access ⊎ Shows at event later (ShownTo at event later) command viewer access
 
 abbrev pub Visible : Subresource → Event → (later : History) → Queue → (stage access : ℕ) → Type 0
-Visible _ event [] queue stage access = StartsVisible event queue stage access
-Visible at event (command ∷ later) queue stage access =
-    Visible at event later queue stage access ⊎ Shows at event later (Visible at event later) command queue stage access
+Visible at event later queue stage access = ShownTo at event later (in_stage queue stage) access
 
 -- ---- Hazards
 
@@ -148,20 +150,20 @@ abbrev pub AfterWrite : Subresource → Event → (between : History) → (next 
 AfterWrite at event between (accesses access) =
     (stage bit : ℕ) → Has access.stages stage → Has access.access bit → Visible at event between access.queue stage bit
 AfterWrite at event between (transitions barrier) =
-    Available at event (types.Barrier barrier ∷ between) × Extends event (Follows event between) barrier
+    Extends at event (Follows at event between) barrier
 
--- The same after a read, which needs no memory dependency.
-abbrev pub AfterRead : Event → (between : History) → (next : Event) → Type 0
-AfterRead event between (accesses access) =
-    (stage : ℕ) → Has access.stages stage → Follows event between (orders access.queue stage)
-AfterRead event between (transitions barrier) = Extends event (Follows event between) barrier
+-- The same after a read, which needs nothing to be visible.
+abbrev pub AfterRead : Subresource → Event → (between : History) → (next : Event) → Type 0
+AfterRead at event between (accesses access) =
+    (stage : ℕ) → Has access.stages stage → Follows at event between (orders access.queue stage)
+AfterRead at event between (transitions barrier) = Extends at event (Follows at event between) barrier
 
 -- No two events on the subresource conflict without a dependency from the first to the second.
 abbrev pub HazardFree : Subresource → History → Type 0
 HazardFree at history = (newer between older : History) (second first : Command) (next event : Event)
     → history ≡ newer ++ (second ∷ (between ++ (first ∷ older)))
     → Makes at second next → Makes at first event
-    → (Writes event → AfterWrite at event between next) × (Writes next → AfterRead event between next)
+    → (Writes event → AfterWrite at event between next) × (Writes next → AfterRead at event between next)
 
 -- ---- The checker
 

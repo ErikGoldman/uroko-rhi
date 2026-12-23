@@ -5,15 +5,16 @@ from Rattle.core.specs.Threads.Algebra.Parts use Composition, Owned, invalid
 from Rattle.rhi.specs use Call, Step, copies, synced, touched
 use Rattle.rhi.specs as rhi
 from Rattle.rhi.types use
-    Buffer, CopyDst, CopySrc, Texture, U16, U32, command-Barrier as Barrier, command-IndexFormat as IndexFormat,
-    command-TextureRegion as TextureRegion, command-Use as Use, resource-BufferRange as BufferRange,
-    resource-ResourceRange as ResourceRange
+    Buffer, CopyDst, CopySrc, Texture, U16, U32, backend-QueueKind as QueueKind, command-Barrier as Barrier,
+    command-IndexFormat as IndexFormat, command-TextureRegion as TextureRegion, command-Use as Use,
+    resource-BufferRange as BufferRange, resource-ResourceRange as ResourceRange
 from Rattle.rhi_model.types use Graphics
 from Rattle.rhi_semantics.specs use barrier, meaning
-from Rattle.rhi_vulkan.specs.Lowering use accesses, layout, stages
+from Rattle.rhi_vulkan.specs.Lowering use accesses, layout, queue_index, stages
 from Rattle.rhi_vulkan.types use
-    commands-BufferCopy as BufferCopy, commands-CommandBuffer as CommandBuffer, shim-BufferBarrier as BufferBarrier,
-    shim-ImageBarrier as ImageBarrier, shim-ImageCopy as ImageCopy, shim-Object as Object
+    commands-BufferCopy as BufferCopy, commands-CommandBuffer as CommandBuffer, list-VulkanList as VulkanList,
+    shim-BufferBarrier as BufferBarrier, shim-ImageBarrier as ImageBarrier, shim-ImageCopy as ImageCopy,
+    shim-Object as Object
 from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleOwnership.Model use Model, listed, number, pair, unlisted
 from std.List use map
@@ -52,7 +53,7 @@ pub data Command : Type 0 where
 -- ---- The record
 
 -- An `Element` can keep only a tree of numbers, so each command is written as one, with all of its fields.
--- `proofs/Written.antt` has that no two are written alike.
+-- `lemmas/Written.antt` has that no two are written alike.
 abbrev pub numbers : List ℕ → Model
 numbers all = listed (map number all)
 
@@ -180,11 +181,11 @@ image_told it = record {
   layers = it.layers;
 }
 
-abbrev buffer_wanted : Barrier → ResourceRange → List BufferSync
+abbrev pub buffer_wanted : Barrier → ResourceRange → List BufferSync
 buffer_wanted it (Buffer buffer) = [ record { slot = buffer.key.index; masks = masks it } ]
 buffer_wanted _ (Texture _) = []
 
-abbrev image_wanted : Barrier → ResourceRange → List ImageSync
+abbrev pub image_wanted : Barrier → ResourceRange → List ImageSync
 image_wanted _ (Buffer _) = []
 image_wanted it (Texture range) = [ record {
   slot = range.texture.key.index;
@@ -257,6 +258,13 @@ pub record Adds (before : CommandBuffer) (steps : List Step) (after : CommandBuf
   pub says : Says steps added
   pub grew : Grew before added after
 
+-- `VulkanList`'s `Fresh` and `Adds`.
+abbrev pub ListFresh : QueueKind → VulkanList → Type 0
+ListFresh queue list = Holds list.commands [ Begin (queue_index queue) ]
+
+abbrev pub ListAdds : VulkanList → List Step → VulkanList → Type 0
+ListAdds before steps after = Adds before.commands steps after.commands
+
 -- What `image_copy` makes of a call's arguments.
 pub record CopiesBetween (range : BufferRange) (region : TextureRegion) (copy : ImageCopy) : Type 0 where
   pub buffer_is : copy.buffer.slot ≡ range.buffer.key.index
@@ -294,7 +302,8 @@ Asks (rhi.SetIndexBuffer indices format) command =
 Asks (rhi.Draw vertices instances) command =
     command ≡ Draw vertices.start (vertices.end - vertices.start) instances.start (instances.end - instances.start)
 Asks (rhi.DrawIndexed indices base instances) command =
-    command ≡ DrawIndexed indices.start (indices.end - indices.start) base instances.start (instances.end - instances.start)
+    command ≡ DrawIndexed indices.start (indices.end - indices.start) base instances.start
+        (instances.end - instances.start)
 Asks (rhi.DrawIndexedIndirectCount args count max) command =
     (from counter : Object) × (from.slot ≡ args.buffer.key.index) × (counter.slot ≡ count.buffer.key.index)
       × (command ≡ DrawIndexedIndirectCount from args.offset counter count.offset max)

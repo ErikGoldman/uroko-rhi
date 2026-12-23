@@ -1,0 +1,53 @@
+-- What a pass has to keep to, in Vulkan's terms.
+
+from RattleGenerated.Prelude use List, None, Some, [], cond, false, true, ℕ, ⊤, ◌*◌, ◌+◌, ◌≡◌, ◌≢◌, ◌∷◌
+from Rattle.rhi.types use command-Use as Use
+from Rattle.rhi_framegraph.specs.Parts use gpu_writes
+from Rattle.rhi_framegraph.specs.Streams use is_handover
+from Rattle.rhi_framegraph.types use planner-Pass as Pass
+from Rattle.rhi_semantics.specs use is_image, meaning, range
+use Rattle.rhi_vulkan.specs as lowered
+from Rattle.rhi_model.specs.State use covers
+use Rattle.rhi_model.types as rhi
+from Rattle.vulkan_model.specs use Access, Has, Memory, makes, of_buffer, of_image
+use Rattle.vulkan_model.specs as vulkan
+from native.List use get_elem?
+
+-- `rhi_semantics` numbers images oddly and buffers evenly.
+abbrev pub subresource : Memory → rhi.stream-Subresource
+subresource (of_buffer buffer) = record { resource = buffer * 2; mip = 0; layer = 0 }
+subresource (of_image image mip layer) = record { resource = image * 2 + 1; mip = mip; layer = layer }
+
+abbrev pub covers_it : Use → Memory → Type 0
+covers_it used at = covers (range used.resource) (subresource at) ≡ true
+
+-- The access is a part of the use, with the image in the layout that is for it. `HostRead` and `Present` hand the memory
+-- over to the CPU or the window, so the pass itself may not touch it.
+pub record Fits (used : Use) (access : Access) : Type 0 where
+  pub touches : is_handover used.access ≡ false
+  pub some_stage : access.stages ≢ 0
+  pub stages : (flag : ℕ) → Has access.stages flag → Has (lowered.stages (meaning used.access).stages) flag
+  pub accesses : (flag : ℕ) → Has access.access flag → Has (lowered.accesses (meaning used.access).access) flag
+  pub layout : access.layout ≡ cond (is_image used.resource) (Some (lowered.layout (meaning used.access).layout)) None
+
+-- All of the accesses to the memory are so.
+abbrev pub Each : Memory → (Access → Type 0) → List vulkan.Command → Type 0
+Each _ _ [] = ⊤
+Each at P (makes access ∷ rest) = (vulkan.covers access.extent at ≡ true → P access) × Each at P rest
+Each at P (_ ∷ rest) = Each at P rest
+
+abbrev pub Untouched : Memory → List vulkan.Command → Type 0
+Untouched at = Each at λ _. ⊥
+
+abbrev pub AtMostOnce : Memory → List vulkan.Command → Type 0
+AtMostOnce _ [] = ⊤
+AtMostOnce at (makes access ∷ rest) = (vulkan.covers access.extent at ≡ true → Untouched at rest) × AtMostOnce at rest
+AtMostOnce at (_ ∷ rest) = AtMostOnce at rest
+
+-- The pass touches the memory only as it declared. What it writes, it writes by one access, since nothing would order two:
+-- the draws of one attachment count as one, because Vulkan orders those itself.
+pub record Keeps (at : Memory) (pass : Pass) (did : List vulkan.Command) : Type 0 where
+  pub declared : Each at (λ access. (place : ℕ) × (used : Use) × (get_elem? pass.uses place ≡ Some used)
+      × covers_it used at × Fits used access) did
+  pub once : (place : ℕ) (used : Use) → get_elem? pass.uses place ≡ Some used → covers_it used at
+      → gpu_writes used.access ≡ true → AtMostOnce at did

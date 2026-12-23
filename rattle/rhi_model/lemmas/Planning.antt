@@ -1,58 +1,51 @@
 -- B1 and B2: the checker takes every history that the planner's rules give, so none has a hazard.
 
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], bit_and, bit_or, cond, eqb, false, inl, inr, leb, not, refl, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌≤◌, ◌⊎◌
-from Rattle.rhi_model.specs.Lemmas.Masks use
-    both, contains_has, contains_if, contains_trans, either, has_and, has_none, has_or, in_added, meets_has, meets_if,
-    not_zero, now_on, same_queue_is, same_queue_refl, some_bit, still_on
-from Rattle.rhi_model.specs.Lemmas.Memory use memory_keeps_event, same_place
-from Rattle.rhi_model.specs.Lemmas.Soundness use Among, accepted_is_hazard_free
-from Rattle.rhi_model.specs.Lemmas.Tracking use signalled_pushed
-from Rattle.rhi_model.specs.Ordering use Event, Has, HazardFree, History, Makes, accesses, runs_all, then_runs, transitions
-from Rattle.rhi_model.specs.Planning use
-    AllBelow, IsPartOf, OnlyReads, Phase, Safe, Use, barrier_between, handed, keeps_contents, opened, ready
+    Bool, List, [], cond, eqb, false, inl, inr, leb, not, refl, true, ℕ, ◌&&◌, ◌++◌, ◌-◌, ◌^◌, ◌||◌, ◌≡◌, ◌∷◌, ◌≤◌
+from Rattle.rhi_model.specs.Lemmas.Masks use both, contains_trans, either, same_queue_is, still_on
+from Rattle.rhi_model.specs.Lemmas.Memory use handing_shows_no_more
+from Rattle.rhi_model.specs.Ordering use Has
+from Rattle.rhi_model.specs.Planning use handed
 from Rattle.rhi_model.specs.State use
-    ALL_ACCESS, ALL_STAGES, HOST_STAGE, READ_ACCESS, WRITE_ACCESS, all_chain, all_reach, allows, available_after,
-    before_signal, chains_to, contains, covers, event_after, events_after, following, host_access, in_first_scope, is_by,
-    is_host, is_only_host, layout_allows, makes_way, meets, memory_after, needed, new_event, new_state, on, reaching,
-    recording, runs, runs_transition, same_layout, same_queue, showing, shown_by, signalled_by, transitioning, visible_to,
-    well_formed, without, write_after, write_by, write_by_transition, write_follows, writes
+    ALL_ACCESS, ALL_STAGES, HOST_STAGE, before_signal, chains_to, contains, covers, event_after, handing, host_access,
+    memory_after, on, reaching, same_queue, showing, shown_by, shown_to_host, signalled_by, visible_to
 from Rattle.rhi_model.types use
-    HostWait, Signal, Submit, Undefined, Wait, stream-Access as Access, stream-Barrier as Barrier,
-    stream-Command as Command, stream-Layout as Layout, stream-Queue as Queue, stream-Range as Range,
-    stream-Subresource as Subresource, subresource-Event as Record, subresource-Signalled as Signalled,
-    subresource-State as State, subresource-Visibility as Visibility, subresource-Write as Write
+    HostWait, Signal, Submit, Wait, stream-Access as Access, stream-Barrier as Barrier, stream-Command as Command,
+    stream-Queue as Queue, stream-Subresource as Subresource, subresource-Event as Record,
+    subresource-Signalled as Signalled, subresource-Visibility as Visibility, subresource-Write as Write
 use Rattle.rhi_model.types as types
 from std.Path use ap, subst, sym, ◌∙◌
 
 -- ---- What only grows
 
-pub reached_grows : (it : Record) (command : Command) (queue : Queue) (stage : ℕ) → Has (on it.reached queue) stage
-    → Has (on (event_after it command).reached queue) stage
-reached_grows it (types.Access _) _ _ has = has
-reached_grows it (types.Barrier barrier) queue stage has = go (chains_to it barrier)
+pub reached_grows : (it : Record) (command : Command) (at : Subresource) (queue : Queue) (stage : ℕ)
+    → Has (on it.reached queue) stage
+    → Has (on (event_after it command at).reached queue) stage
+reached_grows it (types.Access _) _ _ _ has = has
+reached_grows it (types.Barrier barrier) at queue stage has = go (chains_to it barrier at)
   where
     go : (b : Bool) → Has (on (cond b (reaching it barrier.queue barrier.destination_stages) it).reached queue) stage
     go false = has
     go true = still_on it.reached barrier.queue queue barrier.destination_stages stage has
-reached_grows it (Submit to) queue stage has = go (before_signal it types.Host)
+reached_grows it (Submit to) _ queue stage has = go (before_signal it types.Host)
   where
     go : (b : Bool) → Has (on (cond b (reaching it to ALL_STAGES) it).reached queue) stage
     go false = has
     go true = still_on it.reached to queue ALL_STAGES stage has
-reached_grows it (Signal from_queue timeline value) queue stage has =
+reached_grows it (Signal from_queue timeline value) _ queue stage has =
     go (before_signal it from_queue && not (signalled_by it.signals timeline (2 ^ 64 - 1)))
   where
     go : (b : Bool) → Has (on (cond b
-        (record it { signals = it.signals ++ [ record { timeline = timeline; value = value } ] }) it).reached queue) stage
+        (record it { signals =
+            it.signals ++ [ record { timeline = timeline; value = value } ] }) it).reached queue) stage
     go false = has
     go true = has
-reached_grows it (Wait to timeline value stages) queue stage has = go (signalled_by it.signals timeline value)
+reached_grows it (Wait to timeline value stages) _ queue stage has = go (signalled_by it.signals timeline value)
   where
     go : (b : Bool) → Has (on (cond b (reaching it to stages) it).reached queue) stage
     go false = has
     go true = still_on it.reached to queue stages stage has
-reached_grows it (HostWait timeline value) queue stage has = go (signalled_by it.signals timeline value)
+reached_grows it (HostWait timeline value) _ queue stage has = go (signalled_by it.signals timeline value)
   where
     go : (b : Bool) → Has (on (cond b (reaching it types.Host HOST_STAGE) it).reached queue) stage
     go false = has
@@ -84,20 +77,22 @@ signalled_later (first ∷ rest) timeline value waited below is =
       | inr later ↦ grind only (signalled_later rest timeline value waited below later)
     ]
 
-pub signals_grow : (it : Record) (command : Command) (timeline value : ℕ) → signalled_by it.signals timeline value ≡ true
-    → signalled_by (event_after it command).signals timeline value ≡ true
-signals_grow it (types.Access _) _ _ is = is
-signals_grow it (types.Barrier barrier) timeline value is = go (chains_to it barrier)
+pub signals_grow : (it : Record) (command : Command) (at : Subresource) (timeline value : ℕ)
+    → signalled_by it.signals timeline value ≡ true
+    → signalled_by (event_after it command at).signals timeline value ≡ true
+signals_grow it (types.Access _) _ _ _ is = is
+signals_grow it (types.Barrier barrier) at timeline value is = go (chains_to it barrier at)
   where
-    go : (b : Bool) → signalled_by (cond b (reaching it barrier.queue barrier.destination_stages) it).signals timeline value ≡ true
+    go : (b : Bool)
+        → signalled_by (cond b (reaching it barrier.queue barrier.destination_stages) it).signals timeline value ≡ true
     go false = is
     go true = is
-signals_grow it (Submit to) timeline value is = go (before_signal it types.Host)
+signals_grow it (Submit to) _ timeline value is = go (before_signal it types.Host)
   where
     go : (b : Bool) → signalled_by (cond b (reaching it to ALL_STAGES) it).signals timeline value ≡ true
     go false = is
     go true = is
-signals_grow it (Signal from_queue of_timeline signalled) timeline value is =
+signals_grow it (Signal from_queue of_timeline signalled) _ timeline value is =
     go (before_signal it from_queue && not (signalled_by it.signals of_timeline (2 ^ 64 - 1)))
   where
     go : (b : Bool) → signalled_by (cond b
@@ -105,12 +100,13 @@ signals_grow it (Signal from_queue of_timeline signalled) timeline value is =
         timeline value ≡ true
     go false = is
     go true = signalled_more it.signals (record { timeline = of_timeline; value = signalled }) timeline value is
-signals_grow it (Wait to of_timeline waited stages) timeline value is = go (signalled_by it.signals of_timeline waited)
+signals_grow it (Wait to of_timeline waited stages) _ timeline value is =
+    go (signalled_by it.signals of_timeline waited)
   where
     go : (b : Bool) → signalled_by (cond b (reaching it to stages) it).signals timeline value ≡ true
     go false = is
     go true = is
-signals_grow it (HostWait of_timeline waited) timeline value is = go (signalled_by it.signals of_timeline waited)
+signals_grow it (HostWait of_timeline waited) _ timeline value is = go (signalled_by it.signals of_timeline waited)
   where
     go : (b : Bool) → signalled_by (cond b (reaching it types.Host HOST_STAGE) it).signals timeline value ≡ true
     go false = is
@@ -120,7 +116,8 @@ visible_more : (all : List Visibility) (last : Visibility) (queue : Queue) (stag
     → visible_to all queue stages access ≡ true → visible_to (all ++ [ last ]) queue stages access ≡ true
 visible_more [] _ _ _ _ never = absurd (grind only never)
 visible_more (first ∷ rest) last queue stages access is =
-    elim (either {a = same_queue first.queue queue && (contains first.stages stages && contains first.access access)} is) [
+    elim (either {a = same_queue first.queue queue &&
+        (contains first.stages stages && contains first.access access)} is) [
       | inl here ↦ ap (λ b. b || visible_to (rest ++ [ last ]) queue stages access) here
       | inr later ↦ grind only (visible_more rest last queue stages access later)
     ]
@@ -137,7 +134,8 @@ pub visible_part : (all : List Visibility) (queue : Queue) (stages access some_s
     → visible_to all queue stages access ≡ true → visible_to all queue some_stages some_access ≡ true
 visible_part [] _ _ _ _ _ _ _ never = absurd (grind only never)
 visible_part (first ∷ rest) queue stages access some_stages some_access in_stages in_access is =
-    elim (either {a = same_queue first.queue queue && (contains first.stages stages && contains first.access access)} is) [
+    elim (either {a = same_queue first.queue queue &&
+        (contains first.stages stages && contains first.access access)} is) [
       | inl here ↦
           let (same, inner) = both {a = same_queue first.queue queue} here in
           let (of_stages, of_access) = both {a = contains first.stages stages} inner in
@@ -151,9 +149,10 @@ showing_grows : (it : Write) (shown : Visibility) (queue : Queue) (stages access
     → visible_to it.visible queue stages access ≡ true
     → visible_to (showing it shown).visible queue stages access ≡ true
 showing_grows it shown queue stages access is =
-    go (it.available && not (visible_to it.visible shown.queue shown.stages shown.access))
+    go (not (visible_to it.visible shown.queue shown.stages shown.access))
   where
-    go : (b : Bool) → visible_to (cond b (record it { visible = it.visible ++ [ shown ] }) it).visible queue stages access ≡ true
+    go : (b : Bool)
+        → visible_to (cond b (record it { visible = it.visible ++ [ shown ] }) it).visible queue stages access ≡ true
     go false = is
     go true = visible_more it.visible shown queue stages access is
 
@@ -161,53 +160,51 @@ pub visible_grows : (it : Write) (command : Command) (at : Subresource) (queue :
     → visible_to it.visible queue stages access ≡ true
     → visible_to (memory_after it command at).visible queue stages access ≡ true
 visible_grows it (types.Access _) _ _ _ _ is = is
-visible_grows it (types.Barrier barrier) at queue stages access is = go (covers barrier.range at && chains_to it.event barrier)
+visible_grows it (types.Barrier barrier) at queue stages access is =
+    go (covers barrier.range at && chains_to it.event barrier at)
   where
-    go : (b : Bool) → visible_to (cond b
-        (showing (record it { available = available_after it barrier (covers barrier.range at) }) (shown_by barrier))
-        (record it { available = available_after it barrier (covers barrier.range at) })).visible queue stages access ≡ true
+    go : (b : Bool) → visible_to (cond b (showing it (shown_by barrier)) it).visible queue stages access ≡ true
     go false = is
-    go true = showing_grows (record it { available = available_after it barrier (covers barrier.range at) })
+    go true = showing_grows it
       (shown_by barrier) queue stages access is
 visible_grows it (Submit to) _ queue stages access is = go it.only_host
   where
     go : (b : Bool) → visible_to (cond b
-        (showing it (record { queue = to; stages = ALL_STAGES; access = ALL_ACCESS })) it).visible queue stages access ≡ true
+        (showing it (record { queue = to; stages = ALL_STAGES; access =
+            ALL_ACCESS })) it).visible queue stages access ≡ true
     go false = is
     go true = showing_grows it (record { queue = to; stages = ALL_STAGES; access = ALL_ACCESS }) queue stages access is
-visible_grows it (Signal from_queue _ _) _ queue stages access is = go (before_signal it.event from_queue)
+visible_grows it (Signal from_queue timeline value) _ queue stages access is = go (before_signal it.event from_queue)
   where
-    go : (b : Bool) → visible_to (cond b (record it { available = true }) it).visible queue stages access ≡ true
+    go : (b : Bool) → visible_to (cond b
+        (handing it timeline value (shown_to_host it.visible from_queue 0)) it).visible
+        queue stages access ≡ true
     go false = is
-    go true = is
+    go true = ap (λ all. visible_to all queue stages access)
+      (handing_shows_no_more it timeline value (shown_to_host it.visible from_queue 0)) ∙ is
 visible_grows it (Wait to timeline value on_stages) _ queue stages access is =
     go (signalled_by it.event.signals timeline value)
   where
     go : (b : Bool) → visible_to (cond b
-        (showing it (record { queue = to; stages = on_stages; access = ALL_ACCESS })) it).visible queue stages access ≡ true
+        (showing it (record { queue = to; stages = on_stages; access =
+            ALL_ACCESS })) it).visible queue stages access ≡ true
     go false = is
     go true = showing_grows it (record { queue = to; stages = on_stages; access = ALL_ACCESS }) queue stages access is
 visible_grows it (HostWait timeline value) _ queue stages access is = go (signalled_by it.event.signals timeline value)
   where
     go : (b : Bool) → visible_to (cond b
-        (showing it (record { queue = types.Host; stages = HOST_STAGE; access = host_access it.visible 0 })) it).visible
+        (showing it (record { queue = types.Host; stages = HOST_STAGE; access =
+            host_access it.handed timeline value 0 })) it).visible
         queue stages access ≡ true
     go false = is
-    go true = showing_grows it (record { queue = types.Host; stages = HOST_STAGE; access = host_access it.visible 0 })
+    go true = showing_grows it (record { queue = types.Host; stages = HOST_STAGE; access =
+        host_access it.handed timeline value 0 })
       queue stages access is
 
-pub showing_keeps : (it : Write) (shown : Visibility) → (showing it shown).available ≡ it.available
-showing_keeps it shown = go (it.available && not (visible_to it.visible shown.queue shown.stages shown.access))
-  where
-    go : (b : Bool) → (cond b (record it { visible = it.visible ++ [ shown ] }) it).available ≡ it.available
-    go false = refl
-    go true = refl
-
--- What a write shows, it shows once it is available.
-pub showing_shows : (it : Write) (shown : Visibility) (queue : Queue) (stages access : ℕ) → it.available ≡ true
+pub showing_shows : (it : Write) (shown : Visibility) (queue : Queue) (stages access : ℕ)
     → (same_queue shown.queue queue && (contains shown.stages stages && contains shown.access access)) ≡ true
     → visible_to (showing it shown).visible queue stages access ≡ true
-showing_shows it shown queue stages access available fits = go (visible_to it.visible shown.queue shown.stages shown.access) refl
+showing_shows it shown queue stages access fits = go (visible_to it.visible shown.queue shown.stages shown.access) refl
   where
     go : (seen : Bool) → visible_to it.visible shown.queue shown.stages shown.access ≡ seen
         → visible_to (showing it shown).visible queue stages access ≡ true
@@ -216,53 +213,11 @@ showing_shows it shown queue stages access available fits = go (visible_to it.vi
       let (of_stages, of_access) = both {a = contains shown.stages stages} inner in
       showing_grows it shown queue stages access
         (visible_part it.visible queue shown.stages shown.access stages access of_stages of_access
-          (subst (λ q. visible_to it.visible q shown.stages shown.access ≡ true) (same_queue_is shown.queue queue same) seen))
+          (subst (λ q. visible_to it.visible q shown.stages shown.access ≡ true)
+              (same_queue_is shown.queue queue same) seen))
     go false unseen =
-      let new : (it.available && not (visible_to it.visible shown.queue shown.stages shown.access)) ≡ true =
-        grind only (available, unseen) in
-      subst (λ b. visible_to (cond b (record it { visible = it.visible ++ [ shown ] }) it).visible queue stages access ≡ true)
+      let new : not (visible_to it.visible shown.queue shown.stages shown.access) ≡ true =
+        grind only unseen in
+      subst (λ b. visible_to
+          (cond b (record it { visible = it.visible ++ [ shown ] }) it).visible queue stages access ≡ true)
         (sym new) (visible_last it.visible shown queue stages access fits)
-
-pub available_grows : (it : Write) (command : Command) (at : Subresource) → it.available ≡ true
-    → (memory_after it command at).available ≡ true
-available_grows it (types.Access _) _ is = is
-available_grows it (types.Barrier barrier) at is = go (covers barrier.range at && chains_to it.event barrier)
-  where
-    made : available_after it barrier (covers barrier.range at) ≡ true
-    made = ap (λ b. b || (covers barrier.range at
-      && (in_first_scope it.event barrier && contains barrier.source_access it.access))) is
-    go : (b : Bool) → (cond b
-        (showing (record it { available = available_after it barrier (covers barrier.range at) }) (shown_by barrier))
-        (record it { available = available_after it barrier (covers barrier.range at) })).available ≡ true
-    go false = made
-    go true = showing_keeps (record it { available = available_after it barrier (covers barrier.range at) })
-      (shown_by barrier) ∙ made
-available_grows it (Submit to) _ is = go it.only_host
-  where
-    go : (b : Bool) → (cond b
-        (showing it (record { queue = to; stages = ALL_STAGES; access = ALL_ACCESS })) it).available ≡ true
-    go false = is
-    go true = showing_keeps it (record { queue = to; stages = ALL_STAGES; access = ALL_ACCESS }) ∙ is
-available_grows it (Signal from_queue _ _) _ is = go (before_signal it.event from_queue)
-  where
-    go : (b : Bool) → (cond b (record it { available = true }) it).available ≡ true
-    go false = is
-    go true = refl
-available_grows it (Wait to timeline value stages) _ is = go (signalled_by it.event.signals timeline value)
-  where
-    go : (b : Bool) → (cond b
-        (showing it (record { queue = to; stages = stages; access = ALL_ACCESS })) it).available ≡ true
-    go false = is
-    go true = showing_keeps it (record { queue = to; stages = stages; access = ALL_ACCESS }) ∙ is
-available_grows it (HostWait timeline value) _ is = go (signalled_by it.event.signals timeline value)
-  where
-    go : (b : Bool) → (cond b
-        (showing it (record { queue = types.Host; stages = HOST_STAGE; access = host_access it.visible 0 })) it).available ≡ true
-    go false = is
-    go true = showing_keeps it (record { queue = types.Host; stages = HOST_STAGE; access = host_access it.visible 0 }) ∙ is
-
-showing_access : (it : Write) (shown : Visibility) → (showing it shown).access ≡ it.access
-showing_access it shown = grind
-
-pub same_access : (it : Write) (command : Command) (at : Subresource) → (memory_after it command at).access ≡ it.access
-same_access it command at = grind

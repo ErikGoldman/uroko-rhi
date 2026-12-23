@@ -1,12 +1,13 @@
 -- What each abstract access means, as `src/lib.rt` computes it.
 
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], bit_and, bit_or, cond, false, true, ℕ, ◌*◌, ◌+◌, ◌∷◌
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, cond, false, true, ℕ, ◌*◌, ◌+◌, ◌∷◌
 from Rattle.rhi.types use
     Clear, CopyDst, CopySrc, DepthRead, DepthWrite, Discard, HostRead, IndexRead, IndirectArgs, Load, Present,
-    RenderTarget, ShaderRead, ShaderReadWrite, ShaderWrite, Undefined, command-Access as Access, command-LoadOp as LoadOp,
-    AsyncCompute, Copies, Everything, Graphics, Shaders, Transfer, backend-QueueKind as QueueKind,
-    backend-WaitScope as WaitScope, command-Barrier as Barrier, command-Stages as Stages, command-Use as Use,
-    resource-ResourceRange as ResourceRange
+    RenderTarget, ShaderRead, ShaderReadWrite, ShaderWrite, Undefined, command-Access as Access,
+    command-LoadOp as LoadOp, AsyncCompute, Copies, Everything, Graphics, Shaders, Transfer,
+    backend-QueueKind as QueueKind, backend-WaitScope as WaitScope, command-Barrier as Barrier,
+    command-Stages as Stages, command-Use as Use, resource-ResourceRange as ResourceRange
 from Rattle.rhi.specs use Step, Synced, Touched
 use Rattle.rhi.types as types
 use Rattle.rhi_model.types as model
@@ -22,8 +23,10 @@ read_by Discard _ = 0
 
 abbrev pub meaning : Access → Meaning
 meaning Undefined = record { stages = 1023; access = 3968; layout = model.Undefined }
-meaning (RenderTarget load) = record { stages = 64; access = bit_or (read_by load 8) 256; layout = model.ColorAttachment }
-meaning (DepthWrite load) = record { stages = 40; access = bit_or (read_by load 16) 512; layout = model.DepthAttachment }
+meaning (RenderTarget load) = record { stages = 64; access = bit_or (read_by load 8) 256; layout =
+    model.ColorAttachment }
+meaning (DepthWrite load) = record { stages = 40; access = bit_or (read_by load 16) 512; layout =
+    model.DepthAttachment }
 meaning DepthRead = record { stages = 40; access = 16; layout = model.DepthReadOnly }
 meaning (ShaderRead stages) = record { stages = shader_stages stages; access = 4; layout = model.ShaderReadOnly }
 meaning (ShaderWrite stages) = record { stages = shader_stages stages; access = 128; layout = model.General }
@@ -33,7 +36,7 @@ meaning IndirectArgs = record { stages = 1; access = 1; layout = model.General }
 meaning CopySrc = record { stages = 256; access = 32; layout = model.CopySource }
 meaning CopyDst = record { stages = 256; access = 1024; layout = model.CopyDestination }
 meaning Present = record { stages = 64; access = 0; layout = model.Present }
-meaning HostRead = record { stages = 512; access = 2112; layout = model.General }
+meaning HostRead = record { stages = 1023; access = 2112; layout = model.General }
 
 abbrev pub queue : QueueKind → model.stream-Queue
 queue Graphics = model.Graphics
@@ -41,7 +44,7 @@ queue AsyncCompute = model.AsyncCompute
 queue Transfer = model.Transfer
 
 abbrev pub wait_stages : WaitScope → ℕ
-wait_stages Everything = 1023
+wait_stages Everything = 511
 wait_stages (Shaders stages) = shader_stages stages
 wait_stages Copies = 256
 
@@ -65,7 +68,7 @@ layout of use_as = cond (is_image of) (Some (meaning use_as).layout) None
 
 abbrev pub source : Access → Bool → Meaning
 source before is_waited_for =
-    cond is_waited_for (record { stages = 1023; access = 0; layout = (meaning before).layout }) (meaning before)
+    cond is_waited_for (record { stages = 511; access = 0; layout = (meaning before).layout }) (meaning before)
 
 abbrev pub barrier : model.stream-Queue → Barrier → model.stream-Barrier
 barrier on it = record {

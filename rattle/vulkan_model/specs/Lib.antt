@@ -1,0 +1,13 @@
+-- A formal model of the part of Vulkan 1.4 that the RHI uses, to be read beside the specification. Quotes are from its
+-- chapter "Synchronization and Cache Control" unless they say otherwise.
+--
+-- The model never promises more than the text does. Where it leaves a promise out, that can only make a program that is
+-- right look wrong.
+
+pub mod Commands
+pub from Commands use *
+pub mod Dependencies
+pub from Dependencies use *
+pub mod Usage
+pub mod Lemmas
+pub from Usage use *

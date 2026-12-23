@@ -6,5 +6,7 @@ pub mod Memory
 pub mod Recording
 pub mod Soundness
 pub mod Planning
+pub mod Handing
 pub mod Strategy
 pub mod Safety
+pub mod Own

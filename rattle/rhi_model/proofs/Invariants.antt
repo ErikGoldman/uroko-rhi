@@ -3,11 +3,11 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from RattleGenerated.Prelude use None, [], ◌++◌, ◌≡◌
 from Rattle.rhi_model.crate.given use
-    checker-run_each-given,
-    subresource-impl-Event-is_signalled_by-given, subresource-impl-Write-host_access-given,
-    subresource-impl-Write-is_visible_to-given, subresource-all_chain-given, subresource-all_reach-given,
-    subresource-events_after-given, subresource-without-given
-from Rattle.rhi_model.specs use all_chain, all_reach, events_after, host_access, run_each, signalled_by, visible_to, without
+    checker-run_each-given, subresource-impl-Event-is_signalled_by-given, subresource-impl-Write-host_access-given,
+    subresource-impl-Write-shown_to_host-given, subresource-impl-Write-is_visible_to-given, subresource-all_chain-given,
+    subresource-all_reach-given, subresource-events_after-given, subresource-without-given
+from Rattle.rhi_model.specs use
+    all_chain, all_reach, events_after, host_access, run_each, shown_to_host, signalled_by, visible_to, without
 
 abbrev pub subresource-impl-Event-is_signalled_by {𝓁} : subresource-impl-Event-is_signalled_by-given {𝓁, _}
 subresource-impl-Event-is_signalled_by = record {
@@ -23,7 +23,14 @@ subresource-impl-Write-is_visible_to = record {
 
 abbrev pub subresource-impl-Write-host_access {𝓁} : subresource-impl-Write-host_access-given {𝓁, _}
 subresource-impl-Write-host_access = record {
-  loop-seen = λ now. host_access now.seen-iterator now.access ≡ host_access now.self.now.visible 0;
+  loop-given = λ now. host_access now.given-iterator now.timeline now.value now.access
+    ≡ host_access now.self.now.handed now.timeline now.value 0;
+}
+
+abbrev pub subresource-impl-Write-shown_to_host {𝓁} : subresource-impl-Write-shown_to_host-given {𝓁, _}
+subresource-impl-Write-shown_to_host = record {
+  loop-seen = λ now.
+      shown_to_host now.seen-iterator now.queue now.access ≡ shown_to_host now.self.now.visible now.queue 0;
 }
 
 abbrev pub subresource-all_reach {𝓁} : subresource-all_reach-given {𝓁, _}
@@ -33,13 +40,14 @@ subresource-all_reach = record {
 
 abbrev pub subresource-all_chain {𝓁} : subresource-all_chain-given {𝓁, _}
 subresource-all_chain = record {
-  loop-read = λ now. all_chain now.read-iterator now.barrier.now ≡ all_chain now.reads.now now.barrier.now;
+  loop-read = λ now.
+      all_chain now.read-iterator now.barrier.now now.at ≡ all_chain now.reads.now now.barrier.now now.at;
 }
 
 abbrev pub subresource-events_after {𝓁} : subresource-events_after-given {𝓁, _}
 subresource-events_after = record {
-  loop-event = λ now. now.after ++ events_after now.event-iterator now.command.now
-    ≡ events_after now.args.events now.command.now;
+  loop-event = λ now. now.after ++ events_after now.event-iterator now.command.now now.at
+    ≡ events_after now.args.events now.command.now now.at;
 }
 
 abbrev pub subresource-without {𝓁} : subresource-without-given {𝓁, _}

@@ -12,10 +12,9 @@ from Rattle.rhi_framegraph.specs.Lemmas.Frames use batches_append
 from Rattle.rhi_framegraph.specs.Lemmas.Safety use always_accepted, never_a_hazard
 from Rattle.rhi_framegraph.specs.Lemmas.Uploads use accesses, copies_perform, upload_or_callers
 from Rattle.rhi_framegraph.specs.Lives use Lives
-from Rattle.rhi_framegraph.specs.Planning use
-    Joins, Planned, Plans, Table, any_overlap, joined, joins, nothing, starts
+from Rattle.rhi_framegraph.specs.Planning use Joins, Planned, Plans, Table, any_overlap, joined, joins, nothing, starts
 from Rattle.rhi_framegraph.specs.Recording use
-    All, AllHold, Held, Holding, Holds, IsSubmission, Submits, Uploads, Works, another, empty, idle, more, none,
+    All, AllHold, Held, Holding, Holds, IsSubmission, Submits, Syncs, Uploads, Works, another, empty, idle, more, none,
     upload_passes, upload_uses
 from Rattle.rhi_framegraph.specs.Streams use
     Made, Performs, PerformsAll, accesses_of, barriers_of, batch_of, batches_of, onto, passes_of, waits_of
@@ -39,7 +38,8 @@ events_append : (on : model.stream-Queue) (some others : List Step)
 events_append _ [] _ = refl
 events_append on (first ∷ rest) others = ap (λ l. event on first ∷ l) (events_append on rest others)
 
-events_synced : (on : QueueKind) (barriers : List Barrier) → events (queue on) (synced barriers) ≡ barriers_of on barriers
+events_synced : (on : QueueKind) (barriers : List Barrier)
+    → events (queue on) (synced barriers) ≡ barriers_of on barriers
 events_synced _ [] = refl
 events_synced on (first ∷ rest) =
     ap (λ l. event (queue on) (rhi.Synced first) ∷ l) (events_synced on rest)
@@ -61,6 +61,12 @@ records_works {Adds = Adds} {start = start} {after = after} {steps = steps} reco
     subst (λ s. Records Adds start s after)
       (append_assoc steps (touched done) (touched uses) ∙ ap (λ s. steps ++ s) (sym (touched_append done uses)))
       (rhi.more (records_works records works) adds)
+
+records_syncs : {L : Type 0} {Adds : Adding L} {start now after : L} {steps : List Step} (barriers : List Barrier)
+    → Records Adds start steps now → Syncs Adds now barriers after → Records Adds start (steps ++ synced barriers) after
+records_syncs {Adds = Adds} {start = start} {steps = steps} [] records same =
+    subst (λ s. Records Adds start s _) (sym (append-nil steps)) (subst (Records Adds start steps) (sym same) records)
+records_syncs (_ ∷ _) records adds = rhi.more records adds
 
 -- ---- Passes with what each of them made, in order
 
@@ -104,7 +110,8 @@ record Known (uploads : List Upload) (on : QueueKind) (passes : List PlannedPass
   are : events (queue on) steps ≡ with_made on passes made
   copies : EachCopies uploads on passes made
 
-known_append : {uploads : List Upload} (on : QueueKind) {some others : List PlannedPass} {steps more_ : List Step} → Known uploads on some steps
+known_append : {uploads : List Upload} (on : QueueKind) {some others : List PlannedPass} {steps more_ : List Step}
+    → Known uploads on some steps
     → Known uploads on others more_ → Known uploads on (some ++ others) (steps ++ more_)
 known_append {uploads} on {some} {others} {steps} {more_} one other = record {
   made = one.made ++ other.made;
@@ -117,7 +124,8 @@ known_append {uploads} on {some} {others} {steps} {more_} one other = record {
 }
 
 known_pass : {uploads : List Upload} (on : QueueKind) (planned : PlannedPass) (uses : List Use)
-    → Uploads uploads planned uses → Known uploads on [ planned ] (synced planned.barriers ++ touched uses)
+    → ((upload : Upload) → get_elem? uploads planned.pass ≡ Some upload → uses ≡ upload_uses upload)
+        → Known uploads on [ planned ] (synced planned.barriers ++ touched uses)
 known_pass on planned uses did = record {
   made = [ accesses on uses ];
   one_each = refl;
@@ -130,7 +138,8 @@ known_pass on planned uses did = record {
 
 -- ---- Lists
 
-record Kept {L : Type 0} (Fresh : QueueKind → L → Type 0) (Adds : Adding L) (uploads : List Upload) (on : QueueKind) (passes : List PlannedPass) (list : L)
+record Kept {L : Type 0} (Fresh : QueueKind → L → Type 0) (Adds : Adding L) (uploads : List Upload) (on : QueueKind)
+    (passes : List PlannedPass) (list : L)
     : Type 0 where
   start : L
   steps : List Step
@@ -140,7 +149,7 @@ record Kept {L : Type 0} (Fresh : QueueKind → L → Type 0) (Adds : Adding L) 
 
 kept : {L : Type 0} {Fresh : QueueKind → L → Type 0} {Adds : Adding L} {uploads : List Upload} (on : QueueKind)
     {passes : List PlannedPass} {uses : List (List Use)} {list : L}
-    → Holds (Fresh on) Adds (Uploads uploads) passes uses list → Kept Fresh Adds uploads on passes list
+    → Holds (Fresh on) Adds (Uploads Adds uploads) passes uses list → Kept Fresh Adds uploads on passes list
 kept _ {list = list} (empty fresh) = record {
   start = list; steps = []; fresh = fresh; records = rhi.nothing;
   known = record { made = []; one_each = refl; are = refl; copies = tt };
@@ -153,15 +162,16 @@ kept {Fresh = Fresh} {Adds = Adds} {uploads = uploads} on {list = list} (another
       fresh = before.fresh;
       records = subst (λ s. Records Adds before.start s list)
         (append_assoc before.steps (synced planned.barriers) (touched uses))
-        (records_works (rhi.more before.records added.barriers) added.works);
-      known = known_append on before.known (known_pass on planned uses did);
+        (records_works (records_syncs planned.barriers before.records added.barriers) added.works);
+      known = known_append on before.known (known_pass on planned uses (λ upload is. (did upload is).0));
     }
 
 all_kept : {L : Type 0} {Fresh : QueueKind → L → Type 0} {Adds : Adding L} {uploads : List Upload} (on : QueueKind)
     (lists : List L) (chunks : List (List PlannedPass)) → AllHold (Held Fresh Adds uploads on) lists chunks
     → (steps : List Step) × Recorded (Fresh on) Adds lists steps × Known uploads on (joined chunks) steps
 all_kept {uploads = uploads} on [] chunks nothing_ = ([], submitted.none,
-    subst (λ c. Known uploads on (joined c) []) (sym nothing_) (record { made = []; one_each = refl; are = refl; copies = tt }))
+    subst (λ c. Known uploads on (joined c) []) (sym nothing_)
+        (record { made = []; one_each = refl; are = refl; copies = tt }))
 all_kept {Fresh = Fresh} {uploads = uploads} on (list ∷ lists) chunks (first, rest, chunks_are, held, others) =
     let it = kept {Fresh = Fresh} {uploads = uploads} on held.1 in
     let (steps, recorded, known) = all_kept {Fresh = Fresh} {uploads = uploads} on lists rest others in
@@ -170,18 +180,19 @@ all_kept {Fresh = Fresh} {uploads = uploads} on (list ∷ lists) chunks (first, 
 
 -- ---- The passes' places
 
-abbrev Numbered : ℕ → List PlannedPass → Type 0
+abbrev pub Numbered : ℕ → List PlannedPass → Type 0
 Numbered _ [] = ⊤
 Numbered from_ (first ∷ rest) = (first.pass ≡ from_) × Numbered (suc from_) rest
 
-abbrev passes_in : List Batch → List PlannedPass
+abbrev pub passes_in : List Batch → List PlannedPass
 passes_in [] = []
 passes_in (first ∷ rest) = first.passes ++ passes_in rest
 
-passes_in_append : (some : List Batch) (last : Batch) → passes_in (some ++ [ last ]) ≡ passes_in some ++ last.passes
+pub passes_in_append : (some : List Batch) (last : Batch) → passes_in (some ++ [ last ]) ≡ passes_in some ++ last.passes
 passes_in_append [] last = append-nil last.passes
 passes_in_append (first ∷ rest) last =
-    ap (λ l. first.passes ++ l) (passes_in_append rest last) ∙ sym (append_assoc first.passes (passes_in rest) last.passes)
+    ap (λ l. first.passes ++ l) (passes_in_append rest last)
+        ∙ sym (append_assoc first.passes (passes_in rest) last.passes)
 
 numbered_append : (from_ : ℕ) (some others : List PlannedPass) → Numbered from_ some
     → Numbered (from_ + length some) others → Numbered from_ (some ++ others)
@@ -189,7 +200,7 @@ numbered_append from_ [] others _ rest = subst (λ n. Numbered n others) (omega)
 numbered_append from_ (first ∷ some) others (is, later) rest =
     (is, numbered_append (suc from_) some others later (subst (λ n. Numbered n others) (omega) rest))
 
-numbered_split : (from_ : ℕ) (some others : List PlannedPass) → Numbered from_ (some ++ others)
+pub numbered_split : (from_ : ℕ) (some others : List PlannedPass) → Numbered from_ (some ++ others)
     → Numbered from_ some × Numbered (from_ + length some) others
 numbered_split from_ [] others all = (tt, subst (λ n. Numbered n others) (omega) all)
 numbered_split from_ (first ∷ some) others (is, later) =
@@ -198,7 +209,8 @@ numbered_split from_ (first ∷ some) others (is, later) =
 
 one_joins : (batches : List Batch) (before after : Batch) (count : ℕ) (barriers : List Barrier)
     → after.passes ≡ before.passes ++ [ record { pass = count; barriers = barriers } ]
-    → passes_in (batches ++ [ after ]) ≡ passes_in (batches ++ [ before ]) ++ [ record { pass = count; barriers = barriers } ]
+    → passes_in (batches ++ [ after ]) ≡ passes_in
+        (batches ++ [ before ]) ++ [ record { pass = count; barriers = barriers } ]
 one_joins batches before after count barriers is =
     passes_in_append batches after ∙ ap (λ l. passes_in batches ++ l) is
       ∙ sym (append_assoc (passes_in batches) before.passes [ record { pass = count; barriers = barriers } ])
@@ -210,7 +222,7 @@ next_number list count barriers numbered same =
     numbered_append 0 list [ record { pass = count; barriers = barriers } ] numbered (omega only same, tt)
 
 -- The planner numbers the passes in order, over all of the submissions.
-planned_numbered : {table : Table} {first : Signalled} {passes : List Pass} {after : Table} {signalled : Signalled}
+pub planned_numbered : {table : Table} {first : Signalled} {passes : List Pass} {after : Table} {signalled : Signalled}
     {batches : List Batch} → Planned table first passes after signalled batches
     → Numbered 0 (passes_in batches) × (length (passes_in batches) ≡ length passes)
 planned_numbered nothing = (tt, refl)
@@ -223,7 +235,8 @@ planned_numbered (joins {done} {batches} {batch} {batch'} pass planned it) =
 planned_numbered (starts {done} {batches} {batch} {batch'} pass planned _ new _ it) =
     let (numbered, same) = planned_numbered planned in
     let before : passes_in (batches ++ [ batch ]) ≡ passes_in batches =
-      passes_in_append batches batch ∙ ap (λ l. passes_in batches ++ l) new.passes_are ∙ append-nil (passes_in batches) in
+      passes_in_append batches batch ∙ ap (λ l. passes_in batches ++ l) new.passes_are
+          ∙ append-nil (passes_in batches) in
     let more_ = one_joins batches batch batch' (length done) it.barriers it.passes_are
       ∙ ap (λ l. l ++ [ record { pass = length done; barriers = it.barriers } ]) before in
     (subst (Numbered 0) (sym more_) (next_number _ (length done) it.barriers numbered same),
@@ -242,10 +255,12 @@ made_before [] _ _ never = absurd (omega only never)
 made_before (_ ∷ _) _ zero _ = refl
 made_before (_ ∷ rest) more_ (suc pass) within = made_before rest more_ pass (omega only within)
 
-made_after : (made more_ : List (List model.stream-Access)) (pass : ℕ) → made_at (made ++ more_) (length made + pass) ≡ made_at more_ pass
+made_after : (made more_ : List (List model.stream-Access)) (pass : ℕ)
+    → made_at (made ++ more_) (length made + pass) ≡ made_at more_ pass
 made_after [] more_ pass = ap (made_at more_) (omega)
 made_after (first ∷ rest) more_ pass =
-    ap (made_at (first ∷ (rest ++ more_))) (let next : length (first ∷ rest) + pass ≡ suc (length rest + pass) = omega in next)
+    ap (made_at (first ∷ (rest ++ more_))) (let next : length (first ∷ rest) + pass ≡ suc (length rest + pass) =
+        omega in next)
       ∙ made_after rest more_ pass
 
 -- Only the numbers of the list's own passes matter.
@@ -275,9 +290,11 @@ batches_agree one other from_ (first ∷ rest) numbered agree =
     let there = batches_agree one other (from_ + length first.passes) rest later (λ place within.
       ap one (let e : (from_ + length first.passes) + place ≡ from_ + (length first.passes + place) = omega in e)
         ∙ agree (length first.passes + place) (omega only (within, long))
-        ∙ ap other (let e : from_ + (length first.passes + place) ≡ (from_ + length first.passes) + place = omega in e)) in
+        ∙ ap other (let e : from_ + (length first.passes + place) ≡ (from_ + length first.passes) + place =
+            omega in e)) in
     ap (λ p. ((model.Submit (queue first.queue) ∷ waits_of first.queue first.waits)
-        ++ (p ++ [ model.Signal (queue first.queue) first.signal.timeline first.signal.value ])) ++ batches_of one rest) here
+        ++ (p ++ [ model.Signal
+            (queue first.queue) first.signal.timeline first.signal.value ])) ++ batches_of one rest) here
       ∙ ap (λ l. batch_of other first ++ l) there
 
 -- The passes numbered from there on made what the list says.
@@ -302,7 +319,8 @@ stream on waits middle signals = (model.Submit (queue on) ∷ waits_of on waits)
 submission_is_batch : {L : Type 0} {H : Holding L} {uploads : List Upload} (submitted_ : QueueKind × Submission L)
     (batch : Batch) (it : IsSubmission H submitted_ batch) (steps : List Step)
     (known : Known uploads batch.queue (joined it.chunks) steps) (from_ : ℕ) (all : Made) → Numbered from_ batch.passes
-    → ((place : ℕ) → all (from_ + place) ≡ made_at known.made place) → batch_of all batch ≡ submission_of submitted_ steps
+    → ((place : ℕ) → all (from_ + place) ≡ made_at known.made place)
+        → batch_of all batch ≡ submission_of submitted_ steps
 submission_is_batch submitted_ batch it steps known from_ all numbered agree =
     let passes : passes_of batch.queue all batch.passes ≡ events (queue batch.queue) steps =
       made_are batch.queue from_ batch.passes known.made all numbered (ap length it.passes_are ∙ known.one_each) agree
@@ -312,20 +330,20 @@ submission_is_batch submitted_ batch it steps known from_ all numbered agree =
       ∙ ap (λ g. stream batch.queue submitted_.1.waits (events (queue batch.queue) steps) g) (sym it.signals_are)
       ∙ ap (λ on. stream on submitted_.1.waits (events (queue on) steps) submitted_.1.signals) (sym it.queue_is)
 
-abbrev each_on : QueueKind → List PlannedPass → List QueueKind
+abbrev pub each_on : QueueKind → List PlannedPass → List QueueKind
 each_on _ [] = []
 each_on on (_ ∷ rest) = on ∷ each_on on rest
 
 -- Each pass's queue.
-abbrev queues_in : List Batch → List QueueKind
+abbrev pub queues_in : List Batch → List QueueKind
 queues_in [] = []
 queues_in (first ∷ rest) = each_on first.queue first.passes ++ queues_in rest
 
-abbrev queues_of : List Pass → List QueueKind
+abbrev pub queues_of : List Pass → List QueueKind
 queues_of [] = []
 queues_of (first ∷ rest) = first.queue ∷ queues_of rest
 
-queues_in_append : (some : List Batch) (last : Batch)
+pub queues_in_append : (some : List Batch) (last : Batch)
     → queues_in (some ++ [ last ]) ≡ queues_in some ++ each_on last.queue last.passes
 queues_in_append [] last = append-nil (each_on last.queue last.passes)
 queues_in_append (first ∷ rest) last =
@@ -341,11 +359,11 @@ queues_of_append : (some : List Pass) (last : Pass) → queues_of (some ++ [ las
 queues_of_append [] _ = refl
 queues_of_append (first ∷ rest) last = ap (λ l. first.queue ∷ l) (queues_of_append rest last)
 
-length_each_on : (on : QueueKind) (passes : List PlannedPass) → length (each_on on passes) ≡ length passes
+pub length_each_on : (on : QueueKind) (passes : List PlannedPass) → length (each_on on passes) ≡ length passes
 length_each_on _ [] = refl
 length_each_on on (_ ∷ rest) = ap suc (length_each_on on rest)
 
-length_queues : (batches : List Batch) → length (queues_in batches) ≡ length (passes_in batches)
+pub length_queues : (batches : List Batch) → length (queues_in batches) ≡ length (passes_in batches)
 length_queues [] = refl
 length_queues (first ∷ rest) =
     length-append (each_on first.queue first.passes) (queues_in rest)
@@ -363,7 +381,7 @@ one_joins_queue {pass} {before = before} {after_ = after_} batches it =
       ∙ ap (λ q. queues_in batches ++ (each_on before.queue before.passes ++ [ q ])) it.same_queue_
       ∙ sym (append_assoc (queues_in batches) (each_on before.queue before.passes) [ pass.queue ])
 
-planned_queues : {table : Table} {first : Signalled} {passes : List Pass} {after : Table} {signalled : Signalled}
+pub planned_queues : {table : Table} {first : Signalled} {passes : List Pass} {after : Table} {signalled : Signalled}
     {batches : List Batch} → Planned table first passes after signalled batches → queues_in batches ≡ queues_of passes
 planned_queues nothing = refl
 planned_queues (joins {done} {batches = batches} {batch} pass planned it) =
@@ -377,7 +395,7 @@ planned_queues (starts {done} {batches = batches} {batch} pass planned _ new _ i
       ∙ sym (queues_of_append done pass)
 
 -- The planner takes no pass whose uses overlap.
-abbrev Apart : List Pass → Type 0
+abbrev pub Apart : List Pass → Type 0
 Apart passes = All (λ pass. any_overlap pass.uses ≡ false) passes
 
 apart_pushed : (passes : List Pass) (last : Pass) → Apart passes → any_overlap last.uses ≡ false
@@ -385,13 +403,13 @@ apart_pushed : (passes : List Pass) (last : Pass) → Apart passes → any_overl
 apart_pushed [] _ _ it = (it, tt)
 apart_pushed (_ ∷ rest) last (first, others) it = (first, apart_pushed rest last others it)
 
-planned_apart : {table : Table} {first : Signalled} {passes : List Pass} {after : Table} {signalled : Signalled}
+pub planned_apart : {table : Table} {first : Signalled} {passes : List Pass} {after : Table} {signalled : Signalled}
     {batches : List Batch} → Planned table first passes after signalled batches → Apart passes
 planned_apart nothing = tt
 planned_apart (joins {done} pass planned it) = apart_pushed done pass (planned_apart planned) it.no_overlap
 planned_apart (starts {done} pass planned _ _ _ it) = apart_pushed done pass (planned_apart planned) it.no_overlap
 
-apart_at : (passes : List Pass) (index : ℕ) (pass : Pass) → Apart passes → get_elem? passes index ≡ Some pass
+pub apart_at : (passes : List Pass) (index : ℕ) (pass : Pass) → Apart passes → get_elem? passes index ≡ Some pass
     → any_overlap pass.uses ≡ false
 apart_at [] _ _ _ is = absurd (grind only is)
 apart_at (first ∷ _) zero pass (it, _) is =
@@ -399,7 +417,7 @@ apart_at (first ∷ _) zero pass (it, _) is =
     subst (λ (p : Pass). any_overlap p.uses ≡ false) same it
 apart_at (_ ∷ rest) (suc index) pass (_, others) is = apart_at rest index pass others is
 
-queue_at : (passes : List Pass) (index : ℕ) (pass : Pass) → get_elem? passes index ≡ Some pass
+pub queue_at : (passes : List Pass) (index : ℕ) (pass : Pass) → get_elem? passes index ≡ Some pass
     → get_elem? (queues_of passes) index ≡ Some pass.queue
 queue_at [] _ _ is = absurd (grind only is)
 queue_at (first ∷ _) zero pass is = 
@@ -407,7 +425,7 @@ queue_at (first ∷ _) zero pass is =
     ap (λ (p : Pass). Some p.queue) same
 queue_at (_ ∷ rest) (suc index) pass is = queue_at rest index pass is
 
-split_at : {A : Type 0} (some others : List A) (place : ℕ) (it : A) → get_elem? (some ++ others) place ≡ Some it
+pub split_at : {A : Type 0} (some others : List A) (place : ℕ) (it : A) → get_elem? (some ++ others) place ≡ Some it
     → ((place < length some) × (get_elem? some place ≡ Some it))
       ⊎ ((own : ℕ) × (place ≡ length some + own) × (get_elem? others own ≡ Some it))
 split_at [] _ place _ is = inr (place, omega, is)
@@ -450,11 +468,13 @@ got : {L : Type 0} {Fresh : QueueKind → L → Type 0} {Adds : Adding L} {uploa
 got Submits.none _ = record {
   all = []; one_each = refl; streamed = submitted.nothing; copies = λ _ _ _ _ is. absurd (grind only is);
 }
-got {Fresh = Fresh} {Adds = Adds} {uploads = uploads} (Submits.another {submissions} {batches} submitted_ batch before it) numbered =
+got {Fresh = Fresh} {Adds = Adds} {uploads = uploads}
+    (Submits.another {submissions} {batches} submitted_ batch before it) numbered =
     let (own, last) = numbered_split 0 (passes_in batches) batch.passes
       (subst (Numbered 0) (passes_in_append batches batch) numbered) in
     let so_far = got before own in
-    let (steps, recorded, known) = all_kept {Fresh = Fresh} {uploads = uploads} batch.queue submitted_.1.lists it.chunks it.lists_hold in
+    let (steps, recorded, known) = all_kept {Fresh = Fresh} {uploads =
+        uploads} batch.queue submitted_.1.lists it.chunks it.lists_hold in
     let all = so_far.all ++ known.made in
     let earlier : batches_of (made_at so_far.all) batches ≡ batches_of (made_at all) batches =
       batches_agree (made_at so_far.all) (made_at all) 0 batches own (λ place within.
@@ -483,7 +503,8 @@ got {Fresh = Fresh} {Adds = Adds} {uploads = uploads} (Submits.another {submissi
         let many : length so_far.all ≡ length (queues_in batches) = so_far.one_each ∙ sym (length_queues batches) in
         elim (split_at (queues_in batches) (each_on batch.queue batch.passes) place on on_is_) [
             inl (within, there) ↦
-              made_before so_far.all known.made place (omega only (within, many)) ∙ so_far.copies place upload on found there
+              made_before so_far.all known.made place (omega only (within, many))
+                  ∙ so_far.copies place upload on found there
           | inr (own_place, place_is, there) ↦
               ap (made_at all) (let e : place ≡ length so_far.all + own_place = omega only (place_is, many) in e)
                 ∙ made_after so_far.all known.made own_place
@@ -519,7 +540,8 @@ plan_is_submitted {uploads = uploads} {passes = passes} {plan = plan} (planned, 
             subst (Performs at pass) (sym made)
               (subst (λ p. Performs at p (accesses Transfer (upload_uses upload))) (sym pass_is)
                 (copies_perform at upload
-                  (subst (λ (p : Pass). any_overlap p.uses ≡ false) pass_is (apart_at _ index pass (planned_apart planned) is))))
+                  (subst (λ (p : Pass). any_overlap p.uses ≡ false) pass_is
+                      (apart_at _ index pass (planned_apart planned) is))))
         | inr (own, index_is, found) ↦
             subst (λ i. Performs at pass (made_at it.all i)) (sym index_is) (performs own pass found)
       ])

@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "guarantees",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//rhi",
+        "//rhi_framegraph",
+        "//rhi_model",
+        "//rhi_semantics",
+        "//rhi_vulkan",
+        "//vulkan_model",
+        "@rattle//library/std",
+    ],
+)

@@ -1,0 +1,72 @@
+-- Vulkan's timelines move as the model's do, so what can't deadlock there can't here.
+
+from RattleGenerated.Prelude use List, [], inl, inr, ℕ, ◌∷◌
+use Rattle.rhi_model.specs.Ordering as model
+use Rattle.rhi_model.specs.Timelines as timelines
+use Rattle.rhi_model.types as rhi
+from Rattle.vulkan_model.specs use
+    AllLess, History, Reaches, Timely, host_wait, makes, pipeline_barrier, signal, submit, wait
+use Rattle.vulkan_model.specs as vulkan
+
+-- The commands of the two that signal or wait are the same ones.
+pub data Paced : model.History → History → Type 0 where
+  start : Paced [] []
+  accesses : {history : model.History} {told : History} (it : rhi.stream-Access) → Paced history told
+      → Paced (rhi.Access it ∷ history) told
+  orders : {history : model.History} {told : History} (it : rhi.stream-Barrier) → Paced history told
+      → Paced (rhi.Barrier it ∷ history) told
+  submits : {history : model.History} {told : History} (queue : rhi.stream-Queue) → Paced history told
+      → Paced (rhi.Submit queue ∷ history) told
+  made : {history : model.History} {told : History} (it : vulkan.Access) → Paced history told
+      → Paced history (makes it ∷ told)
+  barriers : {history : model.History} {told : History} (queue : ℕ) (all : List vulkan.Dependency) → Paced history told
+      → Paced history (pipeline_barrier queue all ∷ told)
+  submitted : {history : model.History} {told : History} (queue : ℕ) → Paced history told
+      → Paced history (submit queue ∷ told)
+  signals : {history : model.History} {told : History} (queue : rhi.stream-Queue) (queue' timeline value flags : ℕ)
+      → Paced history told → Paced (rhi.Signal queue timeline value ∷ history)
+          (signal queue' timeline value flags ∷ told)
+  waits : {history : model.History} {told : History} (queue : rhi.stream-Queue) (queue' timeline value mask flags : ℕ)
+      → Paced history told → Paced (rhi.Wait queue timeline value mask ∷ history)
+          (wait queue' timeline value flags ∷ told)
+  host_waits : {history : model.History} {told : History} (timeline value : ℕ) → Paced history told
+      → Paced (rhi.HostWait timeline value ∷ history) (host_wait timeline value ∷ told)
+
+reaches : {history : model.History} {told : History} (timeline value : ℕ) → Paced history told
+    → timelines.Reaches timeline value history → Reaches timeline value told
+reaches _ _ start is = is
+reaches timeline value (accesses _ rest) is = reaches timeline value rest is
+reaches timeline value (orders _ rest) is = reaches timeline value rest is
+reaches timeline value (submits _ rest) is = reaches timeline value rest is
+reaches timeline value (made _ rest) is = reaches timeline value rest is
+reaches timeline value (barriers _ _ rest) is = reaches timeline value rest is
+reaches timeline value (submitted _ rest) is = reaches timeline value rest is
+reaches timeline value (signals _ _ _ _ _ rest) (inl here) = inl here
+reaches timeline value (signals _ _ _ _ _ rest) (inr before) = inr (reaches timeline value rest before)
+reaches timeline value (waits _ _ _ _ _ _ rest) is = reaches timeline value rest is
+reaches timeline value (host_waits _ _ rest) is = reaches timeline value rest is
+
+all_less : {history : model.History} {told : History} (timeline value : ℕ) → Paced history told
+    → timelines.AllLess timeline value history → AllLess timeline value told
+all_less _ _ start _ = tt
+all_less timeline value (accesses _ rest) is = all_less timeline value rest is
+all_less timeline value (orders _ rest) is = all_less timeline value rest is
+all_less timeline value (submits _ rest) is = all_less timeline value rest is
+all_less timeline value (made _ rest) is = all_less timeline value rest is
+all_less timeline value (barriers _ _ rest) is = all_less timeline value rest is
+all_less timeline value (submitted _ rest) is = all_less timeline value rest is
+all_less timeline value (signals _ _ _ _ _ rest) (here, before) = (here, all_less timeline value rest before)
+all_less timeline value (waits _ _ _ _ _ _ rest) is = all_less timeline value rest is
+all_less timeline value (host_waits _ _ rest) is = all_less timeline value rest is
+
+pub timely : {history : model.History} {told : History} → Paced history told → timelines.Timely history → Timely told
+timely start _ = tt
+timely (accesses _ rest) is = timely rest is
+timely (orders _ rest) is = timely rest is
+timely (submits _ rest) is = timely rest is
+timely (made _ rest) is = timely rest is
+timely (barriers _ _ rest) is = timely rest is
+timely (submitted _ rest) is = timely rest is
+timely (signals _ _ timeline value _ rest) (less, before) = (all_less timeline value rest less, timely rest before)
+timely (waits _ _ timeline value _ _ rest) (reached, before) = (reaches timeline value rest reached, timely rest before)
+timely (host_waits timeline value rest) (reached, before) = (reaches timeline value rest reached, timely rest before)

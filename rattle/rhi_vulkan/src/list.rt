@@ -141,8 +141,8 @@ fn is_wide(format: IndexFormat) -> bool
 }
 
 impl CommandList for VulkanList {
-    ghost Fresh = { λ queue list. Holds list.commands [ Begin (specs.queue_index queue) ] };
-    ghost Adds = { λ before steps after. specs.commands.Adds before.commands steps after.commands };
+    ghost Fresh = { specs.commands.ListFresh };
+    ghost Adds = { specs.commands.ListAdds };
     ghost Does = { λ before call after. specs.commands.Does before.commands call after.commands };
 
     fn begin_rendering(&mut self, desc: &RenderingDesc) {

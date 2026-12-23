@@ -1,0 +1,112 @@
+-- What a queue or the CPU does, as far as synchronization can tell. A `History` has one order of everything that is
+-- submitted or done, with the latest first, in which each wait comes after the signal that it waits for.
+
+from RattleGenerated.Prelude use Bool, List, Option, [], eqb, false, leb, not, true, ℕ, ⊤, ◌&&◌, ◌-◌, ◌≡◌, ◌∷◌, ◌⊎◌
+from native.Bits use test_bit
+
+-- Whether the flag with this bit number is in the mask.
+abbrev pub Has : (mask bit : ℕ) → Type 0
+Has mask bit = test_bit mask bit ≡ true
+
+-- ---- The flags that have a meaning of their own here, by their bit numbers
+
+-- `VK_PIPELINE_STAGE_2_HOST_BIT`: "a pseudo-stage indicating execution on the host of reads/writes of device memory".
+abbrev pub HOST : ℕ
+HOST = 14
+
+-- `VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT`: "all operations performed by all commands supported on the queue it is used
+-- with".
+abbrev pub ALL_COMMANDS : ℕ
+ALL_COMMANDS = 16
+
+-- The accesses of `VkAccessFlagBits2` that write: SHADER_WRITE, COLOR_ATTACHMENT_WRITE, DEPTH_STENCIL_ATTACHMENT_WRITE,
+-- TRANSFER_WRITE and HOST_WRITE.
+abbrev pub WRITES : ℕ
+WRITES = 0x5540
+
+abbrev pub HOST_READ : ℕ
+HOST_READ = 13
+
+abbrev pub HOST_WRITE : ℕ
+HOST_WRITE = 14
+
+-- `VK_IMAGE_LAYOUT_UNDEFINED`
+abbrev pub UNDEFINED : ℕ
+UNDEFINED = 0
+
+-- ---- Memory
+
+-- A buffer as a whole, or one subresource of an image. No two share memory. All are created with
+-- `VK_SHARING_MODE_CONCURRENT` for the queue families that use them, so that no queue has to hand one over.
+pub data Memory : Type 0 where
+  of_buffer : (buffer : ℕ) → Memory
+  of_image : (image mip layer : ℕ) → Memory
+
+-- What a command names: `VkBufferMemoryBarrier2` with its whole buffer, or a `VkImageSubresourceRange`.
+pub data Extent : Type 0 where
+  whole_buffer : (buffer : ℕ) → Extent
+  subresources : (image first_mip mips first_layer layers : ℕ) → Extent
+
+abbrev pub within : (first count index : ℕ) → Bool
+within first count index = leb first index && not (leb count (index - first))
+
+abbrev pub covers : Extent → Memory → Bool
+covers (whole_buffer buffer) (of_buffer other) = eqb buffer other
+covers (subresources image first_mip mips first_layer layers) (of_image other mip layer) =
+    eqb image other && (within first_mip mips mip && within first_layer layers layer)
+covers _ _ = false
+
+-- ---- Commands
+
+pub data Place : Type 0 where
+  on_host : Place
+  on_queue : ℕ → Place
+
+-- One access of an action command, over all of the stages that make it. Commands that read in stages which needn't
+-- finish together make an access for each.
+pub record Access : Type 0 where
+  pub place : Place
+  -- As in `VkPipelineStageFlags2`, by the stages that really run
+  pub stages : ℕ
+  -- As in `VkAccessFlags2`
+  pub access : ℕ
+  pub extent : Extent
+  -- The layout that the command was told an image has.
+  pub layout : Option ℕ
+
+pub record Transition : Type 0 where
+  pub old : ℕ
+  pub new : ℕ
+
+-- `VkBufferMemoryBarrier2` or `VkImageMemoryBarrier2`
+pub record Dependency : Type 0 where
+  pub source_stages : ℕ
+  pub source_access : ℕ
+  pub destination_stages : ℕ
+  pub destination_access : ℕ
+  pub extent : Extent
+  pub transition : Option Transition
+
+pub data Command : Type 0 where
+  makes : Access → Command
+  -- `vkCmdPipelineBarrier2`, with every barrier of its `VkDependencyInfo`
+  pipeline_barrier : (queue : ℕ) → List Dependency → Command
+  -- `vkQueueSubmit2`: what the queue does next is of a new submission.
+  submit : (queue : ℕ) → Command
+  -- An element of `VkSubmitInfo2::pSignalSemaphoreInfos` or of its `pWaitSemaphoreInfos`, for a timeline semaphore
+  signal : (queue semaphore value stages : ℕ) → Command
+  wait : (queue semaphore value stages : ℕ) → Command
+  -- `vkWaitSemaphores`, once it has returned `VK_SUCCESS`
+  host_wait : (semaphore value : ℕ) → Command
+
+abbrev pub History : Type 0
+History = List Command
+
+-- One of them does.
+abbrev pub Any : {A : Type 0} → (A → Type 0) → List A → Type 0
+Any _ [] = ⊥
+Any P (first ∷ rest) = P first ⊎ Any P rest
+
+abbrev pub Every : {A : Type 0} → (A → Type 0) → List A → Type 0
+Every _ [] = ⊤
+Every P (first ∷ rest) = P first × Every P rest

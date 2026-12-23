@@ -2,17 +2,18 @@
 -- wrong layout, or reads undefined contents.
 
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], bit_and, bit_or, cond, eqb, false, inl, inr, not, refl, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌≤◌, ◌⊎◌
+    Bool, None, Option, Some, [], bit_and, bit_or, cond, eqb, false, inl, inr, not, refl, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌-◌,
+    ◌^◌, ◌||◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌≤◌, ◌⊎◌
 from Rattle.rhi_model.specs.Lemmas.Masks use
-    both, contains_has, contains_if, contains_trans, either, has_and, has_none, has_or, meets_has, meets_if, now_on, or_left,
-    or_right,
-    same_queue_is, same_queue_refl, some_bit
-from Rattle.rhi_model.specs.Lemmas.Planning use
-    available_grows, showing_keeps, showing_shows, signalled_later, signals_grow, visible_grows, visible_part
-from Rattle.rhi_model.specs.Lemmas.Soundness use Among, accepted_is_hazard_free
+    both, contains_has, contains_if, contains_trans, has_and, has_none, has_or, meets_has, meets_if, now_on,
+    same_queue_refl, some_bit
+from Rattle.rhi_model.specs.Lemmas.Handing use IsGiven, gives_all, handed_grows, signal_gives
+from Rattle.rhi_model.specs.Lemmas.Memory use handing_keeps_host
+from Rattle.rhi_model.specs.Lemmas.Planning use showing_shows, signalled_later, signals_grow, visible_part
+from Rattle.rhi_model.specs.Lemmas.Soundness use accepted_is_hazard_free
 from Rattle.rhi_model.specs.Lemmas.Strategy use
     Each, KnowsSignals, OpenRead, OpenWrite, ReadyRead, ReadyWrite, all_chain_if, all_reach_if, among_recorded,
-    contains_grows, each_follows, each_map, leads, leads_before_signal, leads_grows, leads_if_reached, makes_available,
+    contains_grows, each_follows, each_map, leads, leads_before_signal, leads_grows, leads_if_reached, leaves,
     open_grows, open_is_ready, ready_grows, signal_reaches, signals_known
 from Rattle.rhi_model.specs.Ordering use
     Event, Has, HazardFree, History, IsTransition, Makes, accesses, runs_all, then_runs, transitions
@@ -20,11 +21,12 @@ from Rattle.rhi_model.specs.Planning use
     AllBelow, IsPartOf, OnlyReads, Phase, Safe, Use, barrier_between, handed, host_use, hosted, keeps_contents, lent,
     offered, opened, ready
 from Rattle.rhi_model.specs.State use
-    ALL_ACCESS, ALL_STAGES, HOST_ACCESS, HOST_STAGE, READ_ACCESS, WRITE_ACCESS, all_chain, all_reach, allows,
-    available_after, before_signal, chains_to, contains, covers, event_after, events_after, following, has_layout, is_host, is_only_host,
-    layout_allows, makes_way, may_transition, meets, memory_after, needed, new_event, new_state, on, reaching, recording, runs,
-    runs_transition, same_layout, same_queue, showing, shown_by, shows, signalled_by, transition_event, transitioning,
-    host_access, visible_to, well_formed, without, write_after, write_by, write_by_transition, writes
+    ALL_ACCESS, ALL_STAGES, DEVICE_STAGES, HOST_ACCESS, HOST_STAGE, READ_ACCESS, WRITE_ACCESS, all_reach, allows,
+    before_signal, chains_to, contains, covers, event_after, following, handing, has_layout, is_host, is_only_host,
+    layout_allows, makes_way, may_transition, meets, memory_after, needed, new_event, new_state, on, reaching,
+    recording, runs, runs_transition, same_layout, same_queue, showing, shown_by, shown_to_host, shows, signalled_by,
+    transition_event, transitioning, host_access, visible_to, well_formed, without, waits_for, write_after, write_by,
+    write_by_transition, writes
 from Rattle.rhi_model.types use
     Host, HostWait, Signal, Submit, Undefined, Wait, stream-Access as Access, stream-Barrier as Barrier,
     stream-Command as Command, stream-Layout as Layout, stream-Queue as Queue, stream-Range as Range,
@@ -45,19 +47,19 @@ pub record HostWrite (only_host : Bool) (it : Write) : Type 0 where
   pub only : only_host ≡ true → it.only_host ≡ true
 
 pub record Offered (timeline value : ℕ) (it : Write) : Type 0 where
-  pub by : Queue
-  pub visible : visible_to it.visible by HOST_STAGE HOST_ACCESS ≡ true
-  pub available : it.available ≡ true
+  pub given : IsGiven it timeline value
   pub signalled : signalled_by it.event.signals timeline value ≡ true
 
 abbrev pub Holds : Bool → Phase → State → Type 0
 Holds is_image (ready queue use_ defined) state =
-    Fits is_image use_ defined state × (is_host queue ≡ false) × Each state (ReadyWrite queue use_) (ReadyRead queue use_)
+    Fits is_image use_ defined state × (is_host queue ≡ false)
+        × Each state (ReadyWrite queue use_) (ReadyRead queue use_)
 Holds is_image (opened queue use_ defined) state =
     Fits is_image use_ defined state × (is_host queue ≡ false) × Each state (OpenWrite queue use_) (OpenRead queue use_)
 Holds is_image (handed queue use_ defined timeline value) state =
-    Fits is_image use_ defined state × (is_host queue ≡ false) × Each state (ReadyWrite queue use_) (ReadyRead queue use_)
-      × Each state (λ it. (it.available ≡ true) × (signalled_by it.event.signals timeline value ≡ true))
+    Fits is_image use_ defined state × (is_host queue ≡ false)
+        × Each state (ReadyWrite queue use_) (ReadyRead queue use_)
+      × Each state (λ it. signalled_by it.event.signals timeline value ≡ true)
           (λ it. signalled_by it.signals timeline value ≡ true)
 Holds is_image (hosted only_host defined) state =
     (is_image ≡ false) × (state.defined ≡ defined) × Each state (HostWrite only_host) (OpenRead Host host_use)
@@ -103,7 +105,7 @@ quiet _ (Wait _ _ _ _) _ = inl refl
 quiet _ (HostWait _ _) _ = inl refl
 
 showing_only : (it : Write) (shown : types.subresource-Visibility) → (showing it shown).only_host ≡ it.only_host
-showing_only it shown = go (it.available && not (visible_to it.visible shown.queue shown.stages shown.access))
+showing_only it shown = go (not (visible_to it.visible shown.queue shown.stages shown.access))
   where
     go : (b : Bool) → (cond b (record it { visible = it.visible ++ [ shown ] }) it).only_host ≡ it.only_host
     go false = refl
@@ -112,24 +114,25 @@ showing_only it shown = go (it.available && not (visible_to it.visible shown.que
 only_host_stays : (it : Write) (command : Command) (at : Subresource)
     → (write_after it command at).only_host ≡ it.only_host
 only_host_stays _ (types.Access _) _ = refl
-only_host_stays it (types.Barrier barrier) at = go (covers barrier.range at && chains_to it.event barrier)
+only_host_stays it (types.Barrier barrier) at = go (covers barrier.range at && chains_to it.event barrier at)
   where
-    go : (b : Bool) → (cond b
-          (showing (record it { available = available_after it barrier (covers barrier.range at) }) (shown_by barrier))
-          (record it { available = available_after it barrier (covers barrier.range at) })).only_host ≡ it.only_host
+    go : (b : Bool) → (cond b (showing it (shown_by barrier)) it).only_host ≡ it.only_host
     go false = refl
-    go true = showing_only (record it { available = available_after it barrier (covers barrier.range at) }) (shown_by barrier)
+    go true = showing_only it (shown_by barrier)
 only_host_stays it (Submit to) _ = go it.only_host
   where
-    go : (b : Bool) → (cond b (showing it (record { queue = to; stages = ALL_STAGES; access = ALL_ACCESS })) it).only_host
+    go : (b : Bool)
+        → (cond b (showing it (record { queue = to; stages = ALL_STAGES; access = ALL_ACCESS })) it).only_host
         ≡ it.only_host
     go false = refl
     go true = showing_only it (record { queue = to; stages = ALL_STAGES; access = ALL_ACCESS })
-only_host_stays it (Signal queue _ _) _ = go (before_signal it.event queue)
+only_host_stays it (Signal queue timeline value) _ = go (before_signal it.event queue)
   where
-    go : (b : Bool) → (cond b (record it { available = true }) it).only_host ≡ it.only_host
+    go : (b : Bool) → (cond b
+          (handing it timeline value (shown_to_host it.visible queue 0)) it).only_host
+        ≡ it.only_host
     go false = refl
-    go true = refl
+    go true = handing_keeps_host it timeline value (shown_to_host it.visible queue 0)
 only_host_stays it (Wait to timeline waited stages) _ = go (signalled_by it.event.signals timeline waited)
   where
     go : (b : Bool) → (cond b (showing it (record { queue = to; stages = stages; access = ALL_ACCESS })) it).only_host
@@ -139,10 +142,12 @@ only_host_stays it (Wait to timeline waited stages) _ = go (signalled_by it.even
 only_host_stays it (HostWait timeline waited) _ = go (signalled_by it.event.signals timeline waited)
   where
     go : (b : Bool) → (cond b
-          (showing it (record { queue = Host; stages = HOST_STAGE; access = host_access it.visible 0 })) it).only_host
+          (showing it (record { queue = Host; stages = HOST_STAGE; access =
+              host_access it.handed timeline waited 0 })) it).only_host
         ≡ it.only_host
     go false = refl
-    go true = showing_only it (record { queue = Host; stages = HOST_STAGE; access = host_access it.visible 0 })
+    go true = showing_only it (record { queue = Host; stages = HOST_STAGE; access =
+        host_access it.handed timeline waited 0 })
 
 host_grows : (only_host : Bool) (command : Command) (at : Subresource) (it : Write) → HostWrite only_host it
     → HostWrite only_host (write_after it command at)
@@ -155,32 +160,34 @@ holds_following : (is_image : Bool) (phase : Phase) (state : State) (command : C
     → Holds is_image phase (following state command)
 holds_following _ (ready queue use_ _) state command (fits, not_host, each) =
     (record { defined_is = fits.defined_is; layout_is = fits.layout_is }, not_host,
-     each_follows command (ready_grows queue use_ command state.at) (λ it. leads_grows it command queue use_.stages) each)
+     each_follows command (ready_grows queue use_ command state.at) (λ it.
+         leads_grows it command state.at queue use_) each)
 holds_following _ (opened queue use_ _) state command (fits, not_host, each) =
     (record { defined_is = fits.defined_is; layout_is = fits.layout_is }, not_host,
-     each_follows command (open_grows queue use_ command state.at) (λ it. contains_grows it command queue use_.stages) each)
+     each_follows command (open_grows queue use_ command state.at) (λ it.
+         contains_grows it command state.at queue use_.stages) each)
 holds_following _ (handed queue use_ _ timeline value) state command (fits, not_host, each, done) =
     (record { defined_is = fits.defined_is; layout_is = fits.layout_is }, not_host,
-     each_follows command (ready_grows queue use_ command state.at) (λ it. leads_grows it command queue use_.stages) each,
+     each_follows command (ready_grows queue use_ command state.at) (λ it.
+         leads_grows it command state.at queue use_) each,
      each_follows command
-       (λ it is. (available_grows it command state.at is.0,
-         signals_grow it.event command timeline value is.1))
-       (λ it is. signals_grow it command timeline value is) done)
+       (λ it. signals_grow it.event command state.at timeline value)
+       (λ it. signals_grow it command state.at timeline value) done)
 
 holds_following _ (hosted only_host _) state command (buffer, defined_is, each) =
     (buffer, defined_is,
-     each_follows command (host_grows only_host command state.at) (λ it. contains_grows it command Host HOST_STAGE) each)
+     each_follows command (host_grows only_host command state.at) (λ it.
+         contains_grows it command state.at Host HOST_STAGE) each)
 holds_following _ (lent _) state command (buffer, defined_is, each) =
     (buffer, defined_is, each_follows command (host_grows true command state.at) (λ _ _. tt) each)
 holds_following _ (offered _ timeline value) state command (buffer, defined_is, each) =
     (buffer, defined_is, each_follows command
        (λ it is. record {
-         by = is.by;
-         visible = visible_grows it command state.at is.by HOST_STAGE HOST_ACCESS is.visible;
-         available = available_grows it command state.at is.available;
-         signalled = signals_grow it.event command timeline value is.signalled;
+         given = λ waited bit within has.
+           handed_grows it command state.at timeline waited bit (is.given waited bit within has);
+         signalled = signals_grow it.event command state.at timeline value is.signalled;
        })
-       (λ it is. signals_grow it command timeline value is) each)
+       (λ it. signals_grow it command state.at timeline value) each)
 
 then_is : (at : Subresource) (history : History) (command : Command) {before after : State}
     → runs_all at history ≡ Some before → runs before command ≡ Some after
@@ -196,7 +203,8 @@ follow_on {at} {history = history} command accepted now holds = record {
   state = following accepted.state command;
   runs_to = then_is at history command accepted.runs_to now;
   place = accepted.place;
-  signals = each_follows command (λ it. signals_known history command it.event) (signals_known history command)
+  signals = each_follows command (λ it. signals_known history command accepted.state.at it.event)
+    (signals_known history command accepted.state.at)
     accepted.signals;
   holds = holds;
 }
@@ -212,7 +220,8 @@ elsewhere_accepted {at} {is_image} {phase} {history} command none accepted =
           state = accepted.state;
           runs_to = then_is at history command accepted.runs_to now;
           place = accepted.place;
-          signals = subst (λ c. Each accepted.state (λ it. KnowsSignals (c ∷ history) it.event) (KnowsSignals (c ∷ history)))
+          signals = subst (λ c. Each accepted.state (λ it. KnowsSignals (c ∷ history) it.event)
+              (KnowsSignals (c ∷ history)))
             (sym is_access) accepted.signals;
           holds = accepted.holds;
         }
@@ -223,51 +232,52 @@ elsewhere_accepted {at} {is_image} {phase} {history} command none accepted =
 open_after_transition : (queue : Queue) (range : Range) (before after : Use) (it : Write)
     → write_by_transition (barrier_between true queue range before after) ≡ it → OpenWrite queue after it
 open_after_transition queue range before after it is = subst (OpenWrite queue after) is (record {
-  reached = contains_if (on (transition_event (barrier_between true queue range before after)).reached queue) after.stages
+  reached = contains_if
+      (on (transition_event (barrier_between true queue range before after)).reached queue) after.stages
     λ bit has. now_on (record { graphics = 0; compute = 0; transfer = 0; host = 0 }) queue after.stages bit has;
-  available = refl;
   visible = grind only (same_queue_refl queue, contains_if after.stages after.stages λ _ has. has,
     contains_if after.access after.access λ _ has. has);
 })
+
+-- The barrier covers the subresource, and flushes and waits for what the use before it left.
+chains_if_leads : (is_image : Bool) (queue : Queue) (range : Range) (before after : Use) (at : Subresource)
+    (it : Record)
+    → covers range at ≡ true → leads it queue before ≡ true
+    → chains_to it (barrier_between is_image queue range before after) at ≡ true
+chains_if_leads is_image queue range before after at it covered is =
+    ap (λ c. (waits_for it (barrier_between is_image queue range before after)
+        && (eqb it.unflushed 0 || (c && contains (bit_and before.access WRITE_ACCESS) it.unflushed)))
+      || meets (on it.reached queue) before.stages) covered ∙ is
+
+chained_reaches : (queue : Queue) (range : Range) (before after : Use) (at : Subresource) → covers range at ≡ true
+    → (it : Record) → ReadyRead queue before it
+    → OpenRead queue after (event_after it (types.Barrier (barrier_between false queue range before after)) at)
+chained_reaches queue range before after at covered it is =
+    subst (λ e. contains (on e.reached queue) after.stages ≡ true)
+      (sym (ap (λ b. cond b (reaching it queue after.stages) it)
+        (chains_if_leads false queue range before after at it covered is)))
+      (contains_if (on (reaching it queue after.stages).reached queue) after.stages
+        λ bit has. now_on it.reached queue after.stages bit has)
 
 chained_opens : (queue : Queue) (range : Range) (before after : Use) (at : Subresource) (it : Write)
     → covers range at ≡ true → ReadyWrite queue before it
     → OpenWrite queue after (write_after it (types.Barrier (barrier_between false queue range before after)) at)
 chained_opens queue range before after at it covered is =
     let barrier = barrier_between false queue range before after in
-    let chained : chains_to it.event barrier ≡ true = is.leads_on in
-    let made : Write = record it { available = available_after it barrier (covers range at) } in
-    let is_available : available_after it barrier (covers range at) ≡ true =
-      ap (available_after it barrier) covered ∙ is.available in
-    let event_is : event_after it.event (types.Barrier barrier) ≡ reaching it.event queue after.stages =
-      ap (λ b. cond b (reaching it.event queue after.stages) it.event) chained in
-    let both_are : (covers range at && chains_to it.event barrier) ≡ true = grind only (covered, chained) in
-    let memory_is : memory_after it (types.Barrier barrier) at
-        ≡ showing (record it { available = available_after it barrier (covers range at) }) (shown_by barrier) =
-      ap (λ b. cond b (showing (record it { available = available_after it barrier (covers range at) }) (shown_by barrier))
-        (record it { available = available_after it barrier (covers range at) })) both_are in
-    let fits : (same_queue queue queue && (contains after.stages after.stages && contains after.access after.access)) ≡ true =
+    let chained : chains_to it.event barrier at ≡ true =
+      chains_if_leads false queue range before after at it.event covered is.leads_on in
+    let both_are : (covers range at && chains_to it.event barrier at) ≡ true = grind only (covered, chained) in
+    let memory_is : memory_after it (types.Barrier barrier) at ≡ showing it (shown_by barrier) =
+      ap (λ b. cond b (showing it (shown_by barrier)) it) both_are in
+    let fits : (same_queue queue queue &&
+        (contains after.stages after.stages && contains after.access after.access)) ≡ true =
       grind only (same_queue_refl queue, contains_if after.stages after.stages λ _ has. has,
         contains_if after.access after.access λ _ has. has) in
     record {
-      reached = subst (λ e. contains (on e.reached queue) after.stages ≡ true) (sym event_is)
-        (contains_if (on (reaching it.event queue after.stages).reached queue) after.stages
-          λ bit has. now_on it.event.reached queue after.stages bit has);
-      available = ap (λ w. w.available) memory_is
-        ∙ showing_keeps (record it { available = available_after it barrier (covers range at) }) (shown_by barrier)
-        ∙ is_available;
+      reached = chained_reaches queue range before after at covered it.event is.leads_on;
       visible = subst (λ w. visible_to w.visible queue after.stages after.access ≡ true) (sym memory_is)
-        (showing_shows (record it { available = available_after it barrier (covers range at) }) (shown_by barrier) queue
-          after.stages after.access is_available fits);
+        (showing_shows it (shown_by barrier) queue after.stages after.access fits);
     }
-
-chained_reaches : (queue : Queue) (range : Range) (before after : Use) (it : Record) → ReadyRead queue before it
-    → OpenRead queue after (event_after it (types.Barrier (barrier_between false queue range before after)))
-chained_reaches queue range before after it chained =
-    subst (λ e. contains (on e.reached queue) after.stages ≡ true)
-      (sym (ap (λ b. cond b (reaching it queue after.stages) it) chained))
-      (contains_if (on (reaching it queue after.stages).reached queue) after.stages
-        λ bit has. now_on it.reached queue after.stages bit has)
 
 same_layout_refl : (layout : Layout) → same_layout layout layout ≡ true
 same_layout_refl types.Undefined = refl
@@ -280,20 +290,18 @@ same_layout_refl types.CopySource = refl
 same_layout_refl types.CopyDestination = refl
 same_layout_refl types.Present = refl
 
-way_is_made : (state : State) (queue : Queue) (range : Range) (before after : Use)
+way_is_made : (state : State) (queue : Queue) (range : Range) (before after : Use) → covers range state.at ≡ true
     → Each state (ReadyWrite queue before) (ReadyRead queue before)
     → may_transition state (barrier_between true queue range before after) ≡ true
-way_is_made state queue range before after each =
-    grind only (go state.write refl, all_chain_if state.reads (barrier_between true queue range before after) each.reads)
+way_is_made state queue range before after covered each =
+    grind only (go state.write refl, all_chain_if state.reads (barrier_between true queue range before after) state.at
+      λ it among. chains_if_leads true queue range before after state.at it covered (each.reads it among))
   where
     go : (write : Option Write) → state.write ≡ write
-        → makes_way write (barrier_between true queue range before after) ≡ true
+        → makes_way write (barrier_between true queue range before after) state.at ≡ true
     go None _ = refl
-    go (Some it) is =
-      let now = each.write it is in
-      let available : available_after it (barrier_between true queue range before after) true ≡ true = now.available in
-      let chained : chains_to it.event (barrier_between true queue range before after) ≡ true = now.leads_on in
-      grind only (available, chained)
+    go (Some it) is = chains_if_leads true queue range before after state.at it.event covered
+        (each.write it is).leads_on
 
 barrier_accepted : {at : Subresource} {queue : Queue} {before : Use} {defined : Bool} {history : History}
     (is_image : Bool) (range : Range) (after : Use) → covers range at ≡ true
@@ -307,7 +315,7 @@ barrier_accepted {at} {queue} {before} {defined} {history} false range after cov
       (record { defined_is = fits.defined_is; layout_is = λ never. absurd (grind only never) }, not_host,
        each_follows (types.Barrier (barrier_between false queue range before after))
          (λ it is. chained_opens queue range before after accepted.state.at it covered' is)
-         (chained_reaches queue range before after) each)
+         (chained_reaches queue range before after accepted.state.at covered') each)
 barrier_accepted {at} {queue} {before} {defined} {history} true range after covered accepted =
     let (fits, not_host, each) = accepted.holds in
     let state = accepted.state in
@@ -317,10 +325,11 @@ barrier_accepted {at} {queue} {before} {defined} {history} true range after cove
     let layout_fits : same_layout before.layout state.layout ≡ true =
       ap (same_layout before.layout) (fits.layout_is refl) ∙ same_layout_refl before.layout in
     let passes : (layout_allows state transition && may_transition state barrier) ≡ true =
-      grind only (layout_fits, way_is_made state queue range before after each) in
+      grind only (layout_fits, way_is_made state queue range before after covered' each) in
     let now : runs state (types.Barrier barrier) ≡ Some (transitioning state barrier transition) =
       ap (λ b. cond b (cond (layout_allows state transition && may_transition state barrier)
-            (Some (transitioning state barrier transition)) None) (Some (following state (types.Barrier barrier)))) covered'
+            (Some (transitioning state barrier transition)) None)
+                (Some (following state (types.Barrier barrier)))) covered'
         ∙ ap (λ b. cond b (Some (transitioning state barrier transition)) None) passes in
     record {
       state = transitioning state barrier transition;
@@ -363,7 +372,8 @@ layout_fits : (is_image : Bool) (state : State) (use_ : Use) (defined : Bool) (a
     → has_layout access.layout state.layout ≡ true
 layout_fits false state use_ _ access _ is = ap (λ l. has_layout l state.layout) is
 layout_fits true state use_ _ access fits is =
-    ap (λ l. has_layout l state.layout) is ∙ ap (same_layout use_.layout) (fits.layout_is refl) ∙ same_layout_refl use_.layout
+    ap (λ l. has_layout l state.layout) is ∙ ap (same_layout use_.layout) (fits.layout_is refl)
+        ∙ same_layout_refl use_.layout
 
 shown_to : (state : State) (access : Access) (queue : Queue) (use_ : Use) → access.queue ≡ queue
     → is_host queue ≡ false → contains use_.stages access.stages ≡ true → contains use_.access access.access ≡ true
@@ -376,19 +386,28 @@ shown_to state access queue use_ on_queue not_host in_stages in_access visible =
     go (Some it) is =
       ap (visible_to it.visible access.queue access.stages) (needs_only access queue on_queue not_host)
       ∙ ap (λ q. visible_to it.visible q access.stages access.access) on_queue
-      ∙ visible_part it.visible queue use_.stages use_.access access.stages access.access in_stages in_access (visible it is)
+      ∙ visible_part it.visible queue use_.stages use_.access access.stages access.access in_stages in_access
+          (visible it is)
 
--- The new event's stages are among the use's.
-new_leads : (access : Access) (queue : Queue) (use_ : Use) → access.queue ≡ queue → access.stages ≢ 0
-    → contains use_.stages access.stages ≡ true
-    → (same_queue access.queue queue && (not (eqb access.stages 0) && contains use_.stages access.stages)) ≡ true
-new_leads access queue use_ on_queue some inside =
+-- The new event is by stages of the use, and what it writes the use says.
+new_leaves : (access : Access) (queue : Queue) (use_ : Use) → access.queue ≡ queue → access.stages ≢ 0
+    → contains use_.stages access.stages ≡ true → contains use_.access access.access ≡ true
+    → leaves (new_event access) queue use_ ≡ true
+new_leaves access queue use_ on_queue some stages_inside access_inside =
     let same : same_queue access.queue queue ≡ true = ap (λ q. same_queue q queue) on_queue ∙ same_queue_refl queue in
     let stages_ : eqb access.stages 0 ≡ false = grind only some in
-    grind only (same, stages_, inside)
+    let source : contains (bit_and use_.access WRITE_ACCESS) (bit_and access.access WRITE_ACCESS) ≡ true =
+      contains_if (bit_and use_.access WRITE_ACCESS) (bit_and access.access WRITE_ACCESS) λ bit has.
+        let (in_access, in_writes) = in_both access.access WRITE_ACCESS bit has in
+        has_and use_.access WRITE_ACCESS bit
+            (contains_has use_.access access.access bit access_inside in_access) in_writes in
+    grind only (same, stages_, stages_inside, source)
+  where
+    in_both : (one other bit : ℕ) → Has (bit_and one other) bit → Has one bit × Has other bit
+    in_both one other bit has = both {a = test_bit one bit} (sym (test_bit-bit_and one other bit) ∙ has)
 
-new_knows_nothing : (history : History) (queue : Queue) (stages : ℕ) → KnowsSignals history (new_event queue stages)
-new_knows_nothing _ _ _ _ _ _ never = absurd (grind only never)
+new_knows_nothing : (history : History) (access : Access) → KnowsSignals history (new_event access)
+new_knows_nothing _ _ _ _ _ never = absurd (grind only never)
 
 read_accepted : {at : Subresource} {is_image : Bool} {queue : Queue} {use_ : Use} {history : History} (access : Access)
     → OnlyReads use_ → IsPartOf at is_image queue use_ access → Accepted at is_image (ready queue use_ true) history
@@ -407,40 +426,40 @@ read_accepted {at} {is_image} {queue} {use_} {history} access only part accepted
       grind only (at_least access part not_host, layout_fits is_image state use_ true access fits part.layout,
         fits.defined_is, visible, only_reads) in
     let after : State = record state {
-      reads = without state.reads access.queue access.stages ++ [ new_event access.queue access.stages ];
+      reads = without state.reads access.queue access.stages ++ [ new_event access ];
     } in
     let recorded : recording state access ≡ record state {
-          reads = without state.reads access.queue access.stages ++ [ new_event access.queue access.stages ];
+          reads = without state.reads access.queue access.stages ++ [ new_event access ];
         } = ap (λ b. cond b
           (record state { defined = true; write = Some (write_by access (is_only_host state.write)); reads = [] })
           (record state {
-            reads = without state.reads access.queue access.stages ++ [ new_event access.queue access.stages ];
+            reads = without state.reads access.queue access.stages ++ [ new_event access ];
           })) only_reads in
     let now : runs state (types.Access access) ≡ Some (record state {
-          reads = without state.reads access.queue access.stages ++ [ new_event access.queue access.stages ];
+          reads = without state.reads access.queue access.stages ++ [ new_event access ];
         }) = ap (λ b. cond b (cond (allows state access) (Some (recording state access)) None) (Some state)) covered
           ∙ ap (λ b. cond b (Some (recording state access)) None) allowed ∙ ap Some recorded in
     record {
       state = record state {
-        reads = without state.reads access.queue access.stages ++ [ new_event access.queue access.stages ];
+        reads = without state.reads access.queue access.stages ++ [ new_event access ];
       };
       runs_to = then_is at history (types.Access access) accepted.runs_to now;
       place = accepted.place;
       signals = record {
         write = accepted.signals.write;
-        reads = λ it among. elim (among_recorded it state.reads access.queue access.stages among) [
+        reads = λ it among. elim (among_recorded it state.reads access among) [
           | inl old ↦ accepted.signals.reads it old
           | inr new ↦ subst (KnowsSignals (types.Access access ∷ history)) (sym new)
-              (new_knows_nothing (types.Access access ∷ history) access.queue access.stages)
+              (new_knows_nothing (types.Access access ∷ history) access)
         ];
       };
       holds = (record { defined_is = fits.defined_is; layout_is = fits.layout_is }, not_host, record {
         write = each.write;
-        reads = λ it among. elim (among_recorded it state.reads access.queue access.stages among) [
+        reads = λ it among. elim (among_recorded it state.reads access among) [
           | inl old ↦ each.reads it old
           | inr new ↦ subst (ReadyRead queue use_) (sym new)
-              (ap (λ b. b || meets (on (new_event access.queue access.stages).reached queue) use_.stages)
-                (new_leads access queue use_ part.on_queue part.some_stage part.in_stages))
+              (ap (λ b. b || meets (on (new_event access).reached queue) use_.stages)
+                (new_leaves access queue use_ part.on_queue part.some_stage part.in_stages part.in_access))
         ];
       });
     }
@@ -470,7 +489,8 @@ write_accepted {at} {is_image} {queue} {use_} {defined} {history} access does re
     let contents : (not (meets access.access READ_ACCESS) || state.defined) ≡ true =
       go (meets access.access READ_ACCESS) refl fits.defined_is in
     let allowed : allows state access ≡ true =
-      grind only (at_least access part not_host, layout_fits is_image state use_ defined access fits part.layout, contents,
+      grind only (at_least access part not_host, layout_fits is_image state use_ defined access fits part.layout,
+          contents,
         visible, reached) in
     let new : Write = write_by access (is_only_host state.write) in
     let recorded : recording state access
@@ -478,20 +498,16 @@ write_accepted {at} {is_image} {queue} {use_} {defined} {history} access does re
       ap (λ b. cond b
         (record state { defined = true; write = Some (write_by access (is_only_host state.write)); reads = [] })
         (record state {
-          reads = without state.reads access.queue access.stages ++ [ new_event access.queue access.stages ];
+          reads = without state.reads access.queue access.stages ++ [ new_event access ];
         })) does in
     let now : runs state (types.Access access)
-        ≡ Some (record state { defined = true; write = Some (write_by access (is_only_host state.write)); reads = [] }) =
+        ≡ Some (record state { defined = true; write = Some (write_by access (is_only_host state.write)); reads =
+            [] }) =
       ap (λ b. cond b (cond (allows state access) (Some (recording state access)) None) (Some state)) covered
         ∙ ap (λ b. cond b (Some (recording state access)) None) allowed ∙ ap Some recorded in
-    let first = new_leads access queue use_ part.on_queue part.some_stage part.in_stages in
-    let source : contains (bit_and use_.access WRITE_ACCESS) (bit_and access.access WRITE_ACCESS) ≡ true =
-      contains_if (bit_and use_.access WRITE_ACCESS) (bit_and access.access WRITE_ACCESS) λ bit has.
-        let (in_access, in_writes) = in_both access.access WRITE_ACCESS bit has in
-        has_and use_.access WRITE_ACCESS bit (contains_has use_.access access.access bit part.in_access in_access) in_writes in
     let is_ready : ReadyWrite queue use_ (write_by access (is_only_host state.write)) = record {
-      leads_on = ap (λ b. b || meets (on (new_event access.queue access.stages).reached queue) use_.stages) first;
-      available = grind only (first, source);
+      leads_on = ap (λ b. b || meets (on (new_event access).reached queue) use_.stages)
+        (new_leaves access queue use_ part.on_queue part.some_stage part.in_stages part.in_access);
       visible = λ only _.
         let (bit, in_access, in_writes) = meets_has access.access WRITE_ACCESS does in
         let use_writes = meets_if use_.access WRITE_ACCESS bit
@@ -505,7 +521,7 @@ write_accepted {at} {is_image} {queue} {use_} {defined} {history} access does re
       signals = record {
         write = λ it is. subst (λ w. KnowsSignals (types.Access access ∷ history) w.event)
           (let same : write_by access (is_only_host state.write) ≡ it = grind only is in same)
-          (new_knows_nothing (types.Access access ∷ history) access.queue access.stages);
+          (new_knows_nothing (types.Access access ∷ history) access);
         reads = λ _ never. elim never [ ];
       };
       holds = (record { defined_is = refl; layout_is = fits.layout_is }, not_host, record {
@@ -518,9 +534,6 @@ write_accepted {at} {is_image} {queue} {use_} {defined} {history} access does re
     go : {now : Bool} → (b : Bool) → meets access.access READ_ACCESS ≡ b → now ≡ defined → (not b || now) ≡ true
     go false _ _ = refl
     go true does_read is = is ∙ reads_defined does_read
-    in_both : (one other bit : ℕ) → Has (bit_and one other) bit → Has one bit × Has other bit
-    in_both one other bit has =
-      both {a = test_bit one bit} (sym (test_bit-bit_and one other bit) ∙ has)
 
 -- ---- Between queues
 
@@ -533,69 +546,69 @@ signal_accepted {is_image = is_image} {queue} {use_} {defined} {history} timelin
     let command = Signal queue timeline value in
     let (fits', not_host', each') = holds_following is_image (ready queue use_ defined) state command accepted.holds in
     follow_on command accepted refl (fits', not_host', each', record {
-      write = (each_follows {state = accepted.state} {W = λ it. ReadyWrite queue use_ it × KnowsSignals history it.event}
-          {W' = λ it. (it.available ≡ true) × (signalled_by it.event.signals timeline value ≡ true)}
+      write = (each_follows {state = accepted.state} {W =
+          λ it. ReadyWrite queue use_ it × KnowsSignals history it.event}
+          {W' = λ it. signalled_by it.event.signals timeline value ≡ true}
           {R = λ _. ⊤} {R' = λ _. ⊤} command
           (λ it (is, knows).
-            let before = leads_before_signal it.event queue use_.stages is.leads_on in
-            (ap (λ b. (cond b (record it { available = true }) it).available) before,
-             signal_reaches history it.event queue timeline value before knows below))
+            signal_reaches history it.event state.at queue timeline value
+              (leads_before_signal it.event queue use_ is.leads_on) knows below)
           (λ _ _. tt)
           (record { write = λ it is. (each.write it is, accepted.signals.write it is); reads = λ _ _. tt })).write;
-      reads = (each_follows {state = accepted.state} {W = λ _. ⊤} {W' = λ _. ⊤} {R = λ it. ReadyRead queue use_ it × KnowsSignals history it}
+      reads = (each_follows {state = accepted.state} {W = λ _. ⊤} {W' = λ _. ⊤} {R =
+          λ it. ReadyRead queue use_ it × KnowsSignals history it}
           {R' = λ it. signalled_by it.signals timeline value ≡ true} command (λ _ _. tt)
           (λ it (is, knows).
-            signal_reaches history it queue timeline value (leads_before_signal it queue use_.stages is) knows below)
-          (record { write = λ _ _. tt; reads = λ it among. (each.reads it among, accepted.signals.reads it among) })).reads;
+            signal_reaches history it state.at queue timeline value (leads_before_signal it queue use_ is) knows below)
+          (record { write = λ _ _. tt; reads = λ it among.
+              (each.reads it among, accepted.signals.reads it among) })).reads;
     })
 
-reaches_waiting : (it : Record) (to : Queue) (timeline waited : ℕ) (use_ : Use) → use_.stages ≢ 0
-    → contains ALL_STAGES use_.stages ≡ true → signalled_by it.signals timeline waited ≡ true
-    → leads (event_after it (Wait to timeline waited ALL_STAGES)) to use_.stages ≡ true
-reaches_waiting it to timeline waited use_ some inside done =
-    subst (λ e. leads e to use_.stages ≡ true) (sym (ap (λ b. cond b (reaching it to ALL_STAGES) it) done))
-      (leads_if_reached (reaching it to ALL_STAGES) to use_.stages some
-        (contains_if (on (reaching it to ALL_STAGES).reached to) use_.stages λ bit has.
-          now_on it.reached to ALL_STAGES bit (contains_has ALL_STAGES use_.stages bit inside has)))
+reaches_waiting : (it : Record) (at : Subresource) (to : Queue) (timeline waited : ℕ) (use_ : Use) → use_.stages ≢ 0
+    → contains DEVICE_STAGES use_.stages ≡ true → signalled_by it.signals timeline waited ≡ true
+    → leads (event_after it (Wait to timeline waited DEVICE_STAGES) at) to use_ ≡ true
+reaches_waiting it at to timeline waited use_ some inside done =
+    subst (λ e. leads e to use_ ≡ true) (sym (ap (λ b. cond b (reaching it to DEVICE_STAGES) it) done))
+      (leads_if_reached (reaching it to DEVICE_STAGES) to use_ some
+        (contains_if (on (reaching it to DEVICE_STAGES).reached to) use_.stages λ bit has.
+          now_on it.reached to DEVICE_STAGES bit (contains_has DEVICE_STAGES use_.stages bit inside has)))
 
 wait_accepted : {at : Subresource} {is_image : Bool} {queue : Queue} {use_ : Use} {defined : Bool}
     {timeline value : ℕ} {history : History} (to : Queue) (waited : ℕ) (next : Use) → is_host to ≡ false
-    → next.stages ≢ 0 → value ≤ waited → contains ALL_STAGES next.stages ≡ true → contains ALL_ACCESS next.access ≡ true
+    → next.stages ≢ 0 → value ≤ waited → contains DEVICE_STAGES next.stages ≡ true
+        → contains ALL_ACCESS next.access ≡ true
     → next.layout ≡ use_.layout
     → Accepted at is_image (handed queue use_ defined timeline value) history
-    → Accepted at is_image (ready to next defined) (Wait to timeline waited ALL_STAGES ∷ history)
-wait_accepted {timeline = timeline} {value} to waited next not_host some below in_stages in_access same_layout_ accepted =
+    → Accepted at is_image (ready to next defined) (Wait to timeline waited DEVICE_STAGES ∷ history)
+wait_accepted {timeline =
+    timeline} {value} to waited next not_host some below in_stages in_access same_layout_ accepted =
     let (fits, _, _, done) = accepted.holds in
-    let command = Wait to timeline waited ALL_STAGES in
+    let command = Wait to timeline waited DEVICE_STAGES in
     follow_on command accepted refl
       (record { defined_is = fits.defined_is; layout_is = λ image. fits.layout_is image ∙ sym same_layout_ }, not_host,
        each_follows command
-         (λ it (available, signalled).
+         (λ it signalled.
            let later = signalled_later it.event.signals timeline value waited below signalled in
-           let shown : types.subresource-Visibility = record { queue = to; stages = ALL_STAGES; access = ALL_ACCESS } in
+           let shown : types.subresource-Visibility =
+               record { queue = to; stages = DEVICE_STAGES; access = ALL_ACCESS } in
            let memory_is : memory_after it command accepted.state.at
-               ≡ showing it (record { queue = to; stages = ALL_STAGES; access = ALL_ACCESS }) =
-             ap (λ b. cond b (showing it (record { queue = to; stages = ALL_STAGES; access = ALL_ACCESS })) it) later in
-           let still : (memory_after it command accepted.state.at).available ≡ true =
-             available_grows it command accepted.state.at available in
+               ≡ showing it (record { queue = to; stages = DEVICE_STAGES; access = ALL_ACCESS }) =
+             ap (λ b. cond b
+                 (showing it (record { queue = to; stages = DEVICE_STAGES; access = ALL_ACCESS })) it) later in
            record {
-             leads_on = reaches_waiting it.event to timeline waited next some in_stages later;
-             available = ap (λ b. b || ((same_queue (event_after it.event command).queue to
-                 && (not (eqb (event_after it.event command).stages 0)
-                   && contains next.stages (event_after it.event command).stages))
-               && contains (bit_and next.access WRITE_ACCESS) (memory_after it command accepted.state.at).access)) still;
+             leads_on = reaches_waiting it.event accepted.state.at to timeline waited next some in_stages later;
              visible = λ _ _. subst (λ w. visible_to w.visible to next.stages next.access ≡ true) (sym memory_is)
-               (showing_shows it (record { queue = to; stages = ALL_STAGES; access = ALL_ACCESS }) to next.stages
-                 next.access available (grind only (same_queue_refl to, in_stages, in_access)));
+               (showing_shows it (record { queue = to; stages = DEVICE_STAGES; access = ALL_ACCESS }) to next.stages
+                 next.access (grind only (same_queue_refl to, in_stages, in_access)));
            })
-         (λ it signalled. reaches_waiting it to timeline waited next some in_stages
+         (λ it signalled. reaches_waiting it accepted.state.at to timeline waited next some in_stages
            (signalled_later it.signals timeline value waited below signalled)) done)
 
 -- ---- The CPU
 
 abbrev after_read : State → Access → State
 after_read state access = record state {
-  reads = without state.reads access.queue access.stages ++ [ new_event access.queue access.stages ];
+  reads = without state.reads access.queue access.stages ++ [ new_event access ];
 }
 
 abbrev after_write : State → Access → State
@@ -651,7 +664,7 @@ host_allowed {is_image} state access {only_host} {defined} (buffer, defined_is, 
           (host_needs access part.in_access) (each.write it is).is_open.visible
 
 host_reached : (access : Access) → access.queue ≡ Host
-    → contains (on (new_event access.queue access.stages).reached Host) HOST_STAGE ≡ true
+    → contains (on (new_event access).reached Host) HOST_STAGE ≡ true
 host_reached access on_host = ap (λ q. contains (cond (is_host q) HOST_STAGE 0) HOST_STAGE) on_host
 
 cpu_write_accepted : {at : Subresource} {is_image only_host defined : Bool} {history : History} (access : Access)
@@ -666,9 +679,9 @@ cpu_write_accepted {at} {only_host = only_host} {history = history} access does 
     let is_new : HostWrite only_host (write_by access (is_only_host state.write)) = record {
       is_open = record {
         reached = host_reached access part.on_queue;
-        available = host_is;
         visible = ap (λ b. visible_to
-          (cond b [ record { queue = Host; stages = HOST_STAGE; access = HOST_ACCESS } ] []) Host HOST_STAGE HOST_ACCESS) host_is;
+          (cond b [ record { queue = Host; stages = HOST_STAGE; access =
+              HOST_ACCESS } ] []) Host HOST_STAGE HOST_ACCESS) host_is;
       };
       only = λ only. grind only (was_only state.write refl only, host_is);
     } in
@@ -681,7 +694,7 @@ cpu_write_accepted {at} {only_host = only_host} {history = history} access does 
       signals = record {
         write = λ it is. subst (λ w. KnowsSignals (types.Access access ∷ history) w.event)
           (let same : write_by access (is_only_host state.write) ≡ it = grind only is in same)
-          (new_knows_nothing (types.Access access ∷ history) access.queue access.stages);
+          (new_knows_nothing (types.Access access ∷ history) access);
         reads = λ _ never. elim never [ ];
       };
       holds = (buffer, refl, record {
@@ -710,15 +723,15 @@ cpu_read_accepted {at} {history = history} access only at_host part accepted =
       place = accepted.place;
       signals = record {
         write = accepted.signals.write;
-        reads = λ it among. elim (among_recorded it state.reads access.queue access.stages among) [
+        reads = λ it among. elim (among_recorded it state.reads access among) [
           | inl old ↦ accepted.signals.reads it old
           | inr new ↦ subst (KnowsSignals (types.Access access ∷ history)) (sym new)
-              (new_knows_nothing (types.Access access ∷ history) access.queue access.stages)
+              (new_knows_nothing (types.Access access ∷ history) access)
         ];
       };
       holds = (buffer, defined_is, record {
         write = each.write;
-        reads = λ it among. elim (among_recorded it state.reads access.queue access.stages among) [
+        reads = λ it among. elim (among_recorded it state.reads access among) [
           | inl old ↦ each.reads it old
           | inr new ↦ subst (OpenRead Host host_use) (sym new) (host_reached access part.on_queue)
         ];
@@ -726,20 +739,22 @@ cpu_read_accepted {at} {history = history} access only at_host part accepted =
     }
 
 -- Whatever has reached some stage of a queue comes before what the queue signals or submits next.
-before_if_reached : (it : Record) (queue : Queue) (stages : ℕ) → stages ≢ 0 → contains (on it.reached queue) stages ≡ true
-    → before_signal it queue ≡ true
-before_if_reached it queue stages some reached =
-    leads_before_signal it queue stages (leads_if_reached it queue stages some reached)
+before_if_reached : (it : Record) (queue : Queue) (use_ : Use) → use_.stages ≢ 0
+    → contains (on it.reached queue) use_.stages ≡ true → before_signal it queue ≡ true
+before_if_reached it queue use_ some reached =
+    leads_before_signal it queue use_ (leads_if_reached it queue use_ some reached)
 
 HOST_STAGE_is_some : HOST_STAGE ≢ 0
 HOST_STAGE_is_some never = absurd (omega only never)
 
-reaches_submitted : (it : Record) (to : Queue) (use_ : Use) → use_.stages ≢ 0 → contains ALL_STAGES use_.stages ≡ true
-    → contains (on it.reached Host) HOST_STAGE ≡ true → leads (event_after it (Submit to)) to use_.stages ≡ true
-reaches_submitted it to use_ some inside reached =
-    subst (λ e. leads e to use_.stages ≡ true)
-      (sym (ap (λ b. cond b (reaching it to ALL_STAGES) it) (before_if_reached it Host HOST_STAGE HOST_STAGE_is_some reached)))
-      (leads_if_reached (reaching it to ALL_STAGES) to use_.stages some
+reaches_submitted : (it : Record) (at : Subresource) (to : Queue) (use_ : Use) → use_.stages ≢ 0
+    → contains ALL_STAGES use_.stages ≡ true
+    → contains (on it.reached Host) HOST_STAGE ≡ true → leads (event_after it (Submit to) at) to use_ ≡ true
+reaches_submitted it at to use_ some inside reached =
+    subst (λ e. leads e to use_ ≡ true)
+      (sym (ap (λ b. cond b (reaching it to ALL_STAGES) it)
+          (before_if_reached it Host host_use HOST_STAGE_is_some reached)))
+      (leads_if_reached (reaching it to ALL_STAGES) to use_ some
         (contains_if (on (reaching it to ALL_STAGES).reached to) use_.stages λ bit has.
           now_on it.reached to ALL_STAGES bit (contains_has ALL_STAGES use_.stages bit inside has)))
 
@@ -755,14 +770,8 @@ submit_accepted to use_ not_host some in_stages in_access reads_only_host accept
       (record { defined_is = defined_is; layout_is = λ image. absurd (grind only (buffer, image)) }, not_host,
        each_follows command
          (λ it is.
-           let still : (memory_after it command accepted.state.at).available ≡ true =
-             available_grows it command accepted.state.at is.is_open.available in
            record {
-             leads_on = reaches_submitted it.event to use_ some in_stages is.is_open.reached;
-             available = ap (λ b. b || ((same_queue (event_after it.event command).queue to
-                 && (not (eqb (event_after it.event command).stages 0)
-                   && contains use_.stages (event_after it.event command).stages))
-               && contains (bit_and use_.access WRITE_ACCESS) (memory_after it command accepted.state.at).access)) still;
+             leads_on = reaches_submitted it.event accepted.state.at to use_ some in_stages is.is_open.reached;
              visible = λ only used.
                let memory_is : memory_after it command accepted.state.at
                    ≡ showing it (record { queue = to; stages = ALL_STAGES; access = ALL_ACCESS }) =
@@ -770,9 +779,9 @@ submit_accepted to use_ not_host some in_stages in_access reads_only_host accept
                    (is.only (reads_only_host only used)) in
                subst (λ w. visible_to w.visible to use_.stages use_.access ≡ true) (sym memory_is)
                  (showing_shows it (record { queue = to; stages = ALL_STAGES; access = ALL_ACCESS }) to use_.stages
-                   use_.access is.is_open.available (grind only (same_queue_refl to, in_stages, in_access)));
+                   use_.access (grind only (same_queue_refl to, in_stages, in_access)));
            })
-         (λ it reached. reaches_submitted it to use_ some in_stages reached) each)
+         (λ it reached. reaches_submitted it accepted.state.at to use_ some in_stages reached) each)
 
 -- The checker's state doesn't depend on how the rules are read.
 same_state : {at : Subresource} {is_image : Bool} {phase other : Phase} {history : History}
@@ -780,7 +789,8 @@ same_state : {at : Subresource} {is_image : Bool} {phase other : Phase} {history
 same_state one two =
     let same : Some one.state ≡ Some two.state = sym one.runs_to ∙ two.runs_to in grind only same
 
-read_lent_accepted : {at : Subresource} {is_image : Bool} {queue : Queue} {use_ : Use} {history : History} (access : Access)
+read_lent_accepted : {at : Subresource} {is_image : Bool} {queue : Queue} {use_ : Use} {history : History}
+    (access : Access)
     → OnlyReads use_ → IsPartOf at is_image queue use_ access
     → Accepted at is_image (ready queue use_ true) history → Accepted at is_image (lent true) history
     → Accepted at is_image (lent true) (types.Access access ∷ history)
@@ -796,26 +806,30 @@ read_lent_accepted access only part reader lent_ =
       holds = (buffer, after.holds.0.defined_is, record { write = each.write; reads = λ _ _. tt });
     }
 
-host_waits : (it : Record) (timeline value waited : ℕ) → value ≤ waited → signalled_by it.signals timeline value ≡ true
-    → contains (on (event_after it (HostWait timeline waited)).reached Host) HOST_STAGE ≡ true
-host_waits it timeline value waited below done =
+host_waits : (it : Record) (at : Subresource) (timeline value waited : ℕ) → value ≤ waited
+    → signalled_by it.signals timeline value ≡ true
+    → contains (on (event_after it (HostWait timeline waited) at).reached Host) HOST_STAGE ≡ true
+host_waits it at timeline value waited below done =
     subst (λ e. contains (on e.reached Host) HOST_STAGE ≡ true)
-      (sym (ap (λ b. cond b (reaching it Host HOST_STAGE) it) (signalled_later it.signals timeline value waited below done)))
+      (sym (ap (λ b. cond b (reaching it Host HOST_STAGE) it)
+          (signalled_later it.signals timeline value waited below done)))
       (contains_if (on (reaching it Host HOST_STAGE).reached Host) HOST_STAGE λ bit has.
         now_on it.reached Host HOST_STAGE bit has)
 
 take_back_accepted : {at : Subresource} {is_image : Bool} {queue : Queue} {use_ : Use} {defined : Bool}
     {timeline value : ℕ} {history : History} (waited : ℕ) → value ≤ waited
-    → Accepted at is_image (handed queue use_ defined timeline value) history → Accepted at is_image (lent defined) history
+    → Accepted at is_image (handed queue use_ defined timeline value) history
+        → Accepted at is_image (lent defined) history
     → Accepted at is_image (hosted true defined) (HostWait timeline waited ∷ history)
 take_back_accepted {timeline = timeline} {value} waited below handed_ lent_ =
     let (_, _, _, done) = handed_.holds in
     let (buffer, defined_is, each) = subst (Holds _ (lent _)) (sym (same_state handed_ lent_)) lent_.holds in
     let command = HostWait timeline waited in
     follow_on command handed_ refl (buffer, defined_is, record {
-      write = (each_follows {R = λ _. ⊤} {R' = λ _. ⊤} command (host_grows true command handed_.state.at) (λ _ _. tt) each).write;
+      write = (each_follows {R = λ _. ⊤} {R' = λ _. ⊤} command (host_grows true command handed_.state.at) (λ _ _.
+          tt) each).write;
       reads = (each_follows {W' = λ _. ⊤} command (λ _ _. tt)
-        (λ it signalled. host_waits it timeline value waited below signalled) done).reads;
+        (λ it signalled. host_waits it handed_.state.at timeline value waited below signalled) done).reads;
     })
 
 offer_accepted : {at : Subresource} {is_image : Bool} {queue : Queue} {use_ : Use} {defined : Bool} {history : History}
@@ -823,7 +837,8 @@ offer_accepted : {at : Subresource} {is_image : Bool} {queue : Queue} {use_ : Us
     → contains use_.access HOST_ACCESS ≡ true → AllBelow timeline value history
     → Accepted at is_image (opened queue use_ defined) history
     → Accepted at is_image (offered defined timeline value) (Signal queue timeline value ∷ history)
-offer_accepted {queue = queue} {use_} {history = history} timeline value buffer some in_stages in_access below accepted =
+offer_accepted {queue = queue} {use_} {history =
+    history} timeline value buffer some in_stages in_access below accepted =
     let (fits, _, each) = accepted.holds in
     let state = accepted.state in
     let command = Signal queue timeline value in
@@ -831,12 +846,11 @@ offer_accepted {queue = queue} {use_} {history = history} timeline value buffer 
       write = (each_follows {state = accepted.state} {W = λ it. OpenWrite queue use_ it × KnowsSignals history it.event}
         {W' = Offered timeline value} {R = λ _. ⊤} {R' = λ _. ⊤} command
         (λ it (is, knows). record {
-          by = queue;
-          visible = visible_part (write_after it command state.at).visible queue use_.stages use_.access HOST_STAGE HOST_ACCESS
-            in_stages in_access (visible_grows it command state.at queue use_.stages use_.access is.visible);
-          available = available_grows it command state.at is.available;
-          signalled = signal_reaches history it.event queue timeline value
-            (before_if_reached it.event queue use_.stages some is.reached) knows below;
+          given = signal_gives it state.at queue timeline value (before_if_reached it.event queue use_ some is.reached)
+            (visible_part it.visible queue use_.stages use_.access HOST_STAGE HOST_ACCESS in_stages in_access
+                is.visible);
+           signalled = signal_reaches history it.event state.at queue timeline value
+            (before_if_reached it.event queue use_ some is.reached) knows below;
         })
         (λ _ _. tt)
         (record { write = λ it is. (each.write it is, accepted.signals.write it is); reads = λ _ _. tt })).write;
@@ -844,37 +858,13 @@ offer_accepted {queue = queue} {use_} {history = history} timeline value buffer 
         {R = λ it. OpenRead queue use_ it × KnowsSignals history it}
         {R' = λ it. signalled_by it.signals timeline value ≡ true} command (λ _ _. tt)
         (λ it (is, knows).
-          signal_reaches history it queue timeline value (before_if_reached it queue use_.stages some is) knows below)
-        (record { write = λ _ _. tt; reads = λ it among. (each.reads it among, accepted.signals.reads it among) })).reads;
+          signal_reaches history it state.at queue timeline value (before_if_reached it queue use_ some is) knows below)
+        (record { write = λ _ _. tt; reads = λ it among.
+            (each.reads it among, accepted.signals.reads it among) })).reads;
     })
 
-host_access_keeps : (all : List types.subresource-Visibility) (so_far bit : ℕ) → Has so_far bit → Has (host_access all so_far) bit
-host_access_keeps [] _ _ has = has
-host_access_keeps (seen ∷ rest) so_far bit has =
-    host_access_keeps rest (cond (contains seen.stages HOST_STAGE) (bit_or so_far seen.access) so_far) bit
-      (go (contains seen.stages HOST_STAGE))
-  where
-    go : (b : Bool) → Has (cond b (bit_or so_far seen.access) so_far) bit
-    go false = has
-    go true = or_left so_far seen.access bit has
-
--- What a queue showed to the host stage is among what the CPU sees.
-host_access_has : (all : List types.subresource-Visibility) (queue : Queue) (access so_far bit : ℕ)
-    → visible_to all queue HOST_STAGE access ≡ true → Has access bit → Has (host_access all so_far) bit
-host_access_has [] _ _ _ _ never _ = absurd (grind only never)
-host_access_has (seen ∷ rest) queue access so_far bit shown has =
-    elim (either {a = same_queue seen.queue queue && (contains seen.stages HOST_STAGE && contains seen.access access)} shown) [
-      | inl here ↦
-          let (_, inside) = both {a = same_queue seen.queue queue} here in
-          let (stages_, access_) = both {a = contains seen.stages HOST_STAGE} inside in
-          subst (λ b. Has (host_access rest (cond b (bit_or so_far seen.access) so_far)) bit) (sym stages_)
-            (host_access_keeps rest (bit_or so_far seen.access) bit
-              (or_right so_far seen.access bit (contains_has seen.access access bit access_ has)))
-      | inr later ↦ host_access_has rest queue access (cond (contains seen.stages HOST_STAGE) (bit_or so_far seen.access) so_far)
-          bit later has
-    ]
-
-accept_offer_accepted : {at : Subresource} {is_image defined : Bool} {timeline value : ℕ} {history : History} (waited : ℕ)
+accept_offer_accepted : {at : Subresource} {is_image defined : Bool} {timeline value : ℕ} {history : History}
+    (waited : ℕ)
     → value ≤ waited → Accepted at is_image (offered defined timeline value) history
     → Accepted at is_image (hosted false defined) (HostWait timeline waited ∷ history)
 accept_offer_accepted {timeline = timeline} {value} waited below accepted =
@@ -883,26 +873,28 @@ accept_offer_accepted {timeline = timeline} {value} waited below accepted =
     follow_on command accepted refl (buffer, defined_is, each_follows command
       (λ it is.
         let shown : types.subresource-Visibility =
-          record { queue = Host; stages = HOST_STAGE; access = host_access it.visible 0 } in
+          record { queue = Host; stages = HOST_STAGE; access = host_access it.handed timeline waited 0 } in
         let later = signalled_later it.event.signals timeline value waited below is.signalled in
         let memory_is : memory_after it command accepted.state.at
-            ≡ showing it (record { queue = Host; stages = HOST_STAGE; access = host_access it.visible 0 }) =
-          ap (λ b. cond b (showing it (record { queue = Host; stages = HOST_STAGE; access = host_access it.visible 0 })) it)
+            ≡ showing it (record { queue = Host; stages = HOST_STAGE; access =
+                host_access it.handed timeline waited 0 }) =
+          ap (λ b. cond b
+              (showing it (record { queue = Host; stages = HOST_STAGE; access =
+                  host_access it.handed timeline waited 0 })) it)
             later in
-        let all_shown : contains (host_access it.visible 0) HOST_ACCESS ≡ true =
-          contains_if (host_access it.visible 0) HOST_ACCESS λ bit has.
-            host_access_has it.visible is.by HOST_ACCESS 0 bit is.visible has in
+        let all_shown : contains (host_access it.handed timeline waited 0) HOST_ACCESS ≡ true =
+          gives_all it timeline waited below is.given in
         record {
           is_open = record {
-            reached = host_waits it.event timeline value waited below is.signalled;
-            available = available_grows it command accepted.state.at is.available;
+            reached = host_waits it.event accepted.state.at timeline value waited below is.signalled;
             visible = subst (λ w. visible_to w.visible Host HOST_STAGE HOST_ACCESS ≡ true) (sym memory_is)
-              (showing_shows it (record { queue = Host; stages = HOST_STAGE; access = host_access it.visible 0 }) Host
-                HOST_STAGE HOST_ACCESS is.available all_shown);
+              (showing_shows it (record { queue = Host; stages = HOST_STAGE; access =
+                  host_access it.handed timeline waited 0 }) Host
+                HOST_STAGE HOST_ACCESS all_shown);
           };
           only = λ never. absurd (grind only never);
         })
-      (λ it signalled. host_waits it timeline value waited below signalled) each)
+      (λ it signalled. host_waits it accepted.state.at timeline value waited below signalled) each)
 
 -- ---- Every history
 
@@ -928,7 +920,7 @@ accepts (Safe.settles {queue = queue} {use_ = use_} some safe) =
       place = accepted.place;
       signals = accepted.signals;
       holds = (fits, not_host, each_map (λ it. open_is_ready queue use_ it some)
-        (λ it. leads_if_reached it queue use_.stages some) each);
+        (λ it. leads_if_reached it queue use_ some) each);
     }
 accepts (Safe.reads access only part safe) = read_accepted access only part (accepts safe)
 accepts (Safe.writes_once access does defined part safe) = write_accepted access does defined part (accepts safe)

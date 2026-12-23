@@ -1,0 +1,656 @@
+-- That whatever Vulkan does with a frame's submissions, by what it is told, its passes did it one after the other. So the
+-- frames of `Lives.antt` leave nothing out.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, Some, [], drop, inl, inr, length, refl, take, ℕ, ⊤, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌⊎◌
+from Rattle.guarantees.specs.Commands use Contains, Effect, Effects, dependencies
+use Rattle.guarantees.specs.Commands as effects
+from Rattle.guarantees.specs.Frames use
+    AllDid, Did, IsPassCommand, ListsRun, PassDid, SubmissionRuns, SubmissionsRun, barriers_did, batch_did, batches_did,
+    passes_did, runs, signal_at, wait_at
+use Rattle.guarantees.specs.Frames as frames
+from Rattle.rhi.specs use Step, synced, touched
+from Rattle.rhi.types use
+    backend-QueueKind as QueueKind, backend-Submission as Submission, command-Barrier as Barrier, command-Use as Use
+from Rattle.rhi_framegraph.specs.Lemmas.Recording use
+    Numbered, each_on, length_queues, numbered_split, passes_in, passes_in_append, planned_numbered, planned_queues,
+    queue_at, queues_in, queues_in_append, split_at
+from Rattle.rhi_framegraph.specs.Planning use Plans, joined
+from Rattle.rhi_framegraph.specs.Recording use
+    AllHold, Held, Holds, IsSubmission, PassAdded, Submits, Syncs, Uploads, Works, steps_of_upload, upload_passes
+use Rattle.rhi_framegraph.specs.Recording as recording
+from Rattle.rhi_framegraph.types use
+    planner-Batch as Batch, planner-Pass as Pass, planner-Plan as Plan, planner-PlannedPass as PlannedPass,
+    planner-Planner as Planner, uploads-Upload as Upload
+from Rattle.rhi_vulkan.specs use queue_index
+from Rattle.rhi_vulkan.specs.Commands use
+    Begin, Command, CopyBuffer, CopyBufferToImage, CopyImageToBuffer, IsWork, ListAdds, ListFresh, PipelineBarrier,
+    Says, barriers, buffer_copy, buffer_told, buffers_wanted, image_told, images_wanted, readback, upload, work, written
+use Rattle.rhi_vulkan.specs.Commands as recorded
+from Rattle.rhi_vulkan.specs.Lemmas.Written use all_written_same, read_back
+from Rattle.rhi_vulkan.specs.Submission use Point, Tells, everything, point_told, signal_wanted, wait_wanted
+from Rattle.rhi_vulkan.types use
+    commands-CommandBuffer as CommandBuffer, list-VulkanList as VulkanList, shim-SemaphorePoint as SemaphorePoint,
+    submission-NativeSubmission as NativeSubmission
+from Rattle.vulkan_model.specs use Every, submit
+use Rattle.vulkan_model.specs as vulkan
+from RattleOwnership.Model use unlisted
+from native.List use get_elem?, length-append
+from std.List use append-nil, append_assoc, map, map-append
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- What a command buffer holds
+
+contains_more : (before after : CommandBuffer) {all added : List Command} → Contains before all
+    → unlisted after.recorded.part ≡ unlisted before.recorded.part ++ map written added → Contains after (all ++ added)
+contains_more _ _ {all = all} {added} held grew =
+    grew ∙ ap (λ l. l ++ map written added) held ∙ sym (map-append written all added)
+
+append_same : {A : Type 0} (front one other : List A) → front ++ one ≡ front ++ other → one ≡ other
+append_same [] _ _ is = is
+append_same (_ ∷ rest) one other is = append_same rest one other (grind only is)
+
+-- Two lists that a buffer holds after the same beginning are the same.
+holds_same : {buffer : CommandBuffer} (front one other : List Command) → Contains buffer (front ++ one)
+    → Contains buffer (front ++ other) → one ≡ other
+holds_same front one other held held' = append_same front one other (all_written_same _ _ (sym held ∙ held'))
+
+-- ---- What a call may record
+
+touched_none : (uses : List Use) (asked : List Barrier) → synced asked ≡ touched uses → asked ≡ []
+touched_none _ [] _ = refl
+touched_none [] (_ ∷ _) never = absurd (grind only never)
+touched_none (_ ∷ _) (_ ∷ _) never = absurd (grind only never)
+
+map_none : {A B : Type 0} (f : A → B) (all : List A) → map f all ≡ [] → all ≡ []
+map_none _ [] _ = refl
+map_none _ (_ ∷ _) never = absurd (grind only never)
+
+work_is_a_pass's : (command : Command) → IsWork command → IsPassCommand command
+work_is_a_pass's (Begin _) never = absurd never
+work_is_a_pass's (PipelineBarrier _ _) never = absurd never
+work_is_a_pass's (CopyBuffer _) never = absurd never
+work_is_a_pass's (CopyBufferToImage _) never = absurd never
+work_is_a_pass's (CopyImageToBuffer _) never = absurd never
+work_is_a_pass's (recorded.SetScissor _ _ _ _) is = is
+work_is_a_pass's (recorded.BindPipeline _ _) is = is
+work_is_a_pass's (recorded.BindIndexBuffer _ _ _) is = is
+work_is_a_pass's (recorded.Draw _ _ _ _) is = is
+work_is_a_pass's (recorded.DrawIndexed _ _ _ _ _) is = is
+work_is_a_pass's (recorded.DrawIndexedIndirectCount _ _ _ _ _) is = is
+work_is_a_pass's (recorded.Dispatch _) is = is
+work_is_a_pass's (recorded.DispatchIndirect _ _) is = is
+work_is_a_pass's recorded.Work is = is
+
+says_no_barrier : {steps : List Step} {commands : List Command} (uses : List Use) → Says steps commands
+    → steps ≡ touched uses → Every IsPassCommand commands
+says_no_barrier _ recorded.nothing _ = tt
+says_no_barrier uses (barriers {asked} {buffers} {images} buffers_are images_are) is =
+    let none = touched_none uses asked is in
+    ((map_none buffer_told buffers (buffers_are ∙ ap buffers_wanted none),
+      map_none image_told images (images_are ∙ ap images_wanted none)), tt)
+says_no_barrier _ (buffer_copy _ _) _ = (tt, tt)
+says_no_barrier _ (upload _ _) _ = (tt, tt)
+says_no_barrier _ (readback _ _) _ = (tt, tt)
+says_no_barrier _ (work {command = command} _ is_work) _ = (work_is_a_pass's command is_work, tt)
+
+-- A copy is one command.
+says_one : {steps : List Step} {commands : List Command} (one other : Use) → Says steps commands
+    → steps ≡ touched [ one, other ] → (copy : Command) × (commands ≡ [ copy ])
+says_one _ _ recorded.nothing never = absurd (grind only never)
+says_one _ _ (barriers _ _) _ = (_, refl)
+says_one _ _ (buffer_copy _ _) _ = (_, refl)
+says_one _ _ (upload _ _) _ = (_, refl)
+says_one _ _ (readback _ _) _ = (_, refl)
+says_one _ _ (work _ _) _ = (_, refl)
+
+-- The one command of a pass that needs barriers.
+record IsSync (asked : List Barrier) (commands : List Command) : Type 0 where
+  buffers : List _
+  images : List _
+  commands_are : commands ≡ [ PipelineBarrier buffers images ]
+  buffers_are : map buffer_told buffers ≡ buffers_wanted asked
+  images_are : map image_told images ≡ images_wanted asked
+
+synced_same : (one other : List Barrier) → synced one ≡ synced other → one ≡ other
+synced_same [] [] _ = refl
+synced_same [] (_ ∷ _) never = absurd (grind only never)
+synced_same (_ ∷ _) [] never = absurd (grind only never)
+synced_same (first ∷ rest) (first' ∷ rest') is =
+    let rest_is : synced rest ≡ synced rest' = grind only is in
+    grind only (is, synced_same rest rest' rest_is)
+
+says_sync : {steps : List Step} {commands : List Command} (first : Barrier) (rest : List Barrier) → Says steps commands
+    → steps ≡ synced (first ∷ rest) → IsSync (first ∷ rest) commands
+says_sync _ _ recorded.nothing never = absurd (grind only never)
+says_sync first rest (barriers {asked} {buffers} {images} buffers_are images_are) is =
+    let same = synced_same asked (first ∷ rest) is in
+    record {
+      buffers = buffers;
+      images = images;
+      commands_are = refl;
+      buffers_are = buffers_are ∙ ap buffers_wanted same;
+      images_are = images_are ∙ ap images_wanted same;
+    }
+says_sync _ _ (buffer_copy _ _) never = absurd (grind only never)
+says_sync _ _ (upload _ _) never = absurd (grind only never)
+says_sync _ _ (readback _ _) never = absurd (grind only never)
+says_sync first rest (work {uses} _ _) is = absurd (never uses is)
+  where
+    never : (uses : List Use) → touched uses ≢ synced (first ∷ rest)
+    never [] is = absurd (grind only is)
+    never (_ ∷ _) is = absurd (grind only is)
+
+-- ---- What a pass recorded
+
+record Own (start after : CommandBuffer) (front : List Command) : Type 0 where
+  own : List Command
+  holds : Contains after (front ++ own)
+  no_barrier : Every IsPassCommand own
+
+every_append : {A : Type 0} {P : A → Type 0} (one other : List A) → Every P one → Every P other → Every P (one ++ other)
+every_append [] _ _ other = other
+every_append (_ ∷ rest) other (first, one) more = (first, every_append rest other one more)
+
+own_of : {start after : VulkanList} {uses : List Use} (front : List Command) → Contains start.commands front
+    → Works ListAdds start uses after → Own start.commands after.commands front
+own_of {start = start} front held recording.idle =
+    record { own = []; holds = subst (Contains start.commands) (sym (append-nil front)) held; no_barrier = tt }
+own_of {after = after} front held (recording.more {uses = uses} {now = now} works adds) =
+    let before = own_of front held works in
+    record {
+      own = before.own ++ adds.added;
+      holds = subst (Contains after.commands) (append_assoc front before.own adds.added) 
+        (contains_more now.commands after.commands before.holds adds.grew);
+      no_barrier = every_append before.own adds.added before.no_barrier (says_no_barrier uses adds.says refl);
+    }
+
+-- The commands of a pass: its barriers, if it has any, and then its own.
+record Recorded (uploads : List Upload) (planned : PlannedPass) (commands : List Command) : Type 0 where
+  syncs : List Command
+  own : List Command
+  commands_are : commands ≡ syncs ++ own
+  synced_by : ((planned.barriers ≡ []) × (syncs ≡ [])) ⊎ ((first : Barrier) × (rest : List Barrier)
+      × (planned.barriers ≡ first ∷ rest) × IsSync (first ∷ rest) syncs)
+  no_barrier : Every IsPassCommand own
+  copies : (upload_ : Upload) → get_elem? uploads planned.pass ≡ Some upload_
+      → (copy : Command) × (own ≡ [ copy ]) × Says (steps_of_upload upload_) own
+
+record Added (uploads : List Upload) (planned : PlannedPass) (after : CommandBuffer)
+    (front : List Command) : Type 0 where
+  commands : List Command
+  holds : Contains after (front ++ commands)
+  recorded_ : Recorded uploads planned commands
+
+pass_added : {uploads : List Upload} {before after : VulkanList} (planned : PlannedPass) (uses : List Use)
+    (front : List Command) → Contains before.commands front → (added : PassAdded ListAdds before planned uses after)
+    → Uploads ListAdds uploads planned uses added.now after → Added uploads planned after.commands front
+pass_added {uploads} {before} {after} planned uses front held added did = go planned.barriers refl added.barriers
+  where
+    finish : (syncs : List Command) → Contains added.now.commands (front ++ syncs)
+        → ((planned.barriers ≡ []) × (syncs ≡ [])) ⊎ ((first : Barrier) × (rest : List Barrier)
+            × (planned.barriers ≡ first ∷ rest) × IsSync (first ∷ rest) syncs)
+        → Added uploads planned after.commands front
+    finish syncs now_held synced_by =
+      let it = own_of (front ++ syncs) now_held added.works in
+      record {
+        commands = syncs ++ it.own;
+        holds = subst (Contains after.commands) (append_assoc front syncs it.own) it.holds;
+        recorded_ = record {
+          syncs = syncs;
+          own = it.own;
+          commands_are = refl;
+          synced_by = synced_by;
+          no_barrier = it.no_barrier;
+          copies = λ upload_ found.
+            let (_, adds) = did upload_ found in
+            let same : adds.added ≡ it.own =
+              holds_same {buffer = after.commands} (front ++ syncs) adds.added it.own
+                  (contains_more added.now.commands after.commands now_held adds.grew)
+                it.holds in
+            let (copy, one) = says_one _ _ adds.says refl in
+            (copy, sym same ∙ one, subst (Says (steps_of_upload upload_)) same adds.says);
+        };
+      }
+    go : (all : List Barrier) → planned.barriers ≡ all → Syncs ListAdds before all added.now
+        → Added uploads planned after.commands front
+    go [] none same = finish []
+      (subst (λ (l : VulkanList). Contains l.commands (front ++ [])) (sym same)
+        (subst (Contains before.commands) (sym (append-nil front)) held))
+      (inl (none, refl))
+    go (first ∷ rest) some adds = finish adds.added (contains_more before.commands added.now.commands held adds.grew)
+      (inr (first, rest, some, says_sync first rest adds.says refl))
+
+-- ---- What the passes of a list did
+
+effects_split : {queue : ℕ} (one other : List Command) {did : List vulkan.Command} → Effects queue (one ++ other) did
+    → (first : List vulkan.Command) × (second : List vulkan.Command) × (did ≡ first ++ second) × Effects queue one first
+      × Effects queue other second
+effects_split [] _ all = ([], _, refl, effects.nothing, all)
+effects_split (_ ∷ rest) other (effects.another {did = did} effect all) =
+    let (first, second, is, own, later) = effects_split rest other all in
+    (did ++ first, second, ap (λ l. did ++ l) is ∙ sym (append_assoc did first second), effects.another effect own,
+        later)
+
+no_effects : {queue : ℕ} {commands : List Command} {did : List vulkan.Command} → Effects queue commands did
+    → commands ≡ []
+    → did ≡ []
+no_effects effects.nothing _ = refl
+no_effects (effects.another _ _) never = absurd (grind only never)
+
+sync_effect : {queue : ℕ} {commands : List Command} {did : List vulkan.Command} (buffers : _) (images : _)
+    → Effects queue commands did → commands ≡ [ PipelineBarrier buffers images ]
+    → did ≡ [ vulkan.pipeline_barrier queue (dependencies (map buffer_told buffers) (map image_told images)) ]
+sync_effect _ _ effects.nothing never = absurd (grind only never)
+sync_effect {queue} buffers images (effects.another {command = command} effect rest) is =
+    let first : command ≡ PipelineBarrier buffers images = grind only is in
+    let nothing_ = no_effects rest (grind only is) in
+    ap (λ l. _ ++ l) nothing_ ∙ append-nil _ ∙ one effect first
+  where
+    one : {it : Command} {did : List vulkan.Command} → Effect queue it did → it ≡ PipelineBarrier buffers images
+        → did ≡ [ vulkan.pipeline_barrier queue (dependencies (map buffer_told buffers) (map image_told images)) ]
+    one (effects.begins _) never = absurd (grind only never)
+    one (effects.syncs buffers' images') same =
+      let both : (buffers' ≡ buffers) × (images' ≡ images) = grind only same in
+      ap (λ b. [ vulkan.pipeline_barrier queue (dependencies (map buffer_told b) (map image_told images')) ]) both.0
+        ∙ ap (λ i. [ vulkan.pipeline_barrier queue (dependencies (map buffer_told buffers) (map image_told i)) ]) both.1
+    one (effects.copies_buffer _) never = absurd (grind only never)
+    one (effects.uploads _) never = absurd (grind only never)
+    one (effects.reads_back _) never = absurd (grind only never)
+    one (effects.works _ is_work _) same = absurd (subst IsWork same is_work)
+
+-- Each pass's own commands did these, in order.
+abbrev with_did : (queue : ℕ) → List PlannedPass → List (List vulkan.Command) → List vulkan.Command
+with_did _ [] _ = []
+with_did queue (first ∷ rest) [] = barriers_did queue first.barriers ++ with_did queue rest []
+with_did queue (first ∷ rest) (own ∷ others) = (barriers_did queue first.barriers ++ own) ++ with_did queue rest others
+
+abbrev EachDid : (queue : ℕ) → List Upload → List PlannedPass → List (List vulkan.Command) → Type 0
+EachDid queue uploads (first ∷ rest) (own ∷ others) =
+    PassDid queue uploads first.pass own × EachDid queue uploads rest others
+EachDid _ _ _ _ = ⊤
+
+record Parts (queue : ℕ) (uploads : List Upload) (passes : List PlannedPass) (did : List vulkan.Command) : Type 0 where
+  owns : List (List vulkan.Command)
+  one_each : length passes ≡ length owns
+  are : did ≡ with_did queue passes owns
+  each : EachDid queue uploads passes owns
+
+no_parts : {queue : ℕ} {uploads : List Upload} → Parts queue uploads [] []
+no_parts = record { owns = []; one_each = refl; are = refl; each = tt }
+
+with_did_append : (queue : ℕ) (some others : List PlannedPass) (owns more : List (List vulkan.Command))
+    → length some ≡ length owns
+    → with_did queue (some ++ others) (owns ++ more) ≡ with_did queue some owns ++ with_did queue others more
+with_did_append _ [] _ [] _ _ = refl
+with_did_append _ [] _ (_ ∷ _) _ same = absurd (omega only same)
+with_did_append _ (_ ∷ _) _ [] _ same = absurd (omega only same)
+with_did_append queue (first ∷ rest) others (own ∷ owns) more same =
+    ap (λ l. (barriers_did queue first.barriers ++ own) ++ l)
+        (with_did_append queue rest others owns more (omega only same))
+      ∙ sym (append_assoc (barriers_did queue first.barriers ++ own) _ _)
+
+each_append : (queue : ℕ) (uploads : List Upload) (some others : List PlannedPass)
+    (owns more : List (List vulkan.Command))
+    → length some ≡ length owns → EachDid queue uploads some owns → EachDid queue uploads others more
+    → EachDid queue uploads (some ++ others) (owns ++ more)
+each_append _ _ [] _ [] _ _ _ rest = rest
+each_append _ _ [] _ (_ ∷ _) _ same _ _ = absurd (omega only same)
+each_append _ _ (_ ∷ _) _ [] _ same _ _ = absurd (omega only same)
+each_append queue uploads (_ ∷ some) others (_ ∷ owns) more same (first, own) rest =
+    (first, each_append queue uploads some others owns more (omega only same) own rest)
+
+parts_append : {queue : ℕ} {uploads : List Upload} {some others : List PlannedPass} {did later : List vulkan.Command}
+    → Parts queue uploads some did → Parts queue uploads others later
+        → Parts queue uploads (some ++ others) (did ++ later)
+parts_append {queue} {uploads} {some} {others} {did} {later} one other = record {
+  owns = one.owns ++ other.owns;
+  one_each = length-append some others ∙ ap (λ n. n + length others) one.one_each
+    ∙ ap (λ n. length one.owns + n) other.one_each ∙ sym (length-append one.owns other.owns);
+  are = ap (λ l. l ++ later) one.are ∙ ap (λ l. with_did queue some one.owns ++ l) other.are
+    ∙ sym (with_did_append queue some others one.owns other.owns one.one_each);
+  each = each_append queue uploads some others one.owns other.owns one.one_each one.each other.each;
+}
+
+pass_parts : {queue : ℕ} {uploads : List Upload} {commands : List Command} {did : List vulkan.Command}
+    (planned : PlannedPass)
+    → Recorded uploads planned commands → Effects queue commands did → Parts queue uploads [ planned ] did
+pass_parts {queue} {uploads} {did = did} planned it effects_ =
+    let (first, own, is, syncs, others) =
+      effects_split it.syncs it.own (subst (λ c. Effects queue c did) it.commands_are effects_) in
+    record {
+      owns = [ own ];
+      one_each = refl;
+      are = is ∙ ap (λ l. l ++ own) (synced_did first syncs it.synced_by)
+        ∙ sym (append-nil (barriers_did queue planned.barriers ++ own));
+      each = (record { commands = it.own; effects = others; no_barrier = it.no_barrier; copies = it.copies }, tt);
+    }
+  where
+    synced_did : (first : List vulkan.Command) → Effects queue it.syncs first
+        → ((planned.barriers ≡ []) × (it.syncs ≡ [])) ⊎ ((barrier : Barrier) × (rest : List Barrier)
+            × (planned.barriers ≡ barrier ∷ rest) × IsSync (barrier ∷ rest) it.syncs)
+        → first ≡ barriers_did queue planned.barriers
+    synced_did first syncs (inl (none, nothing_)) = no_effects syncs nothing_ ∙ ap (barriers_did queue) (sym none)
+    synced_did first syncs (inr (barrier, rest, some, sync)) =
+      sync_effect sync.buffers sync.images syncs sync.commands_are
+        ∙ ap (λ b. [ vulkan.pipeline_barrier queue (dependencies b (map image_told sync.images)) ]) sync.buffers_are
+        ∙ ap (λ i. [ vulkan.pipeline_barrier queue (dependencies (buffers_wanted (barrier ∷ rest)) i) ]) sync.images_are
+        ∙ ap (barriers_did queue) (sym some)
+
+record Listed (queue : ℕ) (uploads : List Upload) (passes : List PlannedPass) (list : VulkanList) : Type 0 where
+  commands : List Command
+  holds : Contains list.commands commands
+  parts : (did : List vulkan.Command) → Effects queue commands did → Parts queue uploads passes did
+
+listed_ : (on : QueueKind) {uploads : List Upload} {passes : List PlannedPass} {uses : List
+    (List Use)} {list : VulkanList}
+    → Holds (ListFresh on) ListAdds (Uploads ListAdds uploads) passes uses list
+        → Listed (queue_index on) uploads passes list
+listed_ on {uploads} {list = list} (recording.empty fresh) = record {
+  commands = [ Begin (queue_index on) ];
+  holds = ap unlisted fresh ∙ read_back (map written [ Begin (queue_index on) ]);
+  parts = λ did effects_. subst (Parts (queue_index on) uploads []) (sym (begun effects_ refl)) no_parts;
+}
+  where
+    begun : {commands : List Command} {did : List vulkan.Command} → Effects (queue_index on) commands did
+        → commands ≡ [ Begin (queue_index on) ] → did ≡ []
+    begun effects.nothing _ = refl
+    begun (effects.another effect rest) is =
+      ap (λ l. _ ++ l) (no_effects rest (grind only is)) ∙ append-nil _ ∙ one effect (grind only is)
+      where
+        one : {it : Command} {did : List vulkan.Command} → Effect (queue_index on) it did → it ≡ Begin (queue_index on)
+            → did ≡ []
+        one (effects.begins _) _ = refl
+        one (effects.syncs _ _) never = absurd (grind only never)
+        one (effects.copies_buffer _) never = absurd (grind only never)
+        one (effects.uploads _) never = absurd (grind only never)
+        one (effects.reads_back _) never = absurd (grind only never)
+        one (effects.works _ is_work _) same = absurd (subst IsWork same is_work)
+listed_ on (recording.another planned uses held added did) =
+    let before = listed_ on held in
+    let it = pass_added planned uses before.commands before.holds added did in
+    record {
+      commands = before.commands ++ it.commands;
+      holds = it.holds;
+      parts = λ all effects_.
+        let (first, second, is, earlier, own) = effects_split before.commands it.commands effects_ in
+        subst (Parts (queue_index on) _ _) (sym is)
+            (parts_append (before.parts first earlier) (pass_parts planned it.recorded_ own));
+    }
+
+lists_parts : {uploads : List Upload} (on : QueueKind) (lists : List VulkanList) (chunks : List (List PlannedPass))
+    (did : List vulkan.Command) → AllHold (Held ListFresh ListAdds uploads on) lists chunks
+    → ListsRun (queue_index on) lists did → Parts (queue_index on) uploads (joined chunks) did
+lists_parts {uploads} on [] chunks _ nothing_ frames.none =
+    subst (λ c. Parts (queue_index on) uploads (joined c) []) (sym nothing_) no_parts
+lists_parts {uploads} on (list ∷ lists) chunks _ (first, rest, chunks_are, (_, held), others)
+      (frames.another {commands = commands} {did = did} {later = later} contains effects_ runs_) =
+    let it = listed_ on held in
+    let same : commands ≡ it.commands = all_written_same commands it.commands (sym contains ∙ it.holds) in
+    subst (λ c. Parts (queue_index on) uploads (joined c) (did ++ later)) (sym chunks_are)
+      (parts_append (it.parts did (subst (λ c. Effects (queue_index on) c did) same effects_))
+        (lists_parts on lists rest later others runs_))
+
+-- ---- The semaphores
+
+take_told : (all : List SemaphorePoint) (first later : List Point) → map point_told all ≡ first ++ later
+    → map point_told (take (length first) all) ≡ first
+take_told _ [] _ _ = refl
+take_told [] (_ ∷ _) _ never = absurd (grind only never)
+take_told (point ∷ rest) (_ ∷ first) later is =
+    grind only (is, take_told rest first later (let same : map point_told rest ≡ first ++ later =
+        grind only is in same))
+
+drop_told : (all : List SemaphorePoint) (first later : List Point) → map point_told all ≡ first ++ later
+    → map point_told (drop (length first) all) ≡ later
+drop_told _ [] _ is = is
+drop_told [] (_ ∷ _) _ never = absurd (grind only never)
+drop_told (_ ∷ rest) (_ ∷ first) later is =
+    drop_told rest first later (let same : map point_told rest ≡ first ++ later = grind only is in same)
+
+length_map : {A B : Type 0} (f : A → B) (all : List A) → length (map f all) ≡ length all
+length_map _ [] = refl
+length_map f (_ ∷ rest) = ap suc (length_map f rest)
+
+waits_are : {asked : Submission VulkanList} {told : NativeSubmission} → Tells asked told
+    → frames.timeline_waits asked told ≡ map wait_wanted asked.waits
+waits_are {asked} {told} tells =
+    ap (λ n. map point_told (take n told.waits)) (sym (length_map wait_wanted asked.waits))
+      ∙ take_told told.waits (map wait_wanted asked.waits) (map everything asked.acquired) tells.waits_are
+
+signals_are : {asked : Submission VulkanList} {told : NativeSubmission} → Tells asked told
+    → frames.timeline_signals asked told ≡ map signal_wanted asked.signals
+signals_are {asked} {told} tells =
+    ap (λ n. map point_told (drop n told.signals)) (sym (length_map everything asked.presented))
+      ∙ drop_told told.signals (map everything asked.presented) (map signal_wanted asked.signals) tells.signals_are
+
+-- ---- Each pass by its place
+
+abbrev did_at : List (List vulkan.Command) → Did
+did_at [] _ = []
+did_at (first ∷ _) zero = first
+did_at (_ ∷ rest) (suc index) = did_at rest index
+
+did_before : (owns more : List (List vulkan.Command)) (index : ℕ) → index < length owns
+    → did_at (owns ++ more) index ≡ did_at owns index
+did_before [] _ _ never = absurd (omega only never)
+did_before (_ ∷ _) _ zero _ = refl
+did_before (_ ∷ rest) more (suc index) within = did_before rest more index (omega only within)
+
+did_after : (owns more : List (List vulkan.Command)) (index : ℕ)
+    → did_at (owns ++ more) (length owns + index) ≡ did_at more index
+did_after [] more index = ap (did_at more) (omega)
+did_after (first ∷ rest) more index =
+    ap (did_at (first ∷ (rest ++ more))) (let next : length (first ∷ rest) + index ≡ suc (length rest + index) =
+        omega in next)
+      ∙ did_after rest more index
+
+passes_agree : (queue : ℕ) (one other : Did) (from_ : ℕ) (passes : List PlannedPass) → Numbered from_ passes
+    → ((place : ℕ) → place < length passes → one (from_ + place) ≡ other (from_ + place))
+    → passes_did queue one passes ≡ passes_did queue other passes
+passes_agree _ _ _ _ [] _ _ = refl
+passes_agree queue one other from_ (first ∷ rest) (is, later) agree =
+    let here : one first.pass ≡ other first.pass =
+      ap one (let e : first.pass ≡ from_ + 0 = omega only is in e) ∙ agree 0 (omega)
+        ∙ ap other (let e : from_ + 0 ≡ first.pass = omega only is in e) in
+    ap (λ d. (barriers_did queue first.barriers ++ d) ++ passes_did queue one rest) here
+      ∙ ap (λ l. (barriers_did queue first.barriers ++ other first.pass) ++ l)
+          (passes_agree queue one other (suc from_) rest later (λ place within.
+            ap one (let e : suc from_ + place ≡ from_ + suc place = omega in e) ∙ agree (suc place) (omega only within)
+              ∙ ap other (let e : from_ + suc place ≡ suc from_ + place = omega in e)))
+
+batches_agree : (one other : Did) (from_ : ℕ) (batches : List Batch) → Numbered from_ (passes_in batches)
+    → ((place : ℕ) → place < length (passes_in batches) → one (from_ + place) ≡ other (from_ + place))
+    → batches_did one batches ≡ batches_did other batches
+batches_agree _ _ _ [] _ _ = refl
+batches_agree one other from_ (first ∷ rest) numbered agree =
+    let (own, later) = numbered_split from_ first.passes (passes_in rest) numbered in
+    let long = length-append first.passes (passes_in rest) in
+    let queue = queue_index first.queue in
+    let here = passes_agree queue one other from_ first.passes own (λ place within.
+        agree place (omega only (within, long))) in
+    let there = batches_agree one other (from_ + length first.passes) rest later (λ place within.
+      ap one (let e : (from_ + length first.passes) + place ≡ from_ + (length first.passes + place) = omega in e)
+        ∙ agree (length first.passes + place) (omega only (within, long))
+        ∙ ap other (let e : from_ + (length first.passes + place) ≡ (from_ + length first.passes) + place =
+            omega in e)) in
+    ap (λ p. ((submit queue ∷ map (wait_at queue) (map wait_wanted first.waits))
+        ++ (p ++ [ signal_at queue (signal_wanted first.signal) ])) ++ batches_did one rest) here
+      ∙ ap (λ l. batch_did other first ++ l) there
+
+passes_are : (queue : ℕ) (from_ : ℕ) (passes : List PlannedPass) (owns : List (List vulkan.Command)) (all : Did)
+    → Numbered from_ passes → length passes ≡ length owns → ((place : ℕ) → all (from_ + place) ≡ did_at owns place)
+    → passes_did queue all passes ≡ with_did queue passes owns
+passes_are _ _ [] _ _ _ _ _ = refl
+passes_are _ _ (_ ∷ _) [] _ _ same _ = absurd (omega only same)
+passes_are queue from_ (first ∷ rest) (own ∷ others) all (is, later) same agree =
+    let here : all first.pass ≡ own = ap all (let e : first.pass ≡ from_ + 0 = omega only is in e) ∙ agree 0 in
+    ap (λ d. (barriers_did queue first.barriers ++ d) ++ passes_did queue all rest) here
+      ∙ ap (λ l. (barriers_did queue first.barriers ++ own) ++ l)
+          (passes_are queue (suc from_) rest others all later (omega only same) (λ place.
+            ap all (let e : suc from_ + place ≡ from_ + suc place = omega in e) ∙ agree (suc place)))
+
+-- What a pass did, by its place among those of a submission.
+each_at : (uploads : List Upload) (on : QueueKind) (from_ : ℕ) (passes : List PlannedPass)
+    (owns : List (List vulkan.Command))
+    → Numbered from_ passes → length passes ≡ length owns → EachDid (queue_index on) uploads passes owns
+    → (place : ℕ) (is_on : QueueKind) → get_elem? (each_on on passes) place ≡ Some is_on
+    → PassDid (queue_index is_on) uploads (from_ + place) (did_at owns place)
+each_at _ _ _ [] _ _ _ _ _ _ on_is = absurd (grind only on_is)
+each_at _ _ _ (_ ∷ _) [] _ same _ _ _ _ = absurd (omega only same)
+each_at uploads on from_ (first ∷ _) (own ∷ _) (is, _) _ (did, _) zero is_on on_is =
+    subst (λ q. PassDid (queue_index q) uploads (from_ + 0) own) (let same : Some on ≡ Some is_on =
+        on_is in grind only same)
+      (subst (λ n. PassDid (queue_index on) uploads n own) (let e : first.pass ≡ from_ + 0 = omega only is in e) did)
+each_at uploads on from_ (_ ∷ rest) (_ ∷ owns) (_, later) same (_, others) (suc place) is_on on_is =
+    subst (λ n. PassDid (queue_index is_on) uploads n (did_at owns place))
+      (let e : suc from_ + place ≡ from_ + suc place = omega in e)
+      (each_at uploads on (suc from_) rest owns later (omega only same) others place is_on on_is)
+
+-- ---- All of the submissions
+
+batches_did_append : (did : Did) (some : List Batch) (last : Batch)
+    → batches_did did (some ++ [ last ]) ≡ batches_did did some ++ batch_did did last
+batches_did_append did [] last = append-nil (batch_did did last)
+batches_did_append did (first ∷ rest) last =
+    ap (λ l. batch_did did first ++ l) (batches_did_append did rest last)
+      ∙ sym (append_assoc (batch_did did first) (batches_did did rest) (batch_did did last))
+
+abbrev stream : QueueKind → List vulkan.Command → List vulkan.Command → List vulkan.Command → List vulkan.Command
+stream on waits_ middle signals_ = (submit (queue_index on) ∷ waits_) ++ (middle ++ signals_)
+
+record Split (uploads : List Upload) (batches : List Batch) (did : List vulkan.Command) : Type 0 where
+  owns : List (List vulkan.Command)
+  one_each : length owns ≡ length (passes_in batches)
+  are : did ≡ batches_did (did_at owns) batches
+  each : (place : ℕ) (on : QueueKind) → get_elem? (queues_in batches) place ≡ Some on
+      → PassDid (queue_index on) uploads place (did_at owns place)
+
+record Last (uploads : List Upload) (batch : Batch) (did : List vulkan.Command) : Type 0 where
+  own : List vulkan.Command
+  parts : Parts (queue_index batch.queue) uploads batch.passes own
+  is : did ≡ stream batch.queue (map (wait_at (queue_index batch.queue)) (map wait_wanted batch.waits)) own
+    [ signal_at (queue_index batch.queue) (signal_wanted batch.signal) ]
+
+last_did : {uploads : List Upload} {submitted : QueueKind
+    × Submission VulkanList} {batch : Batch} {did : List vulkan.Command}
+    → IsSubmission (Held ListFresh ListAdds uploads) submitted batch → SubmissionRuns submitted did
+        → Last uploads batch did
+last_did {uploads} {submitted} {batch} it (runs told {did = own} tells ran) =
+    let on = batch.queue in
+    let wait_all : List Point → List vulkan.Command = map (wait_at (queue_index on)) in
+    let signal_all : List Point → List vulkan.Command = map (signal_at (queue_index on)) in
+    record {
+      own = own;
+      parts = subst (λ p. Parts (queue_index on) uploads p own) (sym it.passes_are)
+        (lists_parts on submitted.1.lists it.chunks own it.lists_hold
+          (subst (λ q. ListsRun (queue_index q) submitted.1.lists own) it.queue_is ran));
+      is = ap (λ q. stream q (map (wait_at (queue_index q)) (frames.timeline_waits submitted.1 told)) own
+          (map (signal_at (queue_index q)) (frames.timeline_signals submitted.1 told))) it.queue_is
+        ∙ ap (λ w. stream on (wait_all w) own (signal_all (frames.timeline_signals submitted.1 told)))
+            (waits_are tells ∙ ap (map wait_wanted) it.waits_are)
+        ∙ ap (λ s. stream on (wait_all (map wait_wanted batch.waits)) own (signal_all s))
+            (signals_are tells ∙ ap (map signal_wanted) it.signals_are);
+    }
+
+split_more : {uploads : List Upload} (batches : List Batch) (batch : Batch) (before last : List vulkan.Command)
+    → Numbered 0 (passes_in (batches ++ [ batch ])) → Split uploads batches before → Last uploads batch last
+    → Split uploads (batches ++ [ batch ]) (before ++ last)
+split_more {uploads} batches batch before last numbered so more =
+    let (earlier, later) = numbered_split 0 (passes_in batches) batch.passes
+      (subst (Numbered 0) (passes_in_append batches batch) numbered) in
+    let on = batch.queue in
+    let owns = so.owns ++ more.parts.owns in
+    let ends : List vulkan.Command = [ signal_at (queue_index on) (signal_wanted batch.signal) ] in
+    let count = length (passes_in batches) in
+    let own : Numbered count batch.passes =
+      subst (λ n. Numbered n batch.passes) (let same : 0 + count ≡ count = omega in same) later in
+    let after : (place : ℕ) → did_at owns (count + place) ≡ did_at more.parts.owns place = λ place.
+      ap (λ n. did_at owns (n + place)) (sym so.one_each) ∙ did_after so.owns more.parts.owns place in
+    let first_same : batches_did (did_at so.owns) batches ≡ batches_did (did_at owns) batches =
+      batches_agree (did_at so.owns) (did_at owns) 0 batches earlier (λ place within.
+        sym (did_before so.owns more.parts.owns (0 + place) (let one = so.one_each in omega only (within, one)))) in
+    let last_same : last ≡ batch_did (did_at owns) batch =
+      more.is ∙ ap (λ m. stream on (map (wait_at (queue_index on)) (map wait_wanted batch.waits)) m ends)
+        (more.parts.are ∙ sym (passes_are (queue_index on) count batch.passes more.parts.owns (did_at owns) own
+          more.parts.one_each after)) in
+    record {
+      owns = owns;
+      one_each = length-append so.owns more.parts.owns ∙ ap (λ n. n + length more.parts.owns) so.one_each
+        ∙ ap (λ n. count + n) (sym more.parts.one_each) ∙ sym (length-append (passes_in batches) batch.passes)
+        ∙ ap length (sym (passes_in_append batches batch));
+      are = ap (λ l. l ++ last) (so.are ∙ first_same) ∙ ap (λ l. batches_did (did_at owns) batches ++ l) last_same
+        ∙ sym (batches_did_append (did_at owns) batches batch);
+      each = λ place is_on on_is.
+        elim (split_at (queues_in batches) (each_on on batch.passes) place is_on
+            (ap (λ l. get_elem? l place) (sym (queues_in_append batches batch)) ∙ on_is)) [
+          | inl (within, found) ↦
+              subst (PassDid (queue_index is_on) uploads place)
+                (sym (did_before so.owns more.parts.owns place
+                  (let one = so.one_each in let long = length_queues batches in omega only (within, one, long))))
+                (so.each place is_on found)
+          | inr (beyond, place_is, found) ↦
+              let at_count : count + beyond ≡ place =
+                  (let long = length_queues batches in omega only (place_is, long)) in
+              subst (λ n. PassDid (queue_index is_on) uploads n (did_at owns n)) at_count
+                (subst (PassDid (queue_index is_on) uploads (count + beyond)) (sym (after beyond))
+                  (each_at uploads on count batch.passes more.parts.owns own more.parts.one_each more.parts.each beyond
+                      is_on
+                    found))
+        ];
+    }
+
+push_same : {A : Type 0} (some others : List A) (one other : A) → some ++ [ one ] ≡ others ++ [ other ]
+    → (some ≡ others) × (one ≡ other)
+push_same [] [] _ _ is = (refl, grind only is)
+push_same [] (_ ∷ []) _ _ never = absurd (grind only never)
+push_same [] (_ ∷ (_ ∷ _)) _ _ never = absurd (grind only never)
+push_same (_ ∷ []) [] _ _ never = absurd (grind only never)
+push_same (_ ∷ (_ ∷ _)) [] _ _ never = absurd (grind only never)
+push_same (first ∷ some) (first' ∷ others) one other is =
+    let (rest, last) = push_same some others one other
+      (let same : some ++ [ one ] ≡ others ++ [ other ] = grind only is in same) in
+    (grind only (is, rest), last)
+
+never_pushed : {A : Type 0} (some : List A) (last : A) → some ++ [ last ] ≢ []
+never_pushed [] _ never = absurd (grind only never)
+never_pushed (_ ∷ _) _ never = absurd (grind only never)
+
+split : {uploads : List Upload} {submissions ran : List (QueueKind × Submission VulkanList)} {batches : List Batch}
+    {did : List vulkan.Command} → Submits (Held ListFresh ListAdds uploads) submissions batches
+    → Numbered 0 (passes_in batches) → SubmissionsRun ran did → ran ≡ submissions → Split uploads batches did
+split recording.Submits.none _ frames.SubmissionsRun.none _ =
+    record { owns = []; one_each = refl; are = refl; each = λ _ _ never. absurd (grind only never) }
+split recording.Submits.none _ (frames.SubmissionsRun.another {submissions = some} {submitted = last} _ _) never =
+    absurd (never_pushed some last never)
+split (recording.Submits.another {submissions = some} submitted _ _ _) _ frames.SubmissionsRun.none never =
+    absurd (never_pushed some submitted (sym never))
+split (recording.Submits.another {submissions = some} {batches = batches} submitted batch submits it) numbered
+      (frames.SubmissionsRun.another {submissions = some'} {submitted = submitted'} {before = before} {did =
+          last} ran one) is =
+    let (same, last_same) = push_same some' some submitted' submitted is in
+    let (earlier, _) = numbered_split 0 (passes_in batches) batch.passes
+      (subst (Numbered 0) (passes_in_append batches batch) numbered) in
+    split_more batches batch before last numbered (split submits earlier ran same)
+      (last_did it (subst (λ s. SubmissionRuns s last) last_same one))
+
+pub record Covered (uploads : List Upload) (passes : List Pass) (plan : Plan) (all : List vulkan.Command) : Type 0 where
+  pub did : Did
+  pub all_did : AllDid uploads passes did
+  pub are : all ≡ batches_did did plan.batches
+
+pub covered : {uploads : List Upload} {passes : List Pass} {before after : Planner} {plan : Plan}
+    {submissions : List (QueueKind × Submission VulkanList)} {all : List vulkan.Command}
+    → Plans before (upload_passes uploads ++ passes) plan after
+    → Submits (Held ListFresh ListAdds uploads) submissions plan.batches → SubmissionsRun submissions all
+    → Covered uploads passes plan all
+covered {uploads} {passes} {plan = plan} (is_planned, _) submits ran =
+    let it = split submits (planned_numbered is_planned).0 ran refl in
+    record {
+      did = did_at it.owns;
+      all_did = λ index pass found. it.each index pass.queue
+        (ap (λ q. get_elem? q index) (planned_queues is_planned)
+            ∙ queue_at (upload_passes uploads ++ passes) index pass found);
+      are = it.are;
+    }

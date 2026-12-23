@@ -2,23 +2,24 @@
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    List, None, Option, Some, [], drop, length, refl, take, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌≢◌, ◌∷◌
+    List, None, Option, Some, [], drop, length, refl, take, ℕ, ◌+◌, ◌++◌, ◌≡◌, ◌≤◌, ◌≢◌, ◌∷◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set
 from Rattle.rhi.specs use Adding
 from Rattle.rhi.types use backend-QueueKind as QueueKind, backend-Signal as Signal, command-Use as Use
 from Rattle.rhi_framegraph.specs use
-    All, AllHold, AreCallers, AreUploads, CallersOnly, Fits, Held, HeldAt, HeldBy, Holding, InPlace, IsSubmission, Leads, OrderOf, PassAdded, Uploads, UploadsLead, each_some,
-    joined, planned_in, planned_of
+    All, AllHold, AreCallers, AreUploads, CallersOnly, Fits, Held, HeldAt, HeldBy, Holding, InPlace, IsSubmission,
+    Leads, OrderOf, PassAdded, Uploads, UploadsLead, each_some, joined, planned_in, planned_of
 use Rattle.rhi_framegraph.specs as specs
 from Rattle.rhi_framegraph.types use
     planner-Batch as Batch, planner-PlannedPass as PlannedPass, recording-Chunk as Chunk,
     recording-GroupPass as GroupPass, recording-Order as Order, uploads-Upload as Upload
-from native.List use get_elem?, length-append, set
+from native.List use get_elem?, set
 from std.List use append-nil, append_assoc
 from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, subst, sym, ◌∙◌
 
-pub all_pushed : {A : Type 0} (P : A → Type 0) (list : List A) (last : A) → All P list → P last → All P (list ++ [ last ])
+pub all_pushed : {A : Type 0} (P : A → Type 0) (list : List A) (last : A) → All P list → P last
+    → All P (list ++ [ last ])
 all_pushed _ [] _ _ it = (it, tt)
 all_pushed P (_ ∷ rest) last (first, others) it = (first, all_pushed P rest last others it)
 
@@ -33,14 +34,15 @@ planned_in_append (first ∷ rest) others = ap (λ l. first.planned ∷ l) (plan
 
 pub one_more : {L : Type 0} {Fresh : QueueKind → L → Type 0} {Adds : Adding L} {uploads : List Upload} {on : QueueKind}
     {passes : List PlannedPass} {now after : L} (planned : PlannedPass) → Held Fresh Adds uploads on passes now
-    → (uses : List Use) → PassAdded Adds now planned uses after → Uploads uploads planned uses
+    → (uses : List Use) → (added : PassAdded Adds now planned uses after)
+    → Uploads Adds uploads planned uses added.now after
     → Held Fresh Adds uploads on (passes ++ [ planned ]) after
 one_more planned (_, held) uses added did = (_, specs.another planned uses held added did)
 
 -- The caller's passes come after the uploads.
-pub no_upload : (uploads : List Upload) (planned : PlannedPass) (uses : List Use) → length uploads ≤ planned.pass
-    → Uploads uploads planned uses
-no_upload uploads planned _ after upload is = absurd (omega only (after, at_bound uploads planned.pass is))
+pub no_upload : {L : Type 0} {Adds : Adding L} {before after : L} (uploads : List Upload) (planned : PlannedPass)
+    (uses : List Use) → length uploads ≤ planned.pass → Uploads Adds uploads planned uses before after
+no_upload uploads planned _ later upload is = absurd (omega only (later, at_bound uploads planned.pass is))
 
 pub planned_of_append : (some others : List Chunk) → planned_of (some ++ others) ≡ planned_of some ++ planned_of others
 planned_of_append [] _ = refl
@@ -52,7 +54,8 @@ length-planned_of (_ ∷ rest) = ap suc (length-planned_of rest)
 
 -- ---- Places
 
-pushed_none : {A : Type 0} (list : List (Option A)) (index : ℕ) {x : A} → get_elem? (list ++ [ None ]) index ≡ Some (Some x)
+pushed_none : {A : Type 0} (list : List (Option A)) (index : ℕ) {x : A}
+    → get_elem? (list ++ [ None ]) index ≡ Some (Some x)
     → get_elem? list index ≡ Some (Some x)
 pushed_none [] zero is = absurd (grind only is)
 pushed_none [] (suc _) is = absurd (grind only is)
@@ -105,10 +108,12 @@ pub leads_split : {count : ℕ} {passes : List PlannedPass} → Leads count pass
     → AreUploads count (take count passes) × AreCallers count (drop count passes)
 leads_split {count} {passes} it =
     (subst (AreUploads count)
-        (sym (ap (λ n. take n passes) (sym it.all_there) ∙ ap (take (length it.own)) it.passes_are ∙ take_own it.own it.later))
+        (sym (ap (λ n. take n passes) (sym it.all_there) ∙ ap (take (length it.own)) it.passes_are
+            ∙ take_own it.own it.later))
         it.uploads,
       subst (AreCallers count)
-        (sym (ap (λ n. drop n passes) (sym it.all_there) ∙ ap (drop (length it.own)) it.passes_are ∙ drop_own it.own it.later))
+        (sym (ap (λ n. drop n passes) (sym it.all_there) ∙ ap (drop (length it.own)) it.passes_are
+            ∙ drop_own it.own it.later))
         it.callers)
 
 pub remaining_leads : {L : Type 0} {count : ℕ} (orders : List (Order L)) {batch : Batch} {later : List Batch}
@@ -118,11 +123,13 @@ remaining_leads (_ ∷ _) never _ = absurd (omega only never)
 
 pub remaining_callers : {L : Type 0} {count : ℕ} (orders : List (Order L)) {batch : Batch} {later : List Batch}
     → (length orders ≢ 0) ⊎ (count ≡ 0) → Remaining count orders (batch ∷ later) → AreCallers count batch.passes
-remaining_callers {count} _ {batch} (inr none) _ = subst (λ n. AreCallers n batch.passes) (sym none) (none_uploaded batch.passes)
+remaining_callers {count} _ {batch} (inr none) _ =
+    subst (λ n. AreCallers n batch.passes) (sym none) (none_uploaded batch.passes)
 remaining_callers [] (inl never) _ = elim (never refl) [ ]
 remaining_callers (_ ∷ _) (inl _) (first, _) = first
 
-pub all_split : {A : Type 0} (P : A → Type 0) (some others : List A) → All P (some ++ others) → All P some × All P others
+pub all_split : {A : Type 0} (P : A → Type 0) (some others : List A) → All P (some ++ others)
+    → All P some × All P others
 all_split _ [] _ all = (tt, all)
 all_split P (_ ∷ rest) others (first, more) = let (own, after) = all_split P rest others more in ((first, own), after)
 
@@ -134,7 +141,8 @@ caller_at {count} (first ∷ others) zero chunk done pass rest callers is passes
     let same : first ≡ chunk = grind only is in
     let own = (all_split _ (planned_in first.passes) (joined (planned_of others)) callers).0 in
     (all_split _ (planned_in done) (pass.planned ∷ planned_in rest)
-      (subst (AreCallers count) (ap (λ c. planned_in c.passes) same ∙ ap planned_in passes_are ∙ planned_in_append done (pass ∷ rest))
+      (subst (AreCallers count) (ap (λ c. planned_in c.passes) same ∙ ap planned_in passes_are
+          ∙ planned_in_append done (pass ∷ rest))
         own)).1.0
 caller_at (first ∷ others) (suc index) chunk done pass rest callers is passes_are =
     caller_at others index chunk done pass rest
@@ -180,7 +188,8 @@ fits_first {H} order orders is (specs.some {orders = others} {chunks} {batches} 
 
 -- ---- Submissions
 
-pub each_some_pushed : {A : Type 0} (list : List A) (last : A) → each_some (list ++ [ last ]) ≡ each_some list ++ [ Some last ]
+pub each_some_pushed : {A : Type 0} (list : List A) (last : A)
+    → each_some (list ++ [ last ]) ≡ each_some list ++ [ Some last ]
 each_some_pushed [] _ = refl
 each_some_pushed (first ∷ rest) last = ap (λ l. Some first ∷ l) (each_some_pushed rest last)
 
@@ -194,7 +203,8 @@ taken_hold _ _ (_ ∷ _) _ [] _ same _ _ = absurd (omega only same)
 taken_hold H on (first ∷ taken) rest (chunk ∷ own) later same (on_it, on_others) right =
     let (its, there, held) = right 0 first refl in
     let chunk_is : its ≡ chunk = (let is : Some chunk ≡ Some its = there in grind only is) in
-    let (others, after) = taken_hold H on taken rest own later (omega only same) on_others (λ index. right (suc index)) in
+    let (others, after) = taken_hold H on taken rest own later (omega only same) on_others (λ index.
+        right (suc index)) in
     ((planned_in chunk.passes, planned_of own, refl,
         subst (λ q. H q (planned_in chunk.passes) first) on_it
           (subst (λ c. H c.queue (planned_in c.passes) first) chunk_is held),
@@ -223,13 +233,16 @@ order_submitted H order own batch first taken {lists} lists_are signals_are it u
       presented_are = ap (λ b. b.presented) it.batch_is;
     }
   where
-    held : (chunks : List (List PlannedPass)) × AllHold (H batch.queue) (first ++ taken) chunks × (batch.passes ≡ joined chunks)
+    held : (chunks : List (List PlannedPass)) × AllHold (H batch.queue) (first ++ taken) chunks
+        × (batch.passes ≡ joined chunks)
     held = elim uploads [
-        inl none ↦ (planned_of own, subst (λ f. AllHold (H batch.queue) (f ++ taken) (planned_of own)) (sym none.1) hold,
+        inl none ↦ (planned_of own, subst (λ f. AllHold (H batch.queue) (f ++ taken) (planned_of own))
+            (sym none.1) hold,
           it.passes_are ∙ ap (λ u. u ++ joined (planned_of own))
             (subst (HeldBy (H batch.queue) it.uploaded) none.0 it.uploads_held))
       | inr some ↦ (it.uploaded ∷ planned_of own,
           subst (λ f. AllHold (H batch.queue) (f ++ taken) (it.uploaded ∷ planned_of own)) (sym some.2)
-            (it.uploaded, planned_of own, refl, subst (HeldBy (H batch.queue) it.uploaded) some.1 it.uploads_held, hold),
+            (it.uploaded, planned_of own, refl, subst (HeldBy (H batch.queue) it.uploaded) some.1 it.uploads_held,
+                hold),
           it.passes_are)
       ]

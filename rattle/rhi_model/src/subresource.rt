@@ -53,7 +53,9 @@ pub(crate) struct Event {
     queue: Queue,
     /// Empty for a layout transition, which happens within its barrier.
     stages: u32,
-    /// The stages in which a later event has an execution dependency on this one.
+    /// What a barrier has to flush before anything can come after it. A read has nothing.
+    unflushed: u32,
+    /// The stages in which later events come after this one, and after its flush.
     reached: Scope,
     /// The first signal of each timeline that comes after the event.
     signals: Vec<Signalled>,
@@ -61,25 +63,38 @@ pub(crate) struct Event {
 
 impl Event {
     /// The CPU's own events are in order without any barrier.
-    fn new(queue: Queue, stages: u32) -> Event
-        ensures { result ≡ specs.new_event queue stages }
+    fn new(access: &Access) -> Event
+        ensures { result ≡ specs.new_event access.now }
     {
-        let host = if is_host(queue) { stage::HOST } else { 0 };
+        let host = if is_host(access.queue) { stage::HOST } else { 0 };
         let reached = Scope { graphics: 0, compute: 0, transfer: 0, host };
-        Event { queue, stages, reached, signals: Vec::new() }
+        let unflushed = access.access & access::WRITES;
+        Event { queue: access.queue, stages: access.stages, unflushed, reached, signals: Vec::new() }
     }
 
-    fn is_in_first_scope(&self, barrier: &Barrier) -> bool
-        ensures { result ≡ specs.in_first_scope self.now barrier.now }
+    fn is_waited_for_by(&self, barrier: &Barrier) -> bool
+        ensures { result ≡ specs.waits_for self.now barrier.now }
     {
         same_queue(self.queue, barrier.queue) && self.stages != 0 && contains(barrier.source_stages, self.stages)
     }
 
-    /// Whether the barrier extends a chain from this event.
-    fn chains_to(&self, barrier: &Barrier) -> bool
-        ensures { result ≡ specs.chains_to self.now barrier.now }
+    fn is_flushed_by(&self, barrier: &Barrier, at: Subresource) -> bool
+        ensures { result ≡ specs.flushes self.now barrier.now at }
     {
-        self.is_in_first_scope(barrier) || meets(self.reached.on(barrier.queue), barrier.source_stages)
+        self.unflushed == 0 || (barrier.range.covers(at) && contains(barrier.source_access, self.unflushed))
+    }
+
+    fn is_in_first_scope(&self, barrier: &Barrier, at: Subresource) -> bool
+        ensures { result ≡ specs.in_first_scope self.now barrier.now at }
+    {
+        self.is_waited_for_by(barrier) && self.is_flushed_by(barrier, at)
+    }
+
+    /// Whether the barrier extends a chain from this event.
+    fn chains_to(&self, barrier: &Barrier, at: Subresource) -> bool
+        ensures { result ≡ specs.chains_to self.now barrier.now at }
+    {
+        self.is_in_first_scope(barrier, at) || meets(self.reached.on(barrier.queue), barrier.source_stages)
     }
 
     fn reaches(&self, queue: Queue, stages: u32) -> bool
@@ -88,7 +103,7 @@ impl Event {
         contains(self.reached.on(queue), stages)
     }
 
-    /// A signal's first scope is all that came before it on its queue, whatever the stage.
+    /// A signal's first scope is all that came before it on its queue, whatever the stage, and it flushes everything.
     fn is_before_signal(&self, queue: Queue) -> bool
         ensures { result ≡ specs.before_signal self.now queue }
     {
@@ -108,13 +123,13 @@ impl Event {
     }
 
     /// Adds what the command orders after the event.
-    fn follow(&mut self, command: &Command)
-        ensures { self.new ≡ specs.event_after self.old command.now }
+    fn follow(&mut self, command: &Command, at: Subresource)
+        ensures { self.new ≡ specs.event_after self.old command.now at }
     {
         match command {
             Command::Access(_) => {}
             Command::Barrier(barrier) => {
-                if self.chains_to(barrier) {
+                if self.chains_to(barrier, at) {
                     self.reached.add(barrier.queue, barrier.destination_stages);
                 }
             }
@@ -173,15 +188,22 @@ pub(crate) struct Visibility {
     access: u32,
 }
 
+/// What a queue had shown to the host stage by a signal. The CPU sees that once it has waited for the signal.
+#[derive(Clone, Copy)]
+pub(crate) struct HandOver {
+    timeline: u32,
+    value: u64,
+    access: u32,
+}
+
 #[derive(Drop)]
 pub(crate) struct Write {
     event: Event,
-    access: u32,
-    available: bool,
     /// Whether every write so far was the CPU's. A submission shows those to the GPU, but not an earlier GPU write that
     /// the CPU has only partly overwritten.
     only_host: bool,
     visible: Vec<Visibility>,
+    handed: Vec<HandOver>,
 }
 
 impl Write {
@@ -194,26 +216,24 @@ impl Write {
         if host {
             visible.push(Visibility { queue: Queue::Host, stages: stage::HOST, access: access::HOST });
         }
-        let event = Event::new(access.queue, access.stages);
         Write {
-            event,
-            access: access.access & access::WRITES,
-            available: host,
+            event: Event::new(access),
             only_host: only_host && host,
             visible,
+            handed: Vec::new(),
         }
     }
 
-    /// A transition's write is available at once, and its own barrier makes it visible.
+    /// A transition's write needs no flush, and its own barrier makes it visible.
     fn by_transition(barrier: &Barrier) -> Write
         ensures { result ≡ specs.write_by_transition barrier.now }
     {
         let mut reached = Scope { graphics: 0, compute: 0, transfer: 0, host: 0 };
         reached.add(barrier.queue, barrier.destination_stages);
-        let event = Event { queue: barrier.queue, stages: 0, reached, signals: Vec::new() };
+        let event = Event { queue: barrier.queue, stages: 0, unflushed: 0, reached, signals: Vec::new() };
         let mut visible = Vec::new();
         visible.push(shown_by(barrier));
-        Write { event, access: 0, available: true, only_host: false, visible }
+        Write { event, only_host: false, visible, handed: Vec::new() }
     }
 
     fn is_visible_to(&self, queue: Queue, stages: u32, access: u32) -> bool
@@ -227,46 +247,55 @@ impl Write {
         false
     }
 
-    /// Whether the write is available once the barrier is done.
-    fn is_available_after(&self, barrier: &Barrier, covered: bool) -> bool
-        ensures { result ≡ specs.available_after self.now barrier.now covered }
-    {
-        self.available
-            || (covered && self.event.is_in_first_scope(barrier) && contains(barrier.source_access, self.access))
-    }
-
-    /// Makes the write visible if it is available.
     fn show(&mut self, shown: Visibility)
         ensures { self.new ≡ specs.showing self.old shown }
     {
-        if self.available && !self.is_visible_to(shown.queue, shown.stages, shown.access) {
+        if !self.is_visible_to(shown.queue, shown.stages, shown.access) {
             self.visible.push(shown);
         }
     }
 
-    /// What the GPU made visible to the CPU, which sees it only once it has waited.
-    fn host_access(&self) -> u32
-        ensures { result ≡ specs.host_access self.now.visible 0 }
+    fn shown_to_host(&self, queue: Queue) -> u32
+        ensures { result ≡ specs.shown_to_host self.now.visible queue 0 }
     {
         let mut access = 0;
         for seen in &self.visible {
-            if contains(seen.stages, stage::HOST) {
+            if same_queue(seen.queue, queue) && contains(seen.stages, stage::HOST) {
                 access |= seen.access;
             }
         }
         access
     }
 
-    /// Adds what the command makes available, visible and ordered.
+    /// What the CPU sees of the write once it has waited for the value.
+    fn host_access(&self, timeline: u32, value: u64) -> u32
+        ensures { result ≡ specs.host_access self.now.handed timeline value 0 }
+    {
+        let mut access = 0;
+        for given in &self.handed {
+            if given.timeline == timeline && given.value <= value {
+                access |= given.access;
+            }
+        }
+        access
+    }
+
+    fn hand_over(&mut self, timeline: u32, value: u64, access: u32)
+        ensures { self.new ≡ specs.handing self.old timeline value access }
+    {
+        if access != 0 {
+            self.handed.push(HandOver { timeline, value, access });
+        }
+    }
+
+    /// Adds what the command makes visible and ordered.
     fn follow(&mut self, command: &Command, at: Subresource)
         ensures { self.new ≡ specs.write_after self.old command.now at }
     {
         match command {
             Command::Access(_) => {}
             Command::Barrier(barrier) => {
-                let covered = barrier.range.covers(at);
-                self.available = self.is_available_after(barrier, covered);
-                if covered && self.event.chains_to(barrier) {
+                if barrier.range.covers(at) && self.event.chains_to(barrier, at) {
                     self.show(shown_by(barrier));
                 }
             }
@@ -275,9 +304,10 @@ impl Write {
                     self.show(Visibility { queue: *queue, stages: stage::ALL, access: access::ALL });
                 }
             }
-            Command::Signal { queue, .. } => {
+            Command::Signal { queue, timeline, value } => {
                 if self.event.is_before_signal(*queue) {
-                    self.available = true;
+                    let shown = self.shown_to_host(*queue);
+                    self.hand_over(*timeline, *value, shown);
                 }
             }
             Command::Wait { queue, timeline, value, stages } => {
@@ -287,12 +317,12 @@ impl Write {
             }
             Command::HostWait { timeline, value } => {
                 if self.event.is_signalled_by(*timeline, *value) {
-                    let access = self.host_access();
+                    let access = self.host_access(*timeline, *value);
                     self.show(Visibility { queue: Queue::Host, stages: stage::HOST, access });
                 }
             }
         }
-        self.event.follow(command);
+        self.event.follow(command, at);
     }
 }
 
@@ -375,7 +405,7 @@ impl State {
             write.follow(command, self.at);
         }
         let reads = std::mem::replace(&mut self.reads, Vec::new());
-        self.reads = events_after(reads, command);
+        self.reads = events_after(reads, command, self.at);
     }
 
     fn check_access(&self, access: &Access) -> Result<(), Problem>
@@ -419,7 +449,7 @@ impl State {
         // What is ordered after this read is ordered after an earlier one by the same stages.
         let reads = std::mem::replace(&mut self.reads, Vec::new());
         self.reads = without(reads, access.queue, access.stages);
-        self.reads.push(Event::new(access.queue, access.stages));
+        self.reads.push(Event::new(access));
     }
 
     fn check_layout(&self, transition: Transition) -> Result<(), Problem>
@@ -436,11 +466,11 @@ impl State {
         ensures { result ≡ Ok tt → specs.may_transition self.now barrier.now ≡ true }
     {
         if let Some(write) = &self.write {
-            if !(write.is_available_after(barrier, true) && write.event.chains_to(barrier)) {
+            if !write.event.chains_to(barrier, self.at) {
                 return Err(Problem::UnorderedAfterWrite);
             }
         }
-        if !all_chain(&self.reads, barrier) {
+        if !all_chain(&self.reads, barrier, self.at) {
             return Err(Problem::UnorderedAfterRead);
         }
         Ok(())
@@ -487,24 +517,24 @@ fn all_reach(reads: &[Event], queue: Queue, stages: u32) -> bool
     true
 }
 
-fn all_chain(reads: &[Event], barrier: &Barrier) -> bool
-    ensures { result ≡ specs.all_chain reads.now barrier.now }
+fn all_chain(reads: &[Event], barrier: &Barrier, at: Subresource) -> bool
+    ensures { result ≡ specs.all_chain reads.now barrier.now at }
 {
     for read in reads {
-        if !read.chains_to(barrier) {
+        if !read.chains_to(barrier, at) {
             return false;
         }
     }
     true
 }
 
-fn events_after(events: Vec<Event>, command: &Command) -> Vec<Event>
-    ensures { result ≡ specs.events_after events command.now }
+fn events_after(events: Vec<Event>, command: &Command, at: Subresource) -> Vec<Event>
+    ensures { result ≡ specs.events_after events command.now at }
 {
     let mut after = Vec::new();
     for event in events {
         let mut event = event;
-        event.follow(command);
+        event.follow(command, at);
         after.push(event);
     }
     after

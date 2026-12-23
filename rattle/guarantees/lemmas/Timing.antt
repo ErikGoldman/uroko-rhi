@@ -1,0 +1,142 @@
+-- That each run on Vulkan has the signals and waits of one of the planner's, whatever the passes do.
+
+from RattleGenerated.Prelude use List, None, Some, [], ℕ, ◌*◌, ◌+◌, ◌++◌, ◌≡◌, ◌∷◌
+from Rattle.guarantees.specs.Frames use Did, barriers_did, batch_did, batches_did, onto, passes_did, wait_at
+from Rattle.guarantees.specs.Lemmas.Keeping use Keeps, nothing_kept, then_
+from Rattle.guarantees.specs.Lemmas.Pace use Paced
+use Rattle.guarantees.specs.Lemmas.Pace as pace
+from Rattle.guarantees.specs.Lemmas.Passes use IsOwn, own_effects
+from Rattle.guarantees.specs.Lives use
+    Runs, creates_buffer, creates_texture, forgets, frame, host_access, starts, touches, waits
+from Rattle.rhi.types use backend-QueueKind as QueueKind, backend-Wait as Wait, command-Barrier as Barrier
+from Rattle.rhi_framegraph.specs.Lemmas.Places use AllPlaced, IsPlaced, all_placed
+from Rattle.rhi_framegraph.specs.Parts use timeline_of, value_on
+from Rattle.rhi_framegraph.specs.Recording use All, upload_passes
+use Rattle.rhi_framegraph.specs.Runs as planned
+from Rattle.rhi_framegraph.specs.Streams use Made, barriers_of, batch_of, batches_of, passes_of, waits_of
+use Rattle.rhi_framegraph.specs.Streams as streams
+from Rattle.rhi_framegraph.types use
+    planner-Batch as Batch, planner-Pass as Pass, planner-PlannedPass as PlannedPass, planner-Planner as Planner
+use Rattle.rhi_model.specs.Ordering as model
+use Rattle.rhi_model.types as rhi
+from Rattle.rhi_semantics.specs use barrier, queue
+from Rattle.rhi_vulkan.specs use queue_index
+from Rattle.rhi_vulkan.specs.Submission use wait_wanted
+from Rattle.vulkan_model.specs use Every, History, makes, pipeline_barrier
+use Rattle.vulkan_model.specs as vulkan
+from native.List use get_elem?
+from std.List use map
+
+-- No signal or wait depends on what the passes did, so here they made nothing.
+abbrev nothing_made : Made
+nothing_made _ = []
+
+own_paced : (on : ℕ) (did : List vulkan.Command) → Every (IsOwn on) did → Keeps Paced [] did
+own_paced _ [] _ = nothing_kept
+own_paced on (makes it ∷ rest) (_, own) =
+    record { after = λ history _ paced. (own_paced on rest own).after history _ (pace.made it paced) }
+own_paced on (pipeline_barrier by all ∷ rest) (_, own) =
+    record { after = λ history _ paced. (own_paced on rest own).after history _ (pace.barriers by all paced) }
+own_paced _ (vulkan.submit _ ∷ _) (never, _) = absurd never
+own_paced _ (vulkan.signal _ _ _ _ ∷ _) (never, _) = absurd never
+own_paced _ (vulkan.wait _ _ _ _ ∷ _) (never, _) = absurd never
+own_paced _ (vulkan.host_wait _ _ ∷ _) (never, _) = absurd never
+
+meant_barriers : (on : QueueKind) (all : List Barrier) (history : model.History) (told : History) → Paced history told
+    → Paced (streams.onto (barriers_of on all) history) told
+meant_barriers _ [] _ _ paced = paced
+meant_barriers on (first ∷ rest) history told paced =
+    meant_barriers on rest _ told (pace.orders (barrier (queue on) first) paced)
+
+barriers_paced : (on : QueueKind) (all : List Barrier)
+    → Keeps Paced (barriers_of on all) (barriers_did (queue_index on) all)
+barriers_paced _ [] = nothing_kept
+barriers_paced on (first ∷ rest) = record {
+  after = λ history _ paced. meant_barriers on (first ∷ rest) history _ (pace.barriers (queue_index on) _ paced);
+}
+
+waits_paced : (on : QueueKind) (all : List Wait)
+    → Keeps Paced (waits_of on all) (map (wait_at (queue_index on)) (map wait_wanted all))
+waits_paced _ [] = nothing_kept
+waits_paced on (first ∷ rest) = record {
+  after = λ _ _ paced. (waits_paced on rest).after _ _
+    (pace.waits (queue on) (queue_index on) first.timeline first.value _ _ paced);
+}
+
+mod _ (did : Did) (passes : List Pass)
+    (own : (index : ℕ) (pass : Pass) → get_elem? passes index ≡ Some pass
+        → Every (IsOwn (queue_index pass.queue)) (did index))
+    where
+  passes_paced : (on : QueueKind) (all : List PlannedPass) → All (IsPlaced passes on) all
+      → Keeps Paced (passes_of on nothing_made all) (passes_did (queue_index on) did all)
+  passes_paced _ [] _ = nothing_kept
+  passes_paced on (first ∷ rest) (placed, places) =
+      then_ (then_ (barriers_paced on first.barriers)
+          (own_paced (queue_index placed.pass.queue) (did first.pass)
+            (own first.pass placed.pass placed.found)))
+        (passes_paced on rest places)
+
+  batch_paced : (batch : Batch) → All (IsPlaced passes batch.queue) batch.passes
+      → Keeps Paced (batch_of nothing_made batch) (batch_did did batch)
+  batch_paced batch placed =
+      then_ {one = rhi.Submit (queue batch.queue) ∷ waits_of batch.queue batch.waits}
+          {did = vulkan.submit (queue_index batch.queue) ∷ map (wait_at (queue_index batch.queue))
+              (map wait_wanted batch.waits)}
+        (record {
+          after = λ _ _ paced. (waits_paced batch.queue batch.waits).after _ _
+            (pace.submits (queue batch.queue) (pace.submitted (queue_index batch.queue) paced));
+        })
+        (then_ (passes_paced batch.queue batch.passes placed)
+          (record {
+            after = λ _ _ paced. pace.signals (queue batch.queue) (queue_index batch.queue) batch.signal.timeline
+              batch.signal.value _ paced;
+          }))
+
+  batches_paced : (batches : List Batch) → AllPlaced passes batches
+      → Keeps Paced (batches_of nothing_made batches) (batches_did did batches)
+  batches_paced [] _ = nothing_kept
+  batches_paced (first ∷ rest) (placed, places) = then_ (batch_paced first placed) (batches_paced rest places)
+
+pub record Followed (planner : Planner) (told : History) : Type 0 where
+  pub history : model.History
+  pub runs : planned.Runs planner history
+  pub paced : Paced history told
+
+pub followed : {planner : Planner} {told : History} → Runs planner told → Followed planner told
+followed starts = record { history = []; runs = planned.starts; paced = pace.start }
+followed (creates_buffer id key mapped runs) =
+    let so = followed runs in
+    record { history = so.history; runs = planned.tracks_buffer id key mapped so.runs; paced = so.paced }
+followed (creates_texture id key role is_acquired mips layers runs) =
+    let so = followed runs in
+    record { history = so.history; runs = planned.tracks_texture id key role is_acquired mips layers so.runs; paced =
+        so.paced }
+followed (forgets id gone runs) =
+    let so = followed runs in record { history = so.history; runs = planned.forgets id gone so.runs; paced = so.paced }
+followed (frame {uploads = uploads} {passes} {plan} did (is_planned, waited) all_did runs) =
+    let so = followed runs in
+    record {
+      history = streams.onto (batches_of nothing_made plan.batches) so.history;
+      runs = planned.plans nothing_made (is_planned, waited) so.runs;
+      paced = (batches_paced did (upload_passes uploads ++ passes)
+        (λ index pass found. let it = all_did index pass found in own_effects it.effects it.no_barrier)
+        plan.batches (all_placed is_planned)).after so.history _ so.paced;
+    }
+followed (waits on until within runs) =
+    let so = followed runs in
+    record {
+      history = rhi.HostWait (timeline_of on) (value_on until on) ∷ so.history;
+      runs = planned.waits on until within so.runs;
+      paced = pace.host_waits (timeline_of on) (value_on until on) so.paced;
+    }
+followed (touches slot kind step runs) =
+    let so = followed runs in
+    let access : rhi.stream-Access = record {
+      queue = rhi.Host; stages = 512; access = 0;
+      range = record { resource = slot * 2; first_mip = 0; mips = 1; first_layer = 0; layers = 1 }; layout = None;
+    } in
+    record {
+      history = rhi.Access access ∷ so.history;
+      runs = planned.touches slot kind access step so.runs;
+      paced = pace.accesses access (pace.made (host_access kind slot) so.paced);
+    }

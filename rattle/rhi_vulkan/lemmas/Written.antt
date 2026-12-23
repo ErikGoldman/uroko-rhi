@@ -4,15 +4,15 @@ from RattleGenerated.Prelude use Bool, List, [], false, refl, true, ℕ, ◌∷�
 from Rattle.rhi_vulkan.specs.Commands use
     Begin, BindIndexBuffer, BindPipeline, Command, CopyBuffer, CopyBufferToImage, CopyImageToBuffer, Dispatch,
     DispatchIndirect, Draw, DrawIndexed, DrawIndexedIndirectCount, PipelineBarrier, SetScissor, Work, numbers,
-    write_buffer_barrier, write_buffer_copy, write_flag, write_image_barrier, write_image_copy, write_object, write_signed,
-    written
+    write_buffer_barrier, write_buffer_copy, write_flag, write_image_barrier, write_image_copy, write_object,
+    write_signed, written
 from Rattle.rhi_vulkan.types use
     commands-BufferCopy as BufferCopy, shim-BufferBarrier as BufferBarrier, shim-ImageBarrier as ImageBarrier,
     shim-ImageCopy as ImageCopy, shim-Object as Object
 from RattleIntegers.Integer use negsuc, pos, ℤ
-from RattleOwnership.Model use Model, left_of, listed, number, number_of, pair, right_of
+from RattleOwnership.Model use Model, left_of, listed, number, number_of, right_of, unlisted
 from std.List use map
-from std.Path use ap, ◌∙◌
+from std.Path use ap
 
 all_same : {A : Type 0} (write : A → Model) → ((a b : A) → write a ≡ write b → a ≡ b)
     → (some others : List A) → listed (map write some) ≡ listed (map write others) → some ≡ others
@@ -86,3 +86,11 @@ written_same (DrawIndexedIndirectCount _ _ _ _ _) (DrawIndexedIndirectCount _ _ 
 written_same (Dispatch groups) (Dispatch groups') alike = ap Dispatch (numbers_same groups groups' (ap right_of alike))
 written_same (DispatchIndirect _ _) (DispatchIndirect _ _) alike = grind only (alike)
 written_same a b alike = absurd (grind only (alike))
+
+pub read_back : (all : List Model) → unlisted (listed all) ≡ all
+read_back [] = refl
+read_back (first ∷ rest) = ap (λ l. first ∷ l) (read_back rest)
+
+-- The record holds only one list of commands.
+pub all_written_same : (some others : List Command) → map written some ≡ map written others → some ≡ others
+all_written_same some others alike = all_same written written_same some others (ap listed alike)

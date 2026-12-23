@@ -1,148 +1,160 @@
--- What the checker remembers of a write's availability and visibility is true.
+-- What the checker remembers of a write's visibility is true.
 
 from RattleGenerated.Prelude use
-    Bool, List, [], bit_or, cond, eqb, false, inl, inr, not, refl, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌||◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌⊎◌
-from Rattle.rhi_model.specs.Lemmas.Masks use
-    both, contains_has, either, has_none, has_or, now_on, same_queue_is, still_on
-from Rattle.rhi_model.specs.Lemmas.Tracking use Tracks, chains, comes_before, event_follows
-from Rattle.rhi_model.specs.Ordering use
-    Available, Event, Flushes, Has, History, Visible, accesses, queue_of, transitions
+    Bool, List, [], bit_or, cond, false, inl, inr, not, refl, true, ℕ, ⊤, eqb, leb, ◌&&◌, ◌++◌, ◌≤◌, ◌≡◌, ◌∷◌, ◌⊎◌
+from Rattle.rhi_model.specs.Lemmas.Masks use both, contains_has, has_none, has_or, same_queue_is
+from Rattle.rhi_model.specs.Lemmas.Tracking use Tracks, chains, event_follows
+from Rattle.rhi_model.specs.Ordering use Event, Has, History, ShownTo, Visible, once_signalled, queue_of
 from Rattle.rhi_model.specs.State use
-    ALL_ACCESS, ALL_STAGES, HOST_STAGE, available_after, before_signal, chains_to, contains, covers, event_after,
-    host_access, in_first_scope, is_host, memory_after, on, same_queue, showing, shown_by, signalled_by, visible_to,
-    write_after
+    ALL_ACCESS, ALL_STAGES, HOST_STAGE, before_signal, chains_to, contains, covers, handing, host_access, is_host,
+    memory_after, same_queue, showing, shown_by, signalled_by, shown_to_host, visible_to, write_after
 from Rattle.rhi_model.types use
     Host, HostWait, Signal, Submit, Wait, stream-Barrier as Barrier, stream-Command as Command, stream-Queue as Queue,
-    stream-Subresource as Subresource, subresource-Event as Record, subresource-Visibility as Visibility,
+    stream-Subresource as Subresource, subresource-HandOver as HandOver, subresource-Visibility as Visibility,
     subresource-Write as Write
 use Rattle.rhi_model.types as types
-from std.Path use ap, subst, sym, ◌∙◌
+from std.Path use subst
 
-abbrev pub Every : (Visibility → Type 0) → List Visibility → Type 0
+abbrev pub Every : {A : Type 0} → (A → Type 0) → List A → Type 0
 Every _ [] = ⊤
-Every P (seen ∷ rest) = P seen × Every P rest
+Every P (first ∷ rest) = P first × Every P rest
 
-pub every_pushed : {P : Visibility → Type 0} (all : List Visibility) (last : Visibility)
+pub every_pushed : {A : Type 0} {P : A → Type 0} (all : List A) (last : A)
     → Every P all → P last → Every P (all ++ [ last ])
 every_pushed [] _ _ here = (here, tt)
 every_pushed (_ ∷ rest) last (first, others) here = (first, every_pushed rest last others here)
 
-pub every_map : {P Q : Visibility → Type 0} (all : List Visibility) → ((seen : Visibility) → P seen → Q seen)
+pub every_map : {A : Type 0} {P Q : A → Type 0} (all : List A) → ((it : A) → P it → Q it)
     → Every P all → Every Q all
 every_map [] _ _ = tt
-every_map (seen ∷ rest) f (first, others) = (f seen first, every_map rest f others)
+every_map (it ∷ rest) f (first, others) = (f it first, every_map rest f others)
 
 -- Every stage and access that the entry names sees the event's write.
 abbrev pub IsShown : Subresource → Event → History → Visibility → Type 0
 IsShown at event later seen =
     (stage access : ℕ) → Has seen.stages stage → Has seen.access access → Visible at event later seen.queue stage access
 
+-- The CPU sees all of the accesses that the entry names once it has waited for that value or a later one.
+abbrev pub IsHanded : Subresource → Event → History → HandOver → Type 0
+IsHanded at event later given = (value access : ℕ) → given.value ≤ value → Has given.access access
+    → ShownTo at event later (once_signalled given.timeline value) access
+
 -- All of what is remembered of the write but its own event.
 pub record Recalls (it : Write) (at : Subresource) (event : Event) (later : History) : Type 0 where
-  pub available : it.available ≡ true → Available at event later
-  pub flushed : (barrier : Barrier) → covers barrier.range at ≡ true → in_first_scope it.event barrier ≡ true
-      → contains barrier.source_access it.access ≡ true → Available at event (types.Barrier barrier ∷ later)
   pub visible : Every (IsShown at event later) it.visible
+  pub handed : Every (IsHanded at event later) it.handed
   pub only_host : it.only_host ≡ true → queue_of event ≡ Host
-
-flushed_still : (at : Subresource) (event : Event) (later : History) (command : Command) (barrier : Barrier)
-    → Available at event (types.Barrier barrier ∷ later) → Available at event (types.Barrier barrier ∷ (command ∷ later))
-flushed_still _ _ _ _ _ (inl before) = inl (inl before)
-flushed_still _ _ _ _ _ (inr flushes) = inr flushes
 
 pub recalls_still : {it : Write} {at : Subresource} {event : Event} {later : History} (command : Command)
     → Recalls it at event later → Recalls it at event (command ∷ later)
 recalls_still {it} {at} {event} {later} command recalls = record {
-  available = λ is. inl (recalls.available is);
-  flushed = λ barrier covered first source.
-    flushed_still at event later command barrier (recalls.flushed barrier covered first source);
-  visible = every_map it.visible (λ _ shown stage access in_stages in_access. inl (shown stage access in_stages in_access))
+  visible = every_map it.visible (λ _ shown stage access in_stages in_access.
+      inl (shown stage access in_stages in_access))
     recalls.visible;
+  handed = every_map it.handed (λ _ given value access within has. inl (given value access within has)) recalls.handed;
   only_host = recalls.only_host;
 }
 
 shows_more : (it : Write) (at : Subresource) (event : Event) (later : History) (shown : Visibility)
-    → Recalls it at event later → (it.available ≡ true → IsShown at event later shown)
+    → Recalls it at event later → IsShown at event later shown
     → Recalls (showing it shown) at event later
 shows_more it at event later shown recalls new =
-    go (it.available && not (visible_to it.visible shown.queue shown.stages shown.access)) refl
+    go (not (visible_to it.visible shown.queue shown.stages shown.access))
   where
-    go : (b : Bool) → (it.available && not (visible_to it.visible shown.queue shown.stages shown.access)) ≡ b
-        → Recalls (cond b (record it { visible = it.visible ++ [ shown ] }) it) at event later
-    go false _ = recalls
-    go true is = record {
-      available = recalls.available;
-      flushed = recalls.flushed;
-      visible = every_pushed it.visible shown recalls.visible (new (both is).0);
+    go : (b : Bool) → Recalls (cond b (record it { visible = it.visible ++ [ shown ] }) it) at event later
+    go false = recalls
+    go true = record {
+      visible = every_pushed it.visible shown recalls.visible new;
+      handed = recalls.handed;
       only_host = recalls.only_host;
     }
 
--- The CPU's combined access comes from entries that show the host stage.
-host_sees : (at : Subresource) (event : Event) (later : History) (all : List Visibility) (so_far access : ℕ)
-    → Every (IsShown at event later) all → Has (host_access all so_far) access
-    → Has so_far access
-      ⊎ ((queue : Queue) × ((host : ℕ) → Has HOST_STAGE host → Visible at event later queue host access))
-host_sees _ _ _ [] _ _ _ has = inl has
-host_sees at event later (seen ∷ rest) so_far access (first, others) has =
-    go (contains seen.stages HOST_STAGE) refl (λ start. host_sees at event later rest start access others) has
+-- What a queue has shown to the host's stage comes from entries that say so.
+host_was_shown : (at : Subresource) (event : Event) (later : History) (all : List Visibility) (queue : Queue)
+    (so_far access : ℕ) → Every (IsShown at event later) all → Has (shown_to_host all queue so_far) access
+    → Has so_far access ⊎ ((host : ℕ) → Has HOST_STAGE host → Visible at event later queue host access)
+host_was_shown _ _ _ [] _ _ _ _ has = inl has
+host_was_shown at event later (seen ∷ rest) queue so_far access (first, others) has =
+    go (same_queue seen.queue queue && contains seen.stages HOST_STAGE) refl
+      (λ start. host_was_shown at event later rest queue start access others) has
   where
-    go : (b : Bool) → contains seen.stages HOST_STAGE ≡ b
-        → ((start : ℕ) → Has (host_access rest start) access → Has start access
-            ⊎ ((queue : Queue) × ((host : ℕ) → Has HOST_STAGE host → Visible at event later queue host access)))
-        → Has (host_access rest (cond b (bit_or so_far seen.access) so_far)) access
-        → Has so_far access
-          ⊎ ((queue : Queue) × ((host : ℕ) → Has HOST_STAGE host → Visible at event later queue host access))
+    go : (b : Bool) → (same_queue seen.queue queue && contains seen.stages HOST_STAGE) ≡ b
+        → ((start : ℕ) → Has (shown_to_host rest queue start) access → Has start access
+            ⊎ ((host : ℕ) → Has HOST_STAGE host → Visible at event later queue host access))
+        → Has (shown_to_host rest queue (cond b (bit_or so_far seen.access) so_far)) access
+        → Has so_far access ⊎ ((host : ℕ) → Has HOST_STAGE host → Visible at event later queue host access)
     go false _ in_rest found = in_rest so_far found
     go true is in_rest found = elim (in_rest (bit_or so_far seen.access) found) [
       | inr later_entry ↦ inr later_entry
       | inl in_both ↦ elim (has_or so_far seen.access access in_both) [
         | inl old ↦ inl old
         | inr here ↦
-            inr (seen.queue, λ host is_host. first host access (contains_has seen.stages HOST_STAGE host is is_host) here)
+            let (same, stages_) = both {a = same_queue seen.queue queue} is in
+            inr λ host is_host. subst (λ q. Visible at event later q host access) (same_queue_is seen.queue queue same)
+              (first host access (contains_has seen.stages HOST_STAGE host stages_ is_host) here)
       ]
     ]
 
+cpu_was_handed : (at : Subresource) (event : Event) (later : History) (all : List HandOver)
+    (timeline value so_far access : ℕ) → Every (IsHanded at event later) all
+    → Has (host_access all timeline value so_far) access
+    → Has so_far access ⊎ ShownTo at event later (once_signalled timeline value) access
+cpu_was_handed _ _ _ [] _ _ _ _ _ has = inl has
+cpu_was_handed at event later (given ∷ rest) timeline value so_far access (first, others) has =
+    go (eqb given.timeline timeline && leb given.value value) refl
+      (λ start. cpu_was_handed at event later rest timeline value start access others) has
+  where
+    go : (b : Bool) → (eqb given.timeline timeline && leb given.value value) ≡ b
+        → ((start : ℕ) → Has (host_access rest timeline value start) access → Has start access
+            ⊎ ShownTo at event later (once_signalled timeline value) access)
+        → Has (host_access rest timeline value (cond b (bit_or so_far given.access) so_far)) access
+        → Has so_far access ⊎ ShownTo at event later (once_signalled timeline value) access
+    go false _ in_rest found = in_rest so_far found
+    go true is in_rest found = elim (in_rest (bit_or so_far given.access) found) [
+      | inr later_entry ↦ inr later_entry
+      | inl in_both ↦ elim (has_or so_far given.access access in_both) [
+        | inl old ↦ inl old
+        | inr here ↦
+            let (same, within) = both {a = eqb given.timeline timeline} is in
+            let same_timeline : given.timeline ≡ timeline = grind only same in
+            inr (subst (λ t. ShownTo at event later (once_signalled t value) access) same_timeline
+              (first value access (grind only within) here))
+      ]
+    ]
+
+hands_more : (it : Write) (at : Subresource) (event : Event) (later : History) (timeline value access : ℕ)
+    → Recalls it at event later → IsHanded at event later
+        (record { timeline = timeline; value = value; access = access })
+    → Recalls (handing it timeline value access) at event later
+hands_more it at event later timeline value access recalls new = go (eqb access 0)
+  where
+    go : (none : Bool) → Recalls (cond none it (record it {
+        handed = it.handed ++ [ record { timeline = timeline; value = value; access = access } ] })) at event later
+    go true = recalls
+    go false = record {
+      visible = recalls.visible;
+      handed = every_pushed it.handed (record { timeline = timeline; value = value; access =
+          access }) recalls.handed new;
+      only_host = recalls.only_host;
+    }
+
 memory_follows : (it : Write) (at : Subresource) (event : Event) (later : History) (command : Command)
-    → Tracks it.event event later → Recalls it at event later
+    → Tracks at it.event event later → Recalls it at event later
     → Recalls (memory_after it command at) at event (command ∷ later)
 memory_follows it at event later (types.Access access) _ recalls = recalls_still (types.Access access) recalls
 memory_follows it at event later (types.Barrier barrier) tracks recalls =
-    go (covers barrier.range at && chains_to it.event barrier) refl
+    go (covers barrier.range at && chains_to it.event barrier at) refl
   where
-    made : Write
-    made = record it { available = available_after it barrier (covers barrier.range at) }
     still : Recalls it at event (types.Barrier barrier ∷ later)
     still = recalls_still (types.Barrier barrier) recalls
-    is_available : available_after it barrier (covers barrier.range at) ≡ true
-        → Available at event (types.Barrier barrier ∷ later)
-    is_available is = elim (either {a = it.available} is) [
-      | inl old ↦ still.available old
-      | inr now ↦
-          let (covered, rest) = both {a = covers barrier.range at} now in
-          let (first, source) = both {a = in_first_scope it.event barrier} rest in
-          recalls.flushed barrier covered first source
-    ]
-    made_recalls : Recalls (record it { available = available_after it barrier (covers barrier.range at) }) at event
-        (types.Barrier barrier ∷ later)
-    made_recalls = record {
-      available = is_available;
-      flushed = still.flushed;
-      visible = still.visible;
-      only_host = still.only_host;
-    }
-    go : (b : Bool) → (covers barrier.range at && chains_to it.event barrier) ≡ b
-        → Recalls
-            (cond b (showing (record it { available = available_after it barrier (covers barrier.range at) }) (shown_by barrier))
-              (record it { available = available_after it barrier (covers barrier.range at) }))
-            at event (types.Barrier barrier ∷ later)
-    go false _ = made_recalls
+    go : (b : Bool) → (covers barrier.range at && chains_to it.event barrier at) ≡ b
+        → Recalls (cond b (showing it (shown_by barrier)) it) at event (types.Barrier barrier ∷ later)
+    go false _ = still
     go true is =
         let (covered, chained) = both {a = covers barrier.range at} is in
-        shows_more (record it { available = available_after it barrier (covers barrier.range at) }) at event
-          (types.Barrier barrier ∷ later) (shown_by barrier) made_recalls
-          λ available stage access in_stages in_access.
-            inr (refl, in_stages, in_access, covered, chains it.event event later barrier tracks chained,
-              is_available available)
+        shows_more it at event (types.Barrier barrier ∷ later) (shown_by barrier) still
+          λ stage access in_stages in_access.
+            inr (refl, in_stages, in_access, covered, chains at it.event event later barrier tracks chained)
 memory_follows it at event later (Submit to) _ recalls = go it.only_host refl
   where
     still : Recalls it at event (Submit to ∷ later)
@@ -151,21 +163,27 @@ memory_follows it at event later (Submit to) _ recalls = go it.only_host refl
         → Recalls (cond b (showing it (record { queue = to; stages = ALL_STAGES; access = ALL_ACCESS })) it) at event
             (Submit to ∷ later)
     go false _ = still
-    go true is = shows_more it at event (Submit to ∷ later) (record { queue = to; stages = ALL_STAGES; access = ALL_ACCESS })
-      still λ _ stage access in_stages in_access. inr (refl, in_stages, in_access, recalls.only_host is)
-memory_follows it at event later (Signal on_queue timeline value) tracks recalls = go (before_signal it.event on_queue) refl
+    go true is = shows_more it at event (Submit to ∷ later)
+        (record { queue = to; stages = ALL_STAGES; access = ALL_ACCESS })
+      still λ stage access in_stages in_access. inr (refl, in_stages, in_access, recalls.only_host is)
+memory_follows it at event later (Signal on_queue timeline value) tracks recalls =
+    go (before_signal it.event on_queue) refl
   where
     still : Recalls it at event (Signal on_queue timeline value ∷ later)
     still = recalls_still (Signal on_queue timeline value) recalls
     go : (b : Bool) → before_signal it.event on_queue ≡ b
-        → Recalls (cond b (record it { available = true }) it) at event (Signal on_queue timeline value ∷ later)
+        → Recalls (cond b
+            (handing it timeline value (shown_to_host it.visible on_queue 0)) it)
+            at event (Signal on_queue timeline value ∷ later)
     go false _ = still
-    go true is = record {
-      available = λ _. inr (comes_before it.event event later on_queue tracks is);
-      flushed = still.flushed;
-      visible = still.visible;
-      only_host = still.only_host;
-    }
+    go true is = hands_more it at event (Signal on_queue timeline value ∷ later) timeline
+        value (shown_to_host it.visible on_queue 0)
+        still
+        λ waited access within has.
+          elim (host_was_shown at event later it.visible on_queue 0 access recalls.visible has) [
+            | inl none ↦ absurd (has_none access none)
+            | inr shown ↦ inr (refl, within, shown)
+          ]
 memory_follows it at event later (Wait to timeline value stages) tracks recalls =
     go (signalled_by it.event.signals timeline value) refl
   where
@@ -177,8 +195,8 @@ memory_follows it at event later (Wait to timeline value stages) tracks recalls 
     go false _ = still
     go true is = shows_more it at event (Wait to timeline value stages ∷ later)
       (record { queue = to; stages = stages; access = ALL_ACCESS }) still
-      λ available stage access in_stages in_access.
-        inr (refl, in_stages, in_access, tracks.signalled timeline value is, recalls.available available)
+      λ stage access in_stages in_access.
+        inr (refl, in_stages, in_access, tracks.signalled timeline value is)
 memory_follows it at event later (HostWait timeline value) tracks recalls =
     go (signalled_by it.event.signals timeline value) refl
   where
@@ -186,33 +204,34 @@ memory_follows it at event later (HostWait timeline value) tracks recalls =
     still = recalls_still (HostWait timeline value) recalls
     go : (b : Bool) → signalled_by it.event.signals timeline value ≡ b
         → Recalls
-            (cond b (showing it (record { queue = Host; stages = HOST_STAGE; access = host_access it.visible 0 })) it)
+            (cond b (showing it (record { queue = Host; stages = HOST_STAGE; access =
+                host_access it.handed timeline value 0 })) it)
             at event (HostWait timeline value ∷ later)
     go false _ = still
     go true is = shows_more it at event (HostWait timeline value ∷ later)
-      (record { queue = Host; stages = HOST_STAGE; access = host_access it.visible 0 }) still
-      λ available stage access in_stages in_access.
-        elim (host_sees at event later it.visible 0 access recalls.visible in_access) [
+      (record { queue = Host; stages = HOST_STAGE; access = host_access it.handed timeline value 0 }) still
+      λ stage access in_stages in_access.
+        elim (cpu_was_handed at event later it.handed timeline value 0 access recalls.handed in_access) [
           | inl none ↦ absurd (has_none access none)
-          | inr found ↦
-              inr (refl, in_stages, tracks.signalled timeline value is, recalls.available available, found.0, found.1)
+          | inr handed_ ↦
+              inr (refl, in_stages, tracks.signalled timeline value is, handed_)
         ]
 
--- A command changes neither where the event ran nor in which stages.
-pub same_place : (it : Record) (command : Command) (barrier : Barrier)
-    → in_first_scope (event_after it command) barrier ≡ in_first_scope it barrier
-same_place it (types.Access _) _ = refl
-same_place it (types.Barrier by) barrier = grind (chains_to it by)
-same_place it (Submit _) barrier = grind (before_signal it Host)
-same_place it (Signal queue timeline value) barrier = grind (before_signal it queue)
-same_place it (Wait _ timeline value _) barrier = grind (signalled_by it.signals timeline value)
-same_place it (HostWait timeline value) barrier = grind (signalled_by it.signals timeline value)
+-- A hand-over is on record beside the rest, and changes none of it.
+pub handing_shows_no_more : (it : Write) (timeline value access : ℕ)
+    → (handing it timeline value access).visible ≡ it.visible
+handing_shows_no_more it timeline value access = grind only (eqb access 0)
 
-pub memory_keeps_event : (it : Write) (command : Command) (at : Subresource) → (memory_after it command at).event ≡ it.event
+pub handing_keeps_host : (it : Write) (timeline value access : ℕ)
+    → (handing it timeline value access).only_host ≡ it.only_host
+handing_keeps_host it timeline value access = grind only (eqb access 0)
+
+pub memory_keeps_event : (it : Write) (command : Command) (at : Subresource)
+    → (memory_after it command at).event ≡ it.event
 memory_keeps_event it command at = grind
 
 pub record TracksWrite (it : Write) (at : Subresource) (event : Event) (later : History) : Type 0 where
-  pub tracks : Tracks it.event event later
+  pub tracks : Tracks at it.event event later
   pub recalls : Recalls it at event later
 
 pub write_follows : (it : Write) (at : Subresource) (event : Event) (later : History) (command : Command)
@@ -220,13 +239,6 @@ pub write_follows : (it : Write) (at : Subresource) (event : Event) (later : His
 write_follows it at event later command known =
     let made = memory_follows it at event later command known.tracks known.recalls in
     record {
-      tracks = event_follows it.event event later command known.tracks;
-      recalls = record {
-        available = made.available;
-        flushed = λ barrier covered first source. made.flushed barrier covered
-          (ap (λ e. in_first_scope e barrier) (memory_keeps_event it command at)
-            ∙ sym (same_place it.event command barrier) ∙ first) source;
-        visible = made.visible;
-        only_host = made.only_host;
-      };
+      tracks = event_follows at it.event event later command known.tracks;
+      recalls = record { visible = made.visible; handed = made.handed; only_host = made.only_host };
     }

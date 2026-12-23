@@ -1,0 +1,237 @@
+-- That each life of a piece of memory on Vulkan mirrors one of the planner's.
+
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], eqb, false, inl, inr, refl, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≢◌, ◌∷◌
+from Rattle.guarantees.specs.Frames use Did, barriers_did, batch_did, batches_did, onto, passes_did, wait_at
+from Rattle.guarantees.specs.Lemmas.Copies use all_keep
+from Rattle.guarantees.specs.Lemmas.Keeping use Keeps, nothing_kept, then_
+from Rattle.guarantees.specs.Lemmas.Mirrors use
+    Meant, Mirrors, access, both, host_wait, idle, not_made, signal, silent, start, submit, untouched
+from Rattle.guarantees.specs.Lemmas.Names use only_bit
+from Rattle.guarantees.specs.Lemmas.Passes use Mirrored, Performed, is_true, own_effects, performed
+from Rattle.guarantees.specs.Lemmas.Syncs use barriers_mirrored, waits_mirrored
+from Rattle.guarantees.specs.Lives use Lives, begins, frame, host_access, host_flag, others, touches, waits
+from Rattle.guarantees.specs.Passes use subresource
+from Rattle.rhi.types use backend-QueueKind as QueueKind
+from Rattle.rhi_framegraph.specs.Lemmas.Places use AllPlaced, IsPlaced, all_placed, all_supported
+from Rattle.rhi_framegraph.specs.Lemmas.Recording use apart_at, planned_apart
+from Rattle.rhi_framegraph.specs.Lemmas.Safety use known
+from Rattle.rhi_framegraph.specs.Lemmas.Single use OneInEach, OneInPass, one_in_each
+use Rattle.rhi_framegraph.specs.Lives as planned
+from Rattle.rhi_framegraph.specs.Parts use timeline_of, value_on
+from Rattle.rhi_framegraph.specs.Recording use All, upload_passes
+from Rattle.rhi_framegraph.specs.Streams use
+    Made, Performs, accesses_of, barriers_of, batch_of, batches_of, passes_of, waits_of
+use Rattle.rhi_framegraph.specs.Streams as streams
+from Rattle.rhi_framegraph.types use
+    Read, Write, planner-Batch as Batch, planner-Pass as Pass, planner-PlannedPass as PlannedPass,
+    planner-Planner as Planner, tracked-HostAccess as HostAccess
+use Rattle.rhi_model.specs.Ordering as model
+from Rattle.rhi_model.specs.Planning use IsPartOf, host_use
+use Rattle.rhi_model.specs.State as state
+use Rattle.rhi_model.types as rhi
+from Rattle.rhi_semantics.specs use queue
+from Rattle.rhi_vulkan.specs use access_bit, queue_index
+from Rattle.rhi_vulkan.specs.Submission use wait_wanted
+from Rattle.vulkan_model.specs use Has, History, Memory, of_buffer, of_image
+use Rattle.vulkan_model.specs as vulkan
+from native.Bits use test_bit
+from native.List use get_elem?
+from std.List use map
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- What the CPU does
+
+abbrev host_bit : HostAccess → ℕ
+host_bit Read = 6
+host_bit Write = 11
+
+abbrev meant_by : HostAccess → (slot : ℕ) → rhi.stream-Access
+meant_by kind slot = record {
+  queue = rhi.Host;
+  stages = state.HOST_STAGE;
+  access = by_kind kind;
+  range = record { resource = slot * 2; first_mip = 0; mips = 1; first_layer = 0; layers = 1 };
+  layout = None;
+}
+  where
+    by_kind : HostAccess → ℕ
+    by_kind Read = 64
+    by_kind Write = 2048
+
+host_flag_is : (flag : ℕ) → Has 0x4000 flag → flag ≡ 14
+host_flag_is flag has = only_bit 14 flag has
+
+meant : (at : Memory) (kind : HostAccess) (slot : ℕ) → vulkan.covers (vulkan.whole_buffer slot) at ≡ true
+    → Meant at (meant_by kind slot) (host_access kind slot)
+unfolding test_bit
+meant (of_image _ _ _) _ _ never = absurd (grind only never)
+meant (of_buffer other) kind slot here = record {
+  same_place = refl;
+  covered = λ _. grind only here;
+  some_stage = λ none. absurd (omega only none);
+  stages = λ flag has. (9, refl, omega, host_flag_is flag has);
+  access = by_kind kind;
+  layout_is = refl;
+  on_device = λ never. absurd (never refl);
+  host_stage = λ _ stage has. only_bit 9 stage has;
+  host_access = λ _. can kind;
+}
+  where
+    by_kind : (it : HostAccess) (flag : ℕ) → Has (host_flag it) flag
+        → (bit : ℕ) × model.Has (meant_by it slot).access bit × (bit < 12) × (flag ≡ access_bit bit)
+    by_kind Read flag has = (6, refl, omega, only_bit 13 flag has)
+    by_kind Write flag has = (11, refl, omega, only_bit 14 flag has)
+    can : (it : HostAccess) (bit : ℕ) → model.Has (meant_by it slot).access bit → model.Has state.HOST_ACCESS bit
+    can Read bit has = subst (model.Has state.HOST_ACCESS) (sym (only_bit 6 bit has)) refl
+    can Write bit has = subst (model.Has state.HOST_ACCESS) (sym (only_bit 11 bit has)) refl
+
+touching : (at : Memory) (kind : HostAccess) (slot : ℕ)
+    → planned.Touches (subresource at) slot kind (meant_by kind slot)
+touching at kind slot = record {
+  elsewhere = λ other. outside other;
+  here = here at;
+  stage = refl;
+  reads = reads kind;
+  writes_only = writes_only kind;
+}
+  where
+    outside : slot * 2 ≢ (subresource at).resource → state.covers (meant_by kind slot).range (subresource at) ≡ false
+    outside other =
+      let apart : eqb (slot * 2) (subresource at).resource ≡ false = grind only other in
+      ap (λ b. b && (state.within 0 1 (subresource at).mip && state.within 0 1 (subresource at).layer)) apart
+    is_part : (it : HostAccess) (buffer : ℕ) → slot * 2 ≡ buffer * 2
+        → IsPartOf (subresource (of_buffer buffer)) false rhi.Host host_use (meant_by it slot)
+    is_part Read buffer same = record {
+      covered = grind only same; on_queue = refl; some_stage = λ none. absurd (omega only none);
+      some_access = λ none. absurd (omega only none); in_stages = refl; in_access = refl; layout = refl;
+    }
+    is_part Write buffer same = record {
+      covered = grind only same; on_queue = refl; some_stage = λ none. absurd (omega only none);
+      some_access = λ none. absurd (omega only none); in_stages = refl; in_access = refl; layout = refl;
+    }
+    here : (it : Memory) → slot * 2 ≡ (subresource it).resource
+        → IsPartOf (subresource it) false rhi.Host host_use (meant_by kind slot)
+    here (of_buffer buffer) same = is_part kind buffer same
+    here (of_image _ _ _) never = absurd (omega only never)
+    reads : (it : HostAccess) → it ≡ Read → state.writes (meant_by it slot) ≡ false
+    reads Read _ = refl
+    reads Write never = absurd (grind only never)
+    writes_only : (it : HostAccess) → it ≡ Write
+        → (state.writes (meant_by it slot) ≡ true) × (state.meets (meant_by it slot).access state.READ_ACCESS ≡ false)
+    writes_only Write _ = (refl, refl)
+    writes_only Read never = absurd (grind only never)
+
+mod _ (at : Memory) where
+  -- ---- A frame
+
+  mod _ (made : Made) (did : Did) (passes : List Pass)
+      (mirrored : (index : ℕ) (pass : Pass) → get_elem? passes index ≡ Some pass
+          → Mirrored at (made index) (did index)) where
+    passes_mirrored : (on : QueueKind) (all : List PlannedPass) → All (IsPlaced passes on) all
+        → All (OneInPass (subresource at) on) all → Keeps (Mirrors at) (passes_of on made all)
+            (passes_did (queue_index on) did all)
+    passes_mirrored _ [] _ _ = nothing_kept
+    passes_mirrored on (first ∷ rest) (placed, places) (one, ones) =
+        let synced : Keeps (Mirrors at) (barriers_of on first.barriers) (barriers_did (queue_index on) first.barriers) =
+          record { after = barriers_mirrored at on first.barriers one } in
+        let own : Keeps (Mirrors at) (accesses_of (made first.pass)) (did first.pass) =
+          record { after = mirrored first.pass placed.pass placed.found } in
+        then_ (then_ synced own)
+          (passes_mirrored on rest places ones)
+
+    batch_mirrored : (batch : Batch) → All (IsPlaced passes batch.queue) batch.passes
+        → All (OneInPass (subresource at) batch.queue) batch.passes
+            → Keeps (Mirrors at) (batch_of made batch) (batch_did did batch)
+    batch_mirrored batch placed ones =
+        then_ {one = rhi.Submit (queue batch.queue) ∷ waits_of batch.queue batch.waits}
+            {did = vulkan.submit (queue_index batch.queue) ∷ map (wait_at (queue_index batch.queue))
+                (map wait_wanted batch.waits)}
+          (record { after = λ _ _ mirrors. waits_mirrored at batch.queue batch.waits _ _
+              (both (submit batch.queue) mirrors) })
+          (then_ (passes_mirrored batch.queue batch.passes placed ones)
+            (record { after =
+                λ _ _ mirrors. both (signal batch.queue batch.signal.timeline batch.signal.value) mirrors }))
+
+    batches_mirrored : (batches : List Batch) → AllPlaced passes batches → OneInEach (subresource at) batches
+        → Keeps (Mirrors at) (batches_of made batches) (batches_did did batches)
+    batches_mirrored [] _ _ = nothing_kept
+    batches_mirrored (first ∷ rest) (placed, places) (one, ones) =
+        then_ (batch_mirrored first placed one) (batches_mirrored rest places ones)
+
+  -- ---- What each pass made, by its place
+
+  record Chosen (passes : List Pass) (did : Did) (index : ℕ) : Type 0 where
+    made : List rhi.stream-Access
+    good : (pass : Pass) → get_elem? passes index ≡ Some pass
+        → Performs (subresource at) pass made × Mirrored at made (did index)
+
+  chosen : (passes : List Pass) (did : Did)
+      → ((index : ℕ) (pass : Pass) → get_elem? passes index ≡ Some pass → Performed at pass (did index))
+      → (index : ℕ) → Chosen passes did index
+  chosen passes did all index = go (get_elem? passes index) refl
+    where
+      go : (found : Option Pass) → get_elem? passes index ≡ found → Chosen passes did index
+      go None is = record { made = []; good = λ _ is'. absurd (grind only (is, is')) }
+      go (Some pass) is =
+        let it = all index pass is in
+        record {
+          made = it.made;
+          good = λ other is'.
+            let same : pass ≡ other = (let some : Some pass ≡ Some other = sym is ∙ is' in grind only some) in
+            (subst (λ p. Performs (subresource at) p it.made) same it.performs, it.mirrored);
+        }
+
+  -- ---- A life
+
+  pub record Followed (planner : Planner) (told : History) : Type 0 where
+    pub history : model.History
+    pub lives : planned.Lives (subresource at) planner history
+    pub mirrors : Mirrors at history told
+
+  pub followed : {planner : Planner} {told : History} → Lives at planner told → Followed planner told
+  followed (begins tracked new behind) =
+      record { history = []; lives = planned.Lives.begins tracked new behind; mirrors = start }
+  followed (others keeps signalled waited lives) =
+      let so = followed lives in
+      record { history = so.history; lives = planned.Lives.others keeps signalled waited so.lives; mirrors =
+          so.mirrors }
+  followed (frame {uploads = uploads} {passes} {plan} did (is_planned, waited) all_did keep lives) =
+      let so = followed lives in
+      let all = upload_passes uploads ++ passes in
+      let each = chosen all did (λ index pass found.
+        let it = all_did index pass found in
+        let apart = apart_at all index pass (planned_apart is_planned) found in
+        performed at pass (did index) apart (all_supported is_planned index pass found)
+            (own_effects it.effects it.no_barrier)
+          (all_keep at uploads passes did keep index pass found apart it)) in
+      let made : Made = λ index. (each index).made in
+      let has = known so.lives in
+      record {
+        history = streams.onto (batches_of made plan.batches) so.history;
+        lives = planned.Lives.plans made (is_planned, waited) (λ index pass found.
+            ((each index).good pass found).0) so.lives;
+        mirrors = (batches_mirrored made did all (λ index pass found. ((each index).good pass found).1) plan.batches
+          (all_placed is_planned)
+          (one_in_each (subresource at) (planned.is_odd
+              (subresource at).resource) has.mapped refl has.buffer has.tracks is_planned)).after
+          so.history _ so.mirrors;
+      }
+  followed (waits on until within none lives) =
+      let so = followed lives in
+      record {
+        history = rhi.HostWait (timeline_of on) (value_on until on) ∷ so.history;
+        lives = planned.Lives.waits on until within none so.lives;
+        mirrors = both (host_wait (timeline_of on) (value_on until on)) so.mirrors;
+      }
+  followed (touches slot kind step lives) =
+      let so = followed lives in
+      record {
+        history = rhi.Access (meant_by kind slot) ∷ so.history;
+        lives = planned.Lives.touches slot kind (meant_by kind slot) step (touching at kind slot) so.lives;
+        mirrors = elim (is_true (vulkan.covers (vulkan.whole_buffer slot) at)) [
+          | inl here ↦ both (access (meant at kind slot here)) so.mirrors
+          | inr misses ↦ silent (not_made (meant_by kind slot))
+              (idle (untouched (host_access kind slot) misses) so.mirrors)
+        ];
+      }

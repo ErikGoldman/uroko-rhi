@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::vec::{IntoIter, Vec};
 
 use rhi::backend::{Device, DeviceError, QueueKind, Submission};
-use rhi::command::{Access, CommandList, Use};
+use rhi::command::{Access, Barrier, CommandList, Use};
 use rhi::evidence::SubmissionLog;
 
 use crate::part::same_queue;
@@ -90,11 +90,20 @@ fn record_pass<List: CommandList + Drop, R: Recorder<List>>(
     requires { uploads ≤ pass.now.planned.pass }
 {
     let mut list = list;
-    list.barrier(&pass.planned.barriers);
+    sync(&mut list, &pass.planned.barriers);
     let mut own = PassList::new(list);
     own.declare(&pass.shader_uses);
     recorder.record(pass.planned.pass - uploads, &mut own);
     own.into_list()
+}
+
+/// A pass that needs no barrier leaves the list as it is.
+fn sync<List: CommandList>(list: &mut List, barriers: &Vec<Barrier>)
+    ensures { specs.Syncs List-CommandList.Adds list.old barriers.now list.new }
+{
+    if !barriers.is_empty() {
+        list.barrier(barriers);
+    }
 }
 
 /// What a planned frame still needs, once its groups are recorded. The timelines count on it, so it has to be given to
@@ -245,7 +254,7 @@ fn record_uploads<D: Device + Drop>(
     pools.give_back(pool);
     let mut list = list?;
     for pass in planned {
-        list.barrier(&pass.barriers);
+        sync(&mut list, &pass.barriers);
         uploads[pass.pass].record(&mut list);
     }
     Ok(list)

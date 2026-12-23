@@ -1,0 +1,2 @@
+//! What the Vulkan specification promises about synchronization, for the parts of Vulkan that the RHI uses. There is no
+//! code here: `specs/` has the definitions, and depends on nothing of the RHI's.

@@ -47,9 +47,12 @@ fn flag_if(mask: u32, bit: u32, flag: u64) -> u64
 pub fn stages(mask: u32) -> u64
     ensures { result ≡ specs.stages mask }
 {
-    // A queue may not support each stage by name, and does support this one.
+    // A queue may not support each stage by name, and does support `ALL_COMMANDS`, which leaves out the host's.
     if mask == stage::ALL {
         return stage_flag::ALL_COMMANDS | stage_flag::HOST;
+    }
+    if mask == stage::DEVICE {
+        return stage_flag::ALL_COMMANDS;
     }
     flag_if(mask, stage::INDIRECT, stage_flag::DRAW_INDIRECT)
         | flag_if(mask, stage::INDEX_INPUT, stage_flag::INDEX_INPUT)
@@ -61,13 +64,6 @@ pub fn stages(mask: u32) -> u64
         | flag_if(mask, stage::COMPUTE_SHADER, stage_flag::COMPUTE_SHADER)
         | flag_if(mask, stage::COPY, stage_flag::COPY)
         | flag_if(mask, stage::HOST, stage_flag::HOST)
-}
-
-/// A semaphore can't wait in the host stage.
-pub fn semaphore_stages(mask: u32) -> u64
-    ensures { result ≡ specs.semaphore_stages mask }
-{
-    if mask == stage::ALL { stage_flag::ALL_COMMANDS } else { stages(mask) }
 }
 
 pub fn accesses(mask: u32) -> u64

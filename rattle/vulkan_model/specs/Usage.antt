@@ -1,0 +1,81 @@
+-- The valid usage that depends on the order of commands. What each command needs by itself, such as stages that its queue
+-- has, is not here.
+
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, false, true, ℕ, ⊤, ◌++◌, ◌<◌, ◌≡◌, ◌∷◌, ◌≤◌, ◌⊎◌
+from Rattle.vulkan_model.specs.Commands use
+    Dependency, Every, History, Memory, Transition, UNDEFINED, covers, host_wait, makes, pipeline_barrier, signal, wait
+
+-- ---- Layouts
+
+abbrev pub layout_after : Option Transition → (now : ℕ) → ℕ
+layout_after None now = now
+layout_after (Some transition) _ = transition.new
+
+abbrev pub layout_past : Memory → List Dependency → (now : ℕ) → ℕ
+layout_past _ [] now = now
+layout_past at (first ∷ rest) now =
+    layout_past at rest (cond (covers first.extent at) (layout_after first.transition now) now)
+
+-- What layout an image has. Its `initialLayout` is `VK_IMAGE_LAYOUT_UNDEFINED`.
+abbrev pub layout_of : Memory → History → ℕ
+layout_of _ [] = UNDEFINED
+layout_of at (pipeline_barrier _ all ∷ before) = layout_past at all (layout_of at before)
+layout_of at (_ ∷ before) = layout_of at before
+
+abbrev pub FindsLayout : Option ℕ → (now : ℕ) → Type 0
+FindsLayout None _ = ⊤
+FindsLayout (Some layout) now = now ≡ layout
+
+-- "The old layout must either be VK_IMAGE_LAYOUT_UNDEFINED, or match the current layout of the image subresource range."
+abbrev pub MayMove : Option Transition → (now : ℕ) → Type 0
+MayMove None _ = ⊤
+MayMove (Some transition) now = (transition.old ≡ UNDEFINED) ⊎ (transition.old ≡ now)
+
+-- Every access finds the memory in the layout that its command was told, and every transition starts from the one it has.
+abbrev pub LayoutsMatch : Memory → History → Type 0
+LayoutsMatch _ [] = ⊤
+LayoutsMatch at (makes access ∷ before) =
+    (covers access.extent at ≡ true → FindsLayout access.layout (layout_of at before)) × LayoutsMatch at before
+LayoutsMatch at (pipeline_barrier _ all ∷ before) =
+    Every (λ it. covers it.extent at ≡ true → MayMove it.transition (layout_of at before)) all × LayoutsMatch at before
+LayoutsMatch at (_ ∷ before) = LayoutsMatch at before
+
+-- ---- One command
+
+abbrev pub Misses : Memory → Dependency → Type 0
+Misses at dependency = covers dependency.extent at ≡ false
+
+-- A command has at most one barrier for the memory, since nothing orders two transitions of the same command.
+abbrev pub MeetsOnce : Memory → List Dependency → Type 0
+MeetsOnce at all = Every (Misses at) all
+    ⊎ ((before : List Dependency) × (it : Dependency) × (after : List Dependency) × (all ≡ before ++ (it ∷ after))
+        × Every (Misses at) before × Every (Misses at) after)
+
+abbrev pub BarriersApart : Memory → History → Type 0
+BarriersApart _ [] = ⊤
+BarriersApart at (pipeline_barrier _ all ∷ before) = MeetsOnce at all × BarriersApart at before
+BarriersApart at (_ ∷ before) = BarriersApart at before
+
+-- ---- Semaphores
+
+-- The semaphore starts at 0, and an earlier signal may take it past the value.
+abbrev pub Reaches : (semaphore value : ℕ) → History → Type 0
+Reaches _ value [] = value ≡ 0
+Reaches semaphore value (signal _ of_semaphore signalled _ ∷ before) =
+    ((of_semaphore ≡ semaphore) × (value ≤ signalled)) ⊎ Reaches semaphore value before
+Reaches semaphore value (_ ∷ before) = Reaches semaphore value before
+
+abbrev pub AllLess : (semaphore value : ℕ) → History → Type 0
+AllLess _ _ [] = ⊤
+AllLess semaphore value (signal _ of_semaphore signalled _ ∷ before) =
+    (of_semaphore ≡ semaphore → signalled < value) × AllLess semaphore value before
+AllLess semaphore value (_ ∷ before) = AllLess semaphore value before
+
+-- Each signal must "have a value greater than the current value of the semaphore", and what a wait needs has been submitted
+-- before it. So no wait is for ever: the first one that hasn't ended would wait for a signal that comes before it.
+abbrev pub Timely : History → Type 0
+Timely [] = ⊤
+Timely (signal _ semaphore value _ ∷ before) = AllLess semaphore value before × Timely before
+Timely (wait _ semaphore value _ ∷ before) = Reaches semaphore value before × Timely before
+Timely (host_wait semaphore value ∷ before) = Reaches semaphore value before × Timely before
+Timely (_ ∷ before) = Timely before

@@ -1,0 +1,260 @@
+-- Whatever the model shows of a write, Vulkan does.
+
+from RattleGenerated.Prelude use List, [], inl, inr, refl, true, ℕ, ◌<◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌⊎◌
+from Rattle.guarantees.specs.Lemmas.Mirrors use
+    Among, Mirrors, Same, access, accesses, alone, barrier, both, dropped, host_wait, idle, kept, not_made, of_another,
+    place, place_of_queue, signal, silent, start, submit, transitions, wait
+from Rattle.guarantees.specs.Passes use subresource
+from Rattle.guarantees.specs.Lemmas.Names use all_names, host_access_is
+from Rattle.guarantees.specs.Lemmas.Orders use
+    any_there, extends, flushes, not_host, ordered, other_stage, same_place_as
+from Rattle.rhi.types use backend-QueueKind as QueueKind
+from Rattle.rhi_model.specs.Ordering use Follows, in_stage, once_signalled, queue_of
+use Rattle.rhi_model.specs.Ordering as model
+from Rattle.rhi_model.specs.State use HOST_ACCESS, HOST_STAGE
+use Rattle.rhi_model.specs.State as state
+use Rattle.rhi_model.types as rhi
+from Rattle.rhi_semantics.specs use queue
+from Rattle.rhi_vulkan.specs use access_bit, queue_index, stage_bit
+from Rattle.vulkan_model.specs use ALL_COMMANDS, Any, Dependency, HOST, Has, Memory, on_host, on_queue
+use Rattle.vulkan_model.specs as vulkan
+from native.Bits use test_bit
+from std.Path use ap, sym, ◌∙◌
+
+only_host_stage : model.Has HOST_STAGE 9
+unfolding test_bit
+only_host_stage = refl
+
+every_command : Has 0x10000 ALL_COMMANDS
+unfolding test_bit
+every_command = refl
+
+mod _ (at : Memory) where
+  pub record Shown (event : model.Event) (told : vulkan.Event) (history : model.History) (history' : vulkan.History)
+      : Type 0 where
+    pub on_device : (on : QueueKind) (stage bit : ℕ) → stage ≢ 9 → bit < 12
+        → model.ShownTo (subresource at) event (alone at history) (in_stage (queue on) stage) bit
+        → vulkan.ShownTo at told history' (vulkan.in_stage (on_queue (queue_index on)) (stage_bit stage))
+            (access_bit bit)
+    -- What the CPU itself wrote needs no barrier to be shown to it.
+    pub to_host : (on : QueueKind) (bit : ℕ) → bit < 12
+        → model.ShownTo (subresource at) event (alone at history) (in_stage (queue on) 9) bit
+        → vulkan.ShownTo at told history' (vulkan.in_stage (on_queue (queue_index on)) HOST) (access_bit bit)
+          ⊎ (queue_of event ≡ rhi.Host)
+    pub handed : (timeline value bit : ℕ) → bit < 12
+        → model.ShownTo (subresource at) event (alone at history) (once_signalled timeline value) bit
+        → vulkan.ShownTo at told history' (vulkan.once_signalled timeline value) (access_bit bit)
+          ⊎ (queue_of event ≡ rhi.Host)
+    pub on_cpu : (bit : ℕ) → bit < 12 → model.Has HOST_ACCESS bit
+        → model.ShownTo (subresource at) event (alone at history) (in_stage rhi.Host 9) bit
+        → vulkan.ShownTo at told history' (vulkan.in_stage on_host HOST) (access_bit bit)
+
+  sees_itself : {event : model.Event} {told : vulkan.Event} → Same at event told → queue_of event ≡ rhi.Host
+      → (history' : vulkan.History) (bit : ℕ) → bit < 12 → model.Has HOST_ACCESS bit
+      → vulkan.ShownTo at told history' (vulkan.in_stage on_host HOST) (access_bit bit)
+  sees_itself (accesses it) by_host [] bit small can =
+      (it.same_place ∙ ap place by_host, refl, refl, host_access_is bit small can)
+  sees_itself (transitions on is_queue _) by_host [] _ _ _ = absurd (not_host on (sym is_queue ∙ by_host))
+  sees_itself same by_host (_ ∷ rest) bit small can = inl (sees_itself same by_host rest bit small can)
+
+  shown_or : {A B C : Type 0} → A ⊎ C → (A ⊎ B) ⊎ C
+  shown_or (inl it) = inl (inl it)
+  shown_or (inr it) = inr it
+
+  -- The barrier shows the event to its second scope, in Vulkan's terms.
+  shows : {event : model.Event} {told : vulkan.Event} {history : model.History} {history' : vulkan.History}
+      {meant : rhi.stream-Barrier} {all : List Dependency} (by : QueueKind) → Same at event told → model.Writes event
+      → Mirrors at history history' → meant.queue ≡ queue by → state.covers meant.range (subresource at) ≡ true
+      → (among : Among at meant all) → (flag bit : ℕ) → bit < 12 → vulkan.InStages among.it.destination_stages flag
+      → model.Has meant.destination_access bit
+      → model.Extends (subresource at) event (Follows (subresource at) event (alone at history)) meant
+      → Any (λ dependency. (vulkan.covers dependency.extent at ≡ true)
+          × vulkan.InStages dependency.destination_stages flag
+          × Has dependency.destination_access (access_bit bit)
+          × vulkan.Extends told (vulkan.Flushes at told) (vulkan.Settled at told history')
+              (queue_index by) dependency) all
+  shows by same writes mirrors is_queue here among flag bit small in_stage_ in_access extends_ =
+      let flushed = flushes at same writes in
+      any_there among.before among.it among.after _ among.all_are
+        (among.told.covered ∙ here, in_stage_, among.told.destination_access.named bit small in_access,
+          extends at by same flushed mirrors (ordered at same flushed mirrors) is_queue among.told extends_)
+
+  pub shown : {event : model.Event} {told : vulkan.Event} {history : model.History} {history' : vulkan.History}
+      → Same at event told → model.Writes event → Mirrors at history history' → Shown event told history history'
+  shown (accesses it) _ start = record {
+    on_device = λ on _ _ _ _ (_, is, _, _). absurd (not_host on is);
+    to_host = λ on _ _ (_, is, _, _). absurd (not_host on is);
+    handed = λ _ _ _ _ never. absurd never;
+    on_cpu = λ bit small can (by_host, _, _, _). (it.same_place
+        ∙ ap place by_host, refl, refl, host_access_is bit small can);
+  }
+  shown (transitions by is_queue it) _ start = record {
+    on_device = λ on stage bit _ small (is, has, in_access).
+      (sym (place_of_queue on) ∙ same_place_as at by (is ∙ is_queue), it.destination.named stage has,
+        it.destination_access.named bit small in_access);
+    to_host = λ on bit small (is, has, in_access).
+      inl (sym (place_of_queue on) ∙ same_place_as at by (is ∙ is_queue), it.destination.named 9 has,
+        it.destination_access.named bit small in_access);
+    handed = λ _ _ _ _ never. absurd never;
+    on_cpu = λ _ _ _ (is, _, _). absurd (not_host by (sym is_queue ∙ sym is));
+  }
+  shown same writes (idle _ rest) =
+      let before = shown same writes rest in
+      record {
+        on_device = λ on stage bit other small seen. inl (before.on_device on stage bit other small seen);
+        to_host = λ on bit small seen. shown_or (before.to_host on bit small seen);
+        handed = λ timeline value bit small seen. shown_or (before.handed timeline value bit small seen);
+        on_cpu = λ bit small can seen. inl (before.on_cpu bit small can seen);
+      }
+  shown same writes (silent (not_made _) rest) =
+      let before = shown same writes rest in
+      record {
+        on_device = λ on stage bit other small seen.
+          elim seen [ | inl it ↦ before.on_device on stage bit other small it | inr never ↦ absurd never ];
+        to_host = λ on bit small seen. elim seen [ | inl it ↦ before.to_host on bit small it | inr never ↦
+            absurd never ];
+        handed = λ timeline value bit small seen.
+          elim seen [ | inl it ↦ before.handed timeline value bit small it | inr never ↦ absurd never ];
+        on_cpu = λ bit small can seen. elim seen [ | inl it ↦ before.on_cpu bit small can it | inr never ↦
+            absurd never ];
+      }
+  shown {event} same writes (silent {history} (of_another it none) rest) =
+      let before = shown same writes rest in
+      record {
+        on_device = λ on stage bit other small seen. before.on_device on stage bit other small
+          (dropped at (λ h. model.ShownTo (subresource at) event h
+              (in_stage (queue on) stage) bit) it history none seen);
+        to_host = λ on bit small seen. before.to_host on bit small
+          (dropped at (λ h. model.ShownTo (subresource at) event h (in_stage (queue on) 9) bit) it history none seen);
+        handed = λ timeline value bit small seen. before.handed timeline value bit small
+          (dropped at (λ h. model.ShownTo (subresource at) event h
+              (once_signalled timeline value) bit) it history none seen);
+        on_cpu = λ bit small can seen. before.on_cpu bit small can
+          (dropped at (λ h. model.ShownTo (subresource at) event h (in_stage rhi.Host 9) bit) it history none seen);
+      }
+  shown same writes (both (access _) rest) =
+      let before = shown same writes rest in
+      record {
+        on_device = λ on stage bit other small seen.
+          elim seen [ | inl it ↦ inl (before.on_device on stage bit other small it) | inr never ↦ absurd never ];
+        to_host = λ on bit small seen.
+          elim seen [ | inl it ↦ shown_or (before.to_host on bit small it) | inr never ↦ absurd never ];
+        handed = λ timeline value bit small seen.
+          elim seen [ | inl it ↦ shown_or (before.handed timeline value bit small it) | inr never ↦ absurd never ];
+        on_cpu = λ bit small can seen.
+          elim seen [ | inl it ↦ inl (before.on_cpu bit small can it) | inr never ↦ absurd never ];
+      }
+  shown {event} same writes (both {history} (barrier {meant} by is_queue here among) rest) =
+      let before = shown same writes rest in
+      record {
+        on_device = λ on stage bit other small seen. elim (kept at
+            (λ h. model.ShownTo (subresource at) event h (in_stage (queue on) stage) bit) meant history here seen) [
+          | inl it ↦ inl (before.on_device on stage bit other small it)
+          | inr (is, has, in_access, _, extends_) ↦
+              inr (sym (place_of_queue on) ∙ same_place_as at by (is ∙ is_queue),
+                shows by same writes rest is_queue here among (stage_bit stage) bit small
+                    (among.told.destination.named stage has)
+                  in_access extends_)
+        ];
+        to_host = λ on bit small seen. elim (kept at
+            (λ h. model.ShownTo (subresource at) event h (in_stage (queue on) 9) bit) meant history here seen) [
+          | inl it ↦ shown_or (before.to_host on bit small it)
+          | inr (is, has, in_access, _, extends_) ↦
+              inl (inr (sym (place_of_queue on) ∙ same_place_as at by (is ∙ is_queue),
+                shows by same writes rest is_queue here among HOST bit small
+                    (among.told.destination.named 9 has) in_access extends_))
+        ];
+        handed = λ timeline value bit small seen. elim (kept at
+            (λ h. model.ShownTo (subresource at) event h (once_signalled timeline value) bit) meant history here seen) [
+          | inl it ↦ shown_or (before.handed timeline value bit small it)
+          | inr never ↦ absurd never
+        ];
+        on_cpu = λ bit small can seen. elim (kept at
+            (λ h. model.ShownTo (subresource at) event h (in_stage rhi.Host 9) bit) meant history here seen) [
+          | inl it ↦ inl (before.on_cpu bit small can it)
+          | inr (is, _, _, _, _) ↦ absurd (not_host by (sym is_queue ∙ sym is))
+        ];
+      }
+  shown same writes (both (submit to) rest) =
+      let before = shown same writes rest in
+      record {
+        on_device = λ on stage bit other small seen. elim seen [
+          | inl it ↦ inl (before.on_device on stage bit other small it)
+          | inr (is, has, _, by_host) ↦ inr (sym (place_of_queue on) ∙ same_place_as at to is,
+              other_stage all_names stage has other, place_on_host same by_host)
+        ];
+        to_host = λ on bit small seen. elim seen [
+          | inl it ↦ shown_or (before.to_host on bit small it)
+          | inr (_, _, _, by_host) ↦ inr by_host
+        ];
+        handed = λ timeline value bit small seen.
+          elim seen [ | inl it ↦ shown_or (before.handed timeline value bit small it) | inr never ↦ absurd never ];
+        on_cpu = λ bit small can seen. elim seen [
+          | inl it ↦ inl (before.on_cpu bit small can it)
+          | inr (is, _, _, _) ↦ absurd (not_host to (sym is))
+        ];
+      }
+    where
+      place_on_host : {event : model.Event} {told : vulkan.Event} → Same at event told → queue_of event ≡ rhi.Host
+          → vulkan.place_of told ≡ on_host
+      place_on_host (accesses it) by_host = it.same_place ∙ ap place by_host
+      place_on_host (transitions on is_queue _) by_host = absurd (not_host on (sym is_queue ∙ by_host))
+  shown {event} same writes (both {history} (signal by of_timeline signalled) rest) =
+      let before = shown same writes rest in
+      record {
+        on_device = λ on stage bit other small seen.
+          elim seen [ | inl it ↦ inl (before.on_device on stage bit other small it) | inr never ↦ absurd never ];
+        to_host = λ on bit small seen.
+          elim seen [ | inl it ↦ shown_or (before.to_host on bit small it) | inr never ↦ absurd never ];
+        handed = λ timeline value bit small seen. elim seen [
+          | inl it ↦ shown_or (before.handed timeline value bit small it)
+          | inr (is, within, to_it) ↦ elim (before.to_host by bit small (to_it 9 only_host_stage)) [
+              | inl it ↦ inl (inr (is, within, every_command, it))
+              | inr by_host ↦ inr by_host
+            ]
+        ];
+        on_cpu = λ bit small can seen.
+          elim seen [ | inl it ↦ inl (before.on_cpu bit small can it) | inr never ↦ absurd never ];
+      }
+  shown same writes (both (wait by of_timeline waited names no_host) rest) =
+      let before = shown same writes rest in
+      record {
+        on_device = λ on stage bit other small seen. elim seen [
+          | inl it ↦ inl (before.on_device on stage bit other small it)
+          | inr (is, has, _, done) ↦ inr (sym (place_of_queue on) ∙ same_place_as at by is,
+              other_stage names stage has other, names.named stage has,
+              (ordered at same (flushes at same writes) rest).once of_timeline waited done)
+        ];
+        to_host = λ on bit small seen. elim seen [
+          | inl it ↦ shown_or (before.to_host on bit small it)
+          | inr (_, has, _, _) ↦ absurd (no_host 9 has refl)
+        ];
+        handed = λ timeline value bit small seen.
+          elim seen [ | inl it ↦ shown_or (before.handed timeline value bit small it) | inr never ↦ absurd never ];
+        on_cpu = λ bit small can seen. elim seen [
+          | inl it ↦ inl (before.on_cpu bit small can it)
+          | inr (is, _, _, _) ↦ absurd (not_host by (sym is))
+        ];
+      }
+  shown {event} {told} same writes (both {history} {told = history'} (host_wait of_timeline waited) rest) =
+      let before = shown same writes rest in
+      record {
+        on_device = λ on stage bit other small seen. elim seen [
+          | inl it ↦ inl (before.on_device on stage bit other small it)
+          | inr (is, _, _, _) ↦ absurd (not_host on is)
+        ];
+        to_host = λ on bit small seen. elim seen [
+          | inl it ↦ shown_or (before.to_host on bit small it)
+          | inr (is, _, _, _) ↦ absurd (not_host on is)
+        ];
+        handed = λ timeline value bit small seen.
+          elim seen [ | inl it ↦ shown_or (before.handed timeline value bit small it) | inr never ↦ absurd never ];
+        on_cpu = λ bit small can seen. elim seen [
+          | inl it ↦ inl (before.on_cpu bit small can it)
+          | inr (_, _, done, to_it) ↦ elim (before.handed of_timeline waited bit small to_it) [
+              | inl it ↦ inr (refl, refl, (ordered at same (flushes at same writes) rest).once of_timeline waited done,
+                  it)
+              | inr by_host ↦ inl (sees_itself same by_host history' bit small can)
+            ]
+        ];
+      }

@@ -1,0 +1,309 @@
+-- What the model says of small histories: that right ones have no hazard, and that common mistakes are data races. Each
+-- history has the latest first.
+
+from RattleGenerated.Prelude use None, [], inl, inr, refl, true, ℕ, ⊤, ◌++◌, ◌≡◌, ◌∷◌, ◌^◌
+from Rattle.vulkan_model.specs.Commands use
+    Access, Command, Dependency, Has, History, Memory, Place, covers, host_wait, makes, of_buffer, on_host, on_queue,
+    pipeline_barrier, signal, WRITES, whole_buffer
+from Rattle.vulkan_model.specs.Dependencies use
+    AfterRead, AfterWrite, Does, Event, Flushes, HazardFree, InFirstScope, Moves, ShownTo, StartsVisible, Writes,
+    accesses, in_stage, transitions
+from native.Bits use test_bit, test_bit-two-pow
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym
+
+-- ---- Every two commands of a history
+
+abbrev Right : Memory → (second : Command) → (between : History) → (first : Command) → Type 0
+Right at second between first = (next event : Event) → Does at second next → Does at first event
+    → (Writes event → AfterWrite at event between next) × (Writes next → AfterRead event between next)
+
+abbrev After : Memory → (second : Command) → (between older : History) → Type 0
+After _ _ _ [] = ⊤
+After at second between (first ∷ older) = Right at second between first × After at second (between ++ [ first ]) older
+
+abbrev Pairs : Memory → History → Type 0
+Pairs _ [] = ⊤
+Pairs at (second ∷ before) = After at second [] before × Pairs at before
+
+after_at : (at : Memory) (second first : Command) (so_far between older before : History)
+    → After at second so_far before
+    → before ≡ between ++ (first ∷ older) → Right at second (so_far ++ between) first
+after_at _ _ _ _ [] _ [] _ never = absurd (grind only never)
+after_at _ _ _ _ (_ ∷ _) _ [] _ never = absurd (grind only never)
+after_at at second first so_far [] _ (first' ∷ _) (right, _) is =
+    subst (λ b. Right at second b first) (sym (append-nil so_far))
+      (subst (Right at second so_far) (let same : first' ≡ first = grind only is in same) right)
+after_at at second first so_far (command ∷ between) older (first' ∷ rest) (_, others) is =
+    let same : first' ≡ command = grind only is in
+    let rest_is : rest ≡ between ++ (first ∷ older) = grind only is in
+    subst (λ b. Right at second b first) (append_assoc so_far [ command ] between)
+      (after_at at second first (so_far ++ [ command ]) between older rest
+        (subst (λ c. After at second (so_far ++ [ c ]) rest) same others) rest_is)
+
+by_pairs : (at : Memory) (history : History) → Pairs at history → HazardFree at history
+by_pairs _ [] _ [] _ _ _ _ _ _ never = absurd (grind only never)
+by_pairs _ [] _ (_ ∷ _) _ _ _ _ _ _ never = absurd (grind only never)
+by_pairs at (second' ∷ before) (after, _) [] between older second first next event is =
+    let same : second' ≡ second = grind only is in
+    let rest_is : before ≡ between ++ (first ∷ older) = grind only is in
+    after_at at second first [] between older before (subst (λ c. After at c [] before) same after) rest_is next event
+by_pairs at (_ ∷ before) (_, rest) (_ ∷ newer) between older second first next event is =
+    by_pairs at before rest newer between older second first next event (grind only is)
+
+-- ---- One buffer
+
+abbrev at : Memory
+at = of_buffer 0
+
+abbrev made_by : Place → (stages access : ℕ) → Access
+made_by place stages access = record {
+  place = place; stages = stages; access = access; extent = whole_buffer 0; layout = None;
+}
+
+abbrev from_to : (source_stages source_access destination_stages destination_access : ℕ) → Dependency
+from_to source_stages source_access destination_stages destination_access = record {
+  source_stages = source_stages;
+  source_access = source_access;
+  destination_stages = destination_stages;
+  destination_access = destination_access;
+  extent = whole_buffer 0;
+  transition = None;
+}
+
+-- A compute shader writes, and then a compute shader or a fragment shader reads.
+abbrev written : Access
+written = made_by (on_queue 0) 0x800 0x40
+
+abbrev computes : Access
+computes = made_by (on_queue 0) 0x800 0x20
+
+abbrev shades : Access
+shades = made_by (on_queue 0) 0x80 0x20
+
+abbrev host_reads : Access
+host_reads = made_by on_host 0x4000 0x2000
+
+-- That the last command of the history reads what the first of it wrote.
+abbrev Seen : (between : History) → (read : Access) → (stage bit : ℕ) → Type 0
+Seen between read stage bit = ShownTo at (accesses written) between (in_stage read.place stage) bit
+
+must_be_seen : (read : Access) (between : History) (stage bit : ℕ) → Has read.stages stage → Has read.access bit
+    → covers read.extent at ≡ true → HazardFree at (makes read ∷ (between ++ [ makes written ]))
+        → Seen between read stage bit
+unfolding test_bit
+must_be_seen read between stage bit in_stages in_access covered free =
+    (free [] between [] (makes read) (makes written) (accesses read) (accesses written) refl (refl, covered)
+        (refl, refl)).0
+      (6, refl, refl) stage bit in_stages in_access
+
+-- ---- Mistakes
+
+unwritten : {stage bit : ℕ} → StartsVisible (accesses written) (in_stage (on_queue 0) stage) bit → ⊥
+unwritten (never, _, _, _) = grind only never
+
+pub no_barrier_is_a_race : HazardFree at [ makes computes, makes written ] → ⊥
+unfolding test_bit
+no_barrier_is_a_race free = unwritten (must_be_seen computes [] 11 5 refl refl refl free)
+
+abbrev to_compute : Command
+to_compute = pipeline_barrier 0 [ from_to 0x800 0x40 0x800 0x20 ]
+
+pub barrier_for_another_stage_is_a_race : HazardFree at [ makes shades, to_compute, makes written ] → ⊥
+unfolding test_bit
+barrier_for_another_stage_is_a_race free = refuted (must_be_seen shades [ to_compute ] 7 5 refl refl refl free)
+  where
+    refuted : Seen [ to_compute ] shades 7 5 → ⊥
+    refuted (inl never) = unwritten never
+    refuted (inr (_, inl (_, inl never, _, _))) = grind only never
+    refuted (inr (_, inl (_, inr (never, _), _, _))) = grind only never
+    refuted (inr (_, inr never)) = never
+
+-- One call with two barriers that would only be right as two calls, since the second needs the first to be over.
+abbrev in_one_call : Command
+in_one_call = pipeline_barrier 0 [ from_to 0x800 0x40 0x8 0x20, from_to 0x8 0 0x80 0x20 ]
+
+pub chain_in_one_call_is_a_race : HazardFree at [ makes shades, in_one_call, makes written ] → ⊥
+unfolding test_bit
+chain_in_one_call_is_a_race free = refuted (must_be_seen shades [ in_one_call ] 7 5 refl refl refl free)
+  where
+    refuted : Seen [ in_one_call ] shades 7 5 → ⊥
+    refuted (inl never) = unwritten never
+    refuted (inr (_, inl (_, inl never, _, _))) = grind only never
+    refuted (inr (_, inl (_, inr (never, _), _, _))) = grind only never
+    refuted (inr (_, inr (inl (_, _, _, inl (_, (_, _, stages), _))))) = elim (stages 11 refl) [
+      | inl never ↦ grind only never
+      | inr (never, _) ↦ grind only never
+    ]
+    refuted (inr (_, inr (inl (_, _, _, inr (_, (never, _, _), _))))) = grind only never
+    refuted (inr (_, inr (inr never))) = never
+
+-- The signal flushes the write. The barrier waits for the write, but doesn't flush it, and nothing says that the signal's
+-- flush is over by then.
+abbrev without_a_flush : Command
+without_a_flush = pipeline_barrier 0 [ from_to 0x800 0 0x80 0x20 ]
+
+pub flush_that_nothing_waits_for_is_a_race
+    : HazardFree at [ makes shades, without_a_flush, signal 0 3 1 0x10000, makes written ] → ⊥
+unfolding test_bit
+flush_that_nothing_waits_for_is_a_race free =
+    refuted (must_be_seen shades [ without_a_flush, signal 0 3 1 0x10000 ] 7 5 refl refl refl free)
+  where
+    refuted : Seen [ without_a_flush, signal 0 3 1 0x10000 ] shades 7 5 → ⊥
+    refuted (inl (inl never)) = unwritten never
+    refuted (inl (inr never)) = never
+    refuted (inr (_, inl (_, _, _, inl (_, _, access)))) = grind only (access 6 refl refl)
+    refuted (inr (_, inl (_, _, _, inr (_, inl (never, _, _), _)))) = grind only never
+    refuted (inr (_, inl (_, _, _, inr (_, inr never, _)))) = never
+    refuted (inr (_, inr never)) = never
+
+abbrev to_host : Command
+to_host = pipeline_barrier 0 [ from_to 0x800 0x40 0x4000 0x2000 ]
+
+abbrev signalled : Command
+signalled = signal 0 3 1 0x10000
+
+abbrev waited : Command
+waited = host_wait 3 1
+
+pub wait_without_a_host_barrier_is_a_race : HazardFree at [ makes host_reads, waited, signalled, makes written ] → ⊥
+unfolding test_bit
+wait_without_a_host_barrier_is_a_race free =
+    refuted (must_be_seen host_reads [ waited, signalled ] 14 13 refl refl refl free)
+  where
+    refuted : Seen [ waited, signalled ] host_reads 14 13 → ⊥
+    refuted (inl (inl (never, _, _, _))) = grind only never
+    refuted (inl (inr never)) = never
+    refuted (inr (_, _, _, inl never)) = never
+    refuted (inr (_, _, _, inr (_, _, _, never))) = unwritten never
+
+-- The barrier is there, but the semaphore that the CPU waits for says nothing of it.
+pub host_barrier_after_the_signal_is_a_race
+    : HazardFree at [ makes host_reads, waited, to_host, signalled, makes written ] → ⊥
+unfolding test_bit
+host_barrier_after_the_signal_is_a_race free =
+    refuted (must_be_seen host_reads [ waited, to_host, signalled ] 14 13 refl refl refl free)
+  where
+    refuted : Seen [ waited, to_host, signalled ] host_reads 14 13 → ⊥
+    refuted (inl (inl (inl (never, _, _, _)))) = grind only never
+    refuted (inl (inl (inr never))) = never
+    refuted (inl (inr (never, _))) = grind only never
+    refuted (inr (_, _, _, inl (inl never))) = never
+    refuted (inr (_, _, _, inl (inr (_, _, _, never)))) = unwritten never
+    refuted (inr (_, _, _, inr never)) = never
+
+-- ---- What is right
+
+abbrev Idle : Command → Type 0
+Idle command = (event : Event) → Does at command event → ⊥
+
+idle_second : (second : Command) → Idle second → (between older : History) → After at second between older
+idle_second _ _ _ [] = tt
+idle_second second idle between (first ∷ older) =
+    ((λ next _ does _. absurd (idle next does)), idle_second second idle (between ++ [ first ]) older)
+
+idle_first : (second first : Command) → Idle first → (between : History) → Right at second between first
+idle_first _ _ idle _ _ event _ does = absurd (idle event does)
+
+idle_barrier : (it : Dependency) → it.transition ≡ None → Idle (pipeline_barrier 0 [ it ])
+idle_barrier _ _ (accesses _) never = never
+idle_barrier _ none (transitions _ _) (_, inl (_, _, moves)) = subst Moves none moves
+idle_barrier _ _ (transitions _ _) (_, inr never) = never
+
+idle_signal : Idle signalled
+idle_signal (accesses _) never = never
+idle_signal (transitions _ _) never = never
+
+idle_wait : Idle waited
+idle_wait (accesses _) never = never
+idle_wait (transitions _ _) never = never
+
+reads_after : (read : Access) (between : History) → ((bit : ℕ) → Has read.access bit → Has WRITES bit → ⊥)
+    → ((stage bit : ℕ) → Has read.stages stage → Has read.access bit → Seen between read stage bit)
+    → Right at (makes read) between (makes written)
+reads_after read between only_reads seen (accesses it) (accesses by) (it_is, _) (by_is, _) =
+    ((λ _ stage bit in_stages in_access.
+        subst (λ (w : Access). ShownTo at (accesses w) between (in_stage it.place stage) bit) (sym by_is)
+          (subst (λ (p : Place). ShownTo at (accesses written) between (in_stage p stage) bit)
+            (ap (λ (a : Access). a.place) (sym it_is))
+            (seen stage bit (subst (λ (a : Access). Has a.stages stage) it_is in_stages)
+              (subst (λ (a : Access). Has a.access bit) it_is in_access)))),
+      (λ (bit, has, writes). absurd (only_reads bit (subst (λ (a : Access). Has a.access bit) it_is has) writes)))
+reads_after _ _ _ _ (transitions _ _) _ never _ = absurd never
+reads_after _ _ _ _ (accesses _) (transitions _ _) _ never = absurd never
+
+only_bit : (at bit : ℕ) → Has (2 ^ at) bit → bit ≡ at
+only_bit at bit has = grind only (test_bit-two-pow at bit, has)
+
+-- A lone write.
+begun : Pairs at [ makes written ]
+begun = (tt, tt)
+
+no_shader_write : (bit : ℕ) → Has 0x20 bit → Has WRITES bit → ⊥
+unfolding test_bit
+no_shader_write bit has writes =
+    absurd (grind only (subst (Has WRITES) (only_bit 5 bit has) writes))
+
+-- What a barrier needs, to wait for the write and to flush it.
+flushed : (destination_stages destination_access : ℕ)
+    → Flushes at (accesses written) 0 (from_to 0x800 0x40 destination_stages destination_access)
+flushed _ _ = (refl, (refl, (λ none. grind only none), λ _ has. inl has), λ _ has _. has)
+
+pub barrier_is_enough : HazardFree at [ makes computes, to_compute, makes written ]
+barrier_is_enough = by_pairs at [ makes computes, to_compute, makes written ]
+    ((idle_first (makes computes) to_compute idle [],
+        (reads_after computes [ to_compute ] no_shader_write (λ stage bit in_stages in_access.
+          inr (refl, inl (refl, inl in_stages, in_access, inl (flushed 0x800 0x20)))), tt)),
+      (idle_second to_compute idle [] [ makes written ], begun))
+  where
+    idle : Idle to_compute
+    idle = idle_barrier (from_to 0x800 0x40 0x800 0x20) refl
+
+-- The two barriers of `in_one_call`, in a call each.
+abbrev to_vertex : Command
+to_vertex = pipeline_barrier 0 [ from_to 0x800 0x40 0x8 0x20 ]
+
+abbrev on_to_fragment : Command
+on_to_fragment = pipeline_barrier 0 [ from_to 0x8 0 0x80 0x20 ]
+
+pub chain_of_two_calls_is_enough : HazardFree at [ makes shades, on_to_fragment, to_vertex, makes written ]
+unfolding test_bit
+chain_of_two_calls_is_enough = by_pairs at [ makes shades, on_to_fragment, to_vertex, makes written ]
+    ((idle_first (makes shades) on_to_fragment second_idle [],
+        (idle_first (makes shades) to_vertex first_idle [ on_to_fragment ],
+        (reads_after shades [ on_to_fragment, to_vertex ] no_shader_write (λ stage bit in_stages in_access.
+          inr (refl, inl (refl, inl in_stages, in_access,
+            inr (3, inr (refl, (λ never. grind only never), inl (inl refl, inl (flushed 0x8 0x20))), inl refl)))),
+                tt))),
+      (idle_second on_to_fragment second_idle [] [ to_vertex, makes written ],
+      (idle_second to_vertex first_idle [] [ makes written ], begun)))
+  where
+    first_idle : Idle to_vertex
+    first_idle = idle_barrier (from_to 0x800 0x40 0x8 0x20) refl
+    second_idle : Idle on_to_fragment
+    second_idle = idle_barrier (from_to 0x8 0 0x80 0x20) refl
+
+no_host_write : (bit : ℕ) → Has 0x2000 bit → Has WRITES bit → ⊥
+unfolding test_bit
+no_host_write bit has writes = absurd (grind only (subst (Has WRITES) (only_bit 13 bit has) writes))
+
+pub host_barrier_and_a_wait_are_enough
+    : HazardFree at [ makes host_reads, waited, signalled, to_host, makes written ]
+unfolding test_bit
+host_barrier_and_a_wait_are_enough = by_pairs at [ makes host_reads, waited, signalled, to_host, makes written ]
+    ((idle_first (makes host_reads) waited idle_wait [],
+        (idle_first (makes host_reads) signalled idle_signal [ waited ],
+        (idle_first (makes host_reads) to_host idle [ waited, signalled ],
+        (reads_after host_reads [ waited, signalled, to_host ] no_host_write (λ stage bit in_stages in_access.
+          inr (refl, only_bit 14 stage in_stages, inr (refl, omega, inl in_signal),
+            inr (refl, omega, refl,
+              inr (refl, inl (refl, inl refl, in_access, inl (flushed 0x4000 0x2000)))))), tt)))),
+      (idle_second waited idle_wait [] [ signalled, to_host, makes written ],
+      (idle_second signalled idle_signal [] [ to_host, makes written ],
+      (idle_second to_host idle [] [ makes written ], begun))))
+  where
+    idle : Idle to_host
+    idle = idle_barrier (from_to 0x800 0x40 0x4000 0x2000) refl
+    in_signal : InFirstScope (accesses written) 0 0x10000
+    in_signal = (refl, (λ none. grind only none), λ stage has.
+      inr (refl, λ is. grind only (only_bit 11 stage has, is)))

@@ -1,0 +1,121 @@
+-- A safe history doesn't rely on the barriers of other subresources. The model lets the barriers of one command chain,
+-- one after the other, and Vulkan doesn't. So a proof about Vulkan can't use those chains, and needs none.
+
+from RattleGenerated.Prelude use Bool, [], cond, false, refl, true, ℕ, ◌++◌, ◌≡◌, ◌∷◌
+from Rattle.rhi_model.specs.Ordering use Event, History, Makes, accesses, transitions
+from Rattle.rhi_model.specs.Planning use AllBelow, Phase, Safe, barrier_between
+from Rattle.rhi_model.specs.State use covers
+from Rattle.rhi_model.types use
+    HostWait, Signal, Submit, Wait, stream-Access as Access, stream-Barrier as Barrier, stream-Command as Command,
+    stream-Subresource as Subresource
+use Rattle.rhi_model.types as types
+from std.Path use ap, subst, sym
+
+abbrev pub barrier_onto : (is_own : Bool) → Barrier → History → History
+barrier_onto is_own barrier history = cond is_own (types.Barrier barrier ∷ history) history
+
+-- The history without the barriers of other subresources.
+abbrev pub own : Subresource → History → History
+own _ [] = []
+own at (types.Barrier barrier ∷ later) = barrier_onto (covers barrier.range at) barrier (own at later)
+own at (types.Access access ∷ later) = types.Access access ∷ own at later
+own at (Submit to ∷ later) = Submit to ∷ own at later
+own at (Signal by timeline value ∷ later) = Signal by timeline value ∷ own at later
+own at (Wait to timeline value stages ∷ later) = Wait to timeline value stages ∷ own at later
+own at (HostWait timeline value ∷ later) = HostWait timeline value ∷ own at later
+
+pub own_append : (at : Subresource) (newer older : History) → own at (newer ++ older) ≡ own at newer ++ own at older
+own_append _ [] _ = refl
+own_append at (types.Barrier barrier ∷ later) older = go (covers barrier.range at) (own_append at later older)
+  where
+    go : (is_own : Bool) → own at (later ++ older) ≡ own at later ++ own at older
+        → barrier_onto is_own barrier (own at (later ++ older)) ≡ barrier_onto is_own barrier
+            (own at later) ++ own at older
+    go false rest = rest
+    go true rest = ap (λ l. types.Barrier barrier ∷ l) rest
+own_append at (types.Access access ∷ later) older = ap (λ l. types.Access access ∷ l) (own_append at later older)
+own_append at (Submit to ∷ later) older = ap (λ l. Submit to ∷ l) (own_append at later older)
+own_append at (Signal by timeline value ∷ later) older =
+    ap (λ l. Signal by timeline value ∷ l) (own_append at later older)
+own_append at (Wait to timeline value stages ∷ later) older =
+    ap (λ l. Wait to timeline value stages ∷ l) (own_append at later older)
+own_append at (HostWait timeline value ∷ later) older =
+    ap (λ l. HostWait timeline value ∷ l) (own_append at later older)
+
+-- What does something to the subresource stays.
+pub own_keeps : (at : Subresource) (command : Command) (event : Event) (older : History) → Makes at command event
+    → own at (command ∷ older) ≡ command ∷ own at older
+own_keeps at (types.Barrier barrier) (transitions other) older (is, covered, _) =
+    let same : other ≡ barrier = grind only is in
+    let covered' : covers barrier.range at ≡ true = subst (λ b. covers b.range at ≡ true) same covered in
+    ap (λ (is_own : Bool). barrier_onto is_own barrier (own at older)) covered'
+own_keeps _ (types.Barrier _) (accesses _) _ (never, _) = absurd (grind only never)
+own_keeps _ (types.Access _) _ _ _ = refl
+own_keeps _ (Submit _) _ _ _ = refl
+own_keeps _ (Signal _ _ _) _ _ _ = refl
+own_keeps _ (Wait _ _ _ _) _ _ _ = refl
+own_keeps _ (HostWait _ _) _ _ _ = refl
+
+below_own : (at : Subresource) (timeline value : ℕ) (history : History) → AllBelow timeline value history
+    → AllBelow timeline value (own at history)
+below_own _ _ _ [] _ = tt
+below_own at timeline value (types.Barrier barrier ∷ later) below =
+    go (covers barrier.range at) (below_own at timeline value later below)
+  where
+    go : (is_own : Bool) → AllBelow timeline value (own at later)
+        → AllBelow timeline value (barrier_onto is_own barrier (own at later))
+    go false before = before
+    go true before = before
+below_own at timeline value (types.Access _ ∷ later) below = below_own at timeline value later below
+below_own at timeline value (Submit _ ∷ later) below = below_own at timeline value later below
+below_own at timeline value (Signal _ _ _ ∷ later) (here, below) = (here, below_own at timeline value later below)
+below_own at timeline value (Wait _ _ _ _ ∷ later) below = below_own at timeline value later below
+below_own at timeline value (HostWait _ _ ∷ later) below = below_own at timeline value later below
+
+pub safe_alone : {at : Subresource} {is_image : Bool} {phase : Phase} {history : History}
+    → Safe at is_image phase history → Safe at is_image phase (own at history)
+safe_alone (Safe.begins queue use_ not_host no_layout) = Safe.begins queue use_ not_host no_layout
+safe_alone {at} {is_image} {phase} (Safe.elsewhere {history = history} (types.Barrier barrier) none safe) =
+    go (covers barrier.range at) (safe_alone safe)
+  where
+    go : (is_own : Bool) → Safe at is_image phase (own at history)
+        → Safe at is_image phase (barrier_onto is_own barrier (own at history))
+    go false before = before
+    go true before = Safe.elsewhere (types.Barrier barrier) none before
+safe_alone (Safe.elsewhere (types.Access access) none safe) =
+    Safe.elsewhere (types.Access access) none (safe_alone safe)
+safe_alone (Safe.elsewhere (Submit to) none safe) = Safe.elsewhere (Submit to) none (safe_alone safe)
+safe_alone (Safe.elsewhere (Signal by timeline value) none safe) =
+    Safe.elsewhere (Signal by timeline value) none (safe_alone safe)
+safe_alone (Safe.elsewhere (Wait to timeline value stages) none safe) =
+    Safe.elsewhere (Wait to timeline value stages) none (safe_alone safe)
+safe_alone (Safe.elsewhere (HostWait timeline value) none safe) =
+    Safe.elsewhere (HostWait timeline value) none (safe_alone safe)
+safe_alone {at} {is_image} {phase} (Safe.makes_way {queue} {before} {history = history} range after covered some safe) =
+    subst (λ (is_own : Bool). Safe at is_image phase
+        (barrier_onto is_own (barrier_between is_image queue range before after) (own at history))) (sym covered)
+      (Safe.makes_way range after covered some (safe_alone safe))
+safe_alone (Safe.settles some safe) = Safe.settles some (safe_alone safe)
+safe_alone (Safe.reads access only part safe) = Safe.reads access only part (safe_alone safe)
+safe_alone (Safe.writes_once access does defined part safe) =
+    Safe.writes_once access does defined part (safe_alone safe)
+safe_alone {at} (Safe.signals_it {history = history} timeline value some below small safe) =
+    Safe.signals_it timeline value some (below_own at timeline value history below) small (safe_alone safe)
+safe_alone (Safe.stays safe) = Safe.stays (safe_alone safe)
+safe_alone (Safe.moves to waited next not_host some below in_stages in_access layout_ safe) =
+    Safe.moves to waited next not_host some below in_stages in_access layout_ (safe_alone safe)
+safe_alone (Safe.starts_hosted buffer) = Safe.starts_hosted buffer
+safe_alone (Safe.cpu_writes access does defined at_host part safe) =
+    Safe.cpu_writes access does defined at_host part (safe_alone safe)
+safe_alone (Safe.cpu_reads access only at_host part safe) = Safe.cpu_reads access only at_host part (safe_alone safe)
+safe_alone (Safe.submits to use_ not_host some in_stages in_access reads safe) =
+    Safe.submits to use_ not_host some in_stages in_access reads (safe_alone safe)
+safe_alone (Safe.lends safe) = Safe.lends (safe_alone safe)
+safe_alone (Safe.reads_lent access only part reader lent_) =
+    Safe.reads_lent access only part (safe_alone reader) (safe_alone lent_)
+safe_alone (Safe.takes_back waited below handed_ lent_) =
+    Safe.takes_back waited below (safe_alone handed_) (safe_alone lent_)
+safe_alone {at} (Safe.offers {history = history} timeline value buffer some in_stages in_access below small safe) =
+    Safe.offers timeline value buffer some in_stages in_access (below_own at timeline value history below) small
+      (safe_alone safe)
+safe_alone (Safe.accepts_offer waited below safe) = Safe.accepts_offer waited below (safe_alone safe)

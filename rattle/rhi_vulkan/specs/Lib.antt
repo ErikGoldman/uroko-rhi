@@ -8,3 +8,4 @@ pub mod Tables
 pub from Tables use *
 pub mod Submission
 pub use Submission as submission
+pub mod Lemmas

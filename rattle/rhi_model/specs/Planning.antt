@@ -3,13 +3,16 @@
 -- It remembers one use of a subresource, its current one, and orders each new use after that. These rules give every
 -- history that this may lead to. `lemmas/Safety.antt` proves that the checker takes them all.
 
-from RattleGenerated.Prelude use Bool, None, Some, [], bit_and, cond, false, not, true, ℕ, ⊤, ◌&&◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌≤◌
+from RattleGenerated.Prelude use
+    Bool, None, Some, [], bit_and, cond, false, not, true, ℕ, ⊤, ◌&&◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌≤◌
 from Rattle.rhi_model.specs.Ordering use Event, History, Makes
 from Rattle.rhi_model.specs.State use
-    ALL_ACCESS, ALL_STAGES, HOST_ACCESS, HOST_STAGE, READ_ACCESS, WRITE_ACCESS, contains, covers, is_host, meets, same_layout, writes
+    ALL_ACCESS, ALL_STAGES, DEVICE_STAGES, HOST_ACCESS, HOST_STAGE, READ_ACCESS, WRITE_ACCESS, contains, covers,
+    is_host, meets, same_layout, writes
 from Rattle.rhi_model.types use
-    General, Host, HostWait, Signal, Submit, Undefined, Wait, stream-Access as Access, stream-Barrier as Barrier, stream-Command as Command,
-    stream-Layout as Layout, stream-Queue as Queue, stream-Range as Range, stream-Subresource as Subresource
+    General, Host, HostWait, Signal, Submit, Undefined, Wait, stream-Access as Access, stream-Barrier as Barrier,
+    stream-Command as Command, stream-Layout as Layout, stream-Queue as Queue, stream-Range as Range,
+    stream-Subresource as Subresource
 use Rattle.rhi_model.types as types
 
 -- The stages and accesses that a use covers, and the layout that it needs of an image.
@@ -20,7 +23,7 @@ pub record Use : Type 0 where
 
 -- All that a barrier has to follow once a submission or a wait has ordered everything before it.
 abbrev pub waited_for : Layout → Use
-waited_for layout = record { stages = ALL_STAGES; access = 0; layout = layout }
+waited_for layout = record { stages = DEVICE_STAGES; access = 0; layout = layout }
 
 -- All that the CPU does.
 abbrev pub host_use : Use
@@ -113,9 +116,9 @@ pub data Safe (at : Subresource) (is_image : Bool) : Phase → History → Type 
   -- Another queue waits for the signal, and may then go on from any stage.
   moves : {queue : Queue} {use_ : Use} {defined : Bool} {timeline value : ℕ} {history : History} (to : Queue)
       (waited : ℕ) (next : Use) → is_host to ≡ false → next.stages ≢ 0 → value ≤ waited
-      → contains ALL_STAGES next.stages ≡ true → contains ALL_ACCESS next.access ≡ true → next.layout ≡ use_.layout
+      → contains DEVICE_STAGES next.stages ≡ true → contains ALL_ACCESS next.access ≡ true → next.layout ≡ use_.layout
       → Safe at is_image (handed queue use_ defined timeline value) history
-      → Safe at is_image (ready to next defined) (Wait to timeline waited ALL_STAGES ∷ history)
+      → Safe at is_image (ready to next defined) (Wait to timeline waited DEVICE_STAGES ∷ history)
   starts_hosted : is_image ≡ false → Safe at is_image (hosted true false) []
   cpu_writes : {only_host defined : Bool} {history : History} (access : Access) → writes access ≡ true
       → (meets access.access READ_ACCESS ≡ true → defined ≡ true)

@@ -1,0 +1,109 @@
+-- A pass has at most one barrier for each part. Vulkan runs the barriers of one command at once, so two for one part
+-- would race.
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, inl, inr, true, ℕ, ◌++◌, ◌≡◌, ◌∷◌, ◌⊎◌
+from Rattle.rhi.types use backend-QueueKind as QueueKind, command-Access as Access, command-Barrier as Barrier
+from Rattle.rhi_framegraph.specs.Lemmas.Passes use Tracks, uses_do
+from Rattle.rhi_framegraph.specs.Lemmas.Quiet use Quiet
+from Rattle.rhi_framegraph.specs.Lemmas.Steps use Serves
+from Rattle.rhi_framegraph.specs.Lives use is_odd
+from Rattle.rhi_framegraph.specs.Planning use Joins, Planned, Table, joins, nothing, place_of, starts
+from Rattle.rhi_framegraph.specs.Recording use All
+from Rattle.rhi_framegraph.specs.Streams use barriers_of
+from Rattle.rhi_framegraph.types use
+    part-Part as Part, part-Source as Source, planner-Batch as Batch, planner-Pass as Pass,
+    planner-PlannedPass as PlannedPass, planner-Signalled as Signalled
+from Rattle.rhi_model.specs.State use covers
+use Rattle.rhi_model.types as model
+from std.Path use subst, sym
+
+pub record Alone (at : model.stream-Subresource) (commands : List model.stream-Command) : Type 0 where
+  pub before : List model.stream-Command
+  pub barrier : model.stream-Barrier
+  pub rest : List model.stream-Command
+  pub commands_are : commands ≡ before ++ (model.Barrier barrier ∷ rest)
+  pub covered : covers barrier.range at ≡ true
+  pub before_quiet : Quiet at before
+  pub rest_quiet : Quiet at rest
+
+abbrev pub AtMostOne : model.stream-Subresource → List model.stream-Command → Type 0
+AtMostOne at commands = Quiet at commands ⊎ Alone at commands
+
+abbrev pub OneInPass : model.stream-Subresource → QueueKind → PlannedPass → Type 0
+OneInPass at on planned = AtMostOne at (barriers_of on planned.barriers)
+
+abbrev pub OneInEach : model.stream-Subresource → List Batch → Type 0
+OneInEach at = All (λ batch. All (OneInPass at batch.queue) batch.passes)
+
+pub all_append : {A : Type 0} {P : A → Type 0} (one other : List A) → All P one → All P other → All P (one ++ other)
+all_append [] _ _ other = other
+all_append (_ ∷ rest) other (first, one) more = (first, all_append rest other one more)
+
+all_split : {A : Type 0} {P : A → Type 0} (one : List A) {other : List A} → All P (one ++ other)
+    → All P one × All P other
+all_split [] all = (tt, all)
+all_split (_ ∷ rest) (first, all) = let (one, other) = all_split rest all in ((first, one), other)
+
+mod _ (at : model.stream-Subresource) (image mapped : Bool) (odd : is_odd at.resource ≡ image)
+    (buffer : mapped ≡ true → image ≡ false) where
+  served_once : (on : QueueKind) (source : Option Source) (after : Access) (commands : List model.stream-Command)
+      → Serves at image mapped on source after commands → AtMostOne at commands
+  served_once _ None _ _ quiet = inl quiet
+  served_once _ (Some _) _ _ served = inr (record {
+    before = served.before;
+    barrier = _;
+    rest = served.rest;
+    commands_are = served.commands_are;
+    covered = served.covered;
+    before_quiet = served.before_quiet;
+    rest_quiet = served.rest_quiet;
+  })
+
+  record Joined (table : Table) (batch : Batch) : Type 0 where
+    part : Part
+    tracks : Tracks at image mapped table part
+    ones : All (OneInPass at batch.queue) batch.passes
+
+  joined_once : {part : Part} {before after : Table} {batch batch' : Batch} {pass : Pass} {index : ℕ}
+      → Tracks at image mapped before part → All (OneInPass at batch.queue) batch.passes
+      → Joins pass index before batch after batch' → Joined after batch'
+  joined_once {part} {after = after} {batch = batch} {batch'} tracks ones join =
+      let (part', tracks', one) = now in
+      record {
+        part = part';
+        tracks = tracks';
+        ones = subst (λ q. All (OneInPass at q) batch'.passes) (sym join.queue_kept)
+          (subst (All (OneInPass at batch.queue)) (sym join.passes_are) (all_append batch.passes _ ones (one, tt)));
+      }
+    where
+      now : (part' : Part) × Tracks at image mapped after part' × AtMostOne at (barriers_of batch.queue join.barriers)
+      now = elim (uses_do at image mapped odd buffer (place_of batch) tracks join.no_overlap join.uses).0 [
+        | inl (_, tracks', quiet) ↦ (part, tracks', inl quiet)
+        | inr touched ↦ (_, touched.tracks, served_once batch.queue _ touched.after _ touched.serves)
+      ]
+
+  record Once (table : Table) (batches : List Batch) : Type 0 where
+    part : Part
+    tracks : Tracks at image mapped table part
+    ones : OneInEach at batches
+
+  planned_once : {part : Part} {table : Table} {first : Signalled} {now : Table} {signalled : Signalled}
+      {passes : List Pass}
+      {batches : List Batch} → Tracks at image mapped table part → Planned table first passes now signalled batches
+      → Once now batches
+  planned_once {part} tracks nothing = record { part = part; tracks = tracks; ones = tt }
+  planned_once tracks (joins {batches = batches} _ planned join) =
+      let so = planned_once tracks planned in
+      let (before, (last, _)) = all_split batches so.ones in
+      let now = joined_once so.tracks last join in
+      record { part = now.part; tracks = now.tracks; ones = all_append batches _ before (now.ones, tt) }
+  planned_once tracks (starts {batches = batches} {batch = batch} _ planned _ new _ join) =
+      let so = planned_once tracks planned in
+      let now = joined_once so.tracks (subst (All (OneInPass at batch.queue)) (sym new.passes_are) tt) join in
+      record { part = now.part; tracks = now.tracks; ones = all_append batches _ so.ones (now.ones, tt) }
+
+  pub one_in_each : {part : Part} {table : Table} {first : Signalled} {now : Table} {signalled : Signalled}
+      {passes : List Pass}
+      {batches : List Batch} → Tracks at image mapped table part → Planned table first passes now signalled batches
+      → OneInEach at batches
+  one_in_each tracks planned = (planned_once tracks planned).ones

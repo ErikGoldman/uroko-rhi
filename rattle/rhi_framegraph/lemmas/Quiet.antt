@@ -1,21 +1,35 @@
 -- Commands that do nothing to a part leave it as safe as it was.
 
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, refl, true, ℕ, ⊤, ◌++◌, ◌≡◌, ◌∷◌
+from RattleGenerated.Prelude use Bool, List, None, [], false, refl, true, ℕ, ⊤, ◌++◌, ◌≡◌, ◌∷◌
 from Rattle.rhi.types use backend-QueueKind as QueueKind, backend-Wait as Wait, command-Barrier as Barrier
 from Rattle.rhi_framegraph.specs.Streams use NoneCovers, accesses_of, barriers_of, onto, waits_of
 from Rattle.rhi_model.specs.Ordering use Event, History, IsTransition, Makes, accesses, transitions
 from Rattle.rhi_model.specs.Planning use Phase, Safe
 from Rattle.rhi_model.specs.State use covers
 use Rattle.rhi_model.types as model
-from Rattle.rhi_semantics.specs use barrier, is_image, queue, range
+from Rattle.rhi_semantics.specs use barrier, queue, range
 from std.Path use ap, subst, sym, ◌∙◌
 
 abbrev pub DoesNothing : model.stream-Subresource → model.stream-Command → Type 0
 DoesNothing at command = (event : Event) → ¬ Makes at command event
 
+abbrev pub Idle : model.stream-Subresource → List model.stream-Command → Type 0
+Idle _ [] = ⊤
+Idle at (command ∷ rest) = DoesNothing at command × Idle at rest
+
+-- It isn't about the part at all. That says more of a buffer's barrier, which is never an event of its own.
+abbrev pub Misses : model.stream-Subresource → model.stream-Command → Type 0
+Misses at (model.Barrier barrier) = covers barrier.range at ≡ false
+Misses at command = DoesNothing at command
+
 abbrev pub Quiet : model.stream-Subresource → List model.stream-Command → Type 0
 Quiet _ [] = ⊤
-Quiet at (command ∷ rest) = DoesNothing at command × Quiet at rest
+Quiet at (command ∷ rest) = Misses at command × Quiet at rest
+
+pub idle_append : (at : model.stream-Subresource) (one other : List model.stream-Command) → Idle at one
+    → Idle at other → Idle at (one ++ other)
+idle_append _ [] _ _ other = other
+idle_append at (_ ∷ rest) other (first, one) more = (first, idle_append at rest other one more)
 
 pub quiet_append : (at : model.stream-Subresource) (one other : List model.stream-Command) → Quiet at one
     → Quiet at other → Quiet at (one ++ other)
@@ -27,11 +41,11 @@ pub onto_append : (one other : List model.stream-Command) (history : History)
 onto_append [] _ _ = refl
 onto_append (command ∷ rest) other history = onto_append rest other (command ∷ history)
 
-pub passes_by : {at : model.stream-Subresource} {image : Bool} {phase : Phase} (commands : List model.stream-Command)
-    (history : History) → Quiet at commands → Safe at image phase history → Safe at image phase (onto commands history)
-passes_by [] _ _ safe = safe
-passes_by (command ∷ rest) history (first, later) safe =
-    passes_by rest (command ∷ history) later (Safe.elsewhere command first safe)
+pub idles_by : {at : model.stream-Subresource} {image : Bool} {phase : Phase} (commands : List model.stream-Command)
+    (history : History) → Idle at commands → Safe at image phase history → Safe at image phase (onto commands history)
+idles_by [] _ _ safe = safe
+idles_by (command ∷ rest) history (first, later) safe =
+    idles_by rest (command ∷ history) later (Safe.elsewhere command first safe)
 
 different : {T : Type 0} (it : Bool) → it ≡ true → it ≡ false → T
 different _ is isn't = absurd (grind only (is, isn't))
@@ -49,6 +63,24 @@ barrier_elsewhere _ _ _ (accesses _) (never, _) = absurd (grind only never)
 barrier_elsewhere at it outside (transitions other) (same, inside, _) =
     let is : it ≡ other = grind only same in
     different (covers it.range at) (ap (λ b. covers b.range at) is ∙ inside) outside
+
+misses_is_nothing : (at : model.stream-Subresource) (command : model.stream-Command) → Misses at command
+    → DoesNothing at command
+misses_is_nothing at (model.Barrier barrier) misses = barrier_elsewhere at barrier misses
+misses_is_nothing _ (model.Access _) misses = misses
+misses_is_nothing _ (model.Submit _) misses = misses
+misses_is_nothing _ (model.Signal _ _ _) misses = misses
+misses_is_nothing _ (model.Wait _ _ _ _) misses = misses
+misses_is_nothing _ (model.HostWait _ _) misses = misses
+
+pub quiet_is_idle : (at : model.stream-Subresource) (commands : List model.stream-Command) → Quiet at commands
+    → Idle at commands
+quiet_is_idle _ [] _ = tt
+quiet_is_idle at (command ∷ rest) (first, later) = (misses_is_nothing at command first, quiet_is_idle at rest later)
+
+pub passes_by : {at : model.stream-Subresource} {image : Bool} {phase : Phase} (commands : List model.stream-Command)
+    (history : History) → Quiet at commands → Safe at image phase history → Safe at image phase (onto commands history)
+passes_by {at = at} commands history quiet = idles_by commands history (quiet_is_idle at commands quiet)
 
 -- A buffer has no layout to change.
 pub buffer_barrier : (at : model.stream-Subresource) (it : model.stream-Barrier) → it.transition ≡ None
@@ -94,4 +126,5 @@ accesses_append (first ∷ rest) other = ap (λ l. model.Access first ∷ l) (ac
 pub barriers_append : (on : QueueKind) (one other : List Barrier)
     → barriers_of on (one ++ other) ≡ barriers_of on one ++ barriers_of on other
 barriers_append _ [] _ = refl
-barriers_append on (first ∷ rest) other = ap (λ l. model.Barrier (barrier (queue on) first) ∷ l) (barriers_append on rest other)
+barriers_append on (first ∷ rest) other = ap (λ l. model.Barrier (barrier (queue on) first) ∷ l)
+    (barriers_append on rest other)

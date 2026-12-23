@@ -1,0 +1,72 @@
+-- Everything that Vulkan does to a piece of memory, and everything that it does at all, over any number of frames. They
+-- follow `Lives.antt` and `Runs.antt` of `rhi_framegraph`, with Vulkan's commands in place of the model's.
+
+from RattleGenerated.Prelude use Bool, List, None, Some, [], ℕ, ◌++◌, ◌+◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌
+from Rattle.guarantees.specs.Frames use AllDid, CallersKeep, Did, batches_did, onto
+from Rattle.guarantees.specs.Passes use subresource
+from Rattle.rhi.types use backend-QueueKind as QueueKind, slots-Key as Key
+from Rattle.rhi_framegraph.specs.Lives use IsNew
+from Rattle.rhi_framegraph.specs.Parts use timeline_of, value_on
+from Rattle.rhi_framegraph.specs.Planning use
+    Forgets, HostStep, IsBehind, Plans, new_buffer, new_planner, new_texture, planner_waited, tracking
+from Rattle.rhi_framegraph.specs.Recording use upload_passes
+from Rattle.rhi_framegraph.types use
+    Read, Write, planner-Pass as Pass, planner-Plan as Plan, planner-Planner as Planner, planner-Signalled as Signalled,
+    tracked-HostAccess as HostAccess, tracked-Role as Role, tracked-Tracked as Tracked, uploads-Upload as Upload
+from Rattle.vulkan_model.specs use Access, History, Memory, host_wait, makes, on_host, whole_buffer
+from native.List use get_elem?
+
+-- `VK_ACCESS_2_HOST_READ_BIT` and `VK_ACCESS_2_HOST_WRITE_BIT`
+abbrev pub host_flag : HostAccess → ℕ
+host_flag Read = 0x2000
+host_flag Write = 0x4000
+
+-- `write_buffer` and `read_buffer`, in `VK_PIPELINE_STAGE_2_HOST_BIT`
+abbrev pub host_access : HostAccess → (slot : ℕ) → Access
+host_access kind slot = record {
+  place = on_host; stages = 0x4000; access = host_flag kind; extent = whole_buffer slot; layout = None;
+}
+
+pub data Lives (at : Memory) : Planner → History → Type 0 where
+  -- The resource is created.
+  begins : {before : Planner} (tracked : Tracked) → IsNew (subresource at) tracked
+      → IsBehind before.waited before.signalled
+      → Lives at (tracking before (subresource at).resource tracked) []
+  -- Others are created or destroyed.
+  others : {before after : Planner} {history : History}
+      → ((it : Tracked) → get_elem? before.resources (subresource at).resource ≡ Some (Some it)
+        → get_elem? after.resources (subresource at).resource ≡ Some (Some it))
+      → after.signalled ≡ before.signalled → after.waited ≡ before.waited → Lives at before history
+      → Lives at after history
+  frame : {before after : Planner} {history : History} {uploads : List Upload} {passes : List Pass} {plan : Plan}
+      (did : Did) → Plans before (upload_passes uploads ++ passes) plan after → AllDid uploads passes did
+      → CallersKeep at uploads passes did → Lives at before history
+      → Lives at after (onto (batches_did did plan.batches) history)
+  -- The CPU waits for a queue.
+  waits : {before : Planner} {history : History} (on : QueueKind) (until : Signalled)
+      → value_on until on ≤ value_on before.signalled on
+      → ((other : QueueKind) → other ≢ on → value_on until other ≡ 0) → Lives at before history
+      → Lives at (planner_waited before until) (host_wait (timeline_of on) (value_on until on) ∷ history)
+  -- The CPU writes or reads a buffer.
+  touches : {before after : Planner} {history : History} (slot : ℕ) (kind : HostAccess)
+      → HostStep before slot kind after
+      → Lives at before history → Lives at after (makes (host_access kind slot) ∷ history)
+
+pub data Runs : Planner → History → Type 0 where
+  starts : Runs new_planner []
+  creates_buffer : {before : Planner} {history : History} (id : ℕ) (key : Key) (mapped : Bool) → Runs before history
+      → Runs (tracking before id (new_buffer key mapped)) history
+  creates_texture : {before : Planner} {history : History} (id : ℕ) (key : Key) (role : Role) (is_acquired : Bool)
+      (mips layers : ℕ) → Runs before history
+      → Runs (tracking before id (new_texture key role is_acquired mips layers)) history
+  forgets : {before after : Planner} {history : History} (id : ℕ) → Forgets before id after → Runs before history
+      → Runs after history
+  frame : {before after : Planner} {history : History} {uploads : List Upload} {passes : List Pass} {plan : Plan}
+      (did : Did) → Plans before (upload_passes uploads ++ passes) plan after → AllDid uploads passes did
+      → Runs before history → Runs after (onto (batches_did did plan.batches) history)
+  waits : {before : Planner} {history : History} (on : QueueKind) (until : Signalled)
+      → value_on until on ≤ value_on before.signalled on → Runs before history
+      → Runs (planner_waited before until) (host_wait (timeline_of on) (value_on until on) ∷ history)
+  touches : {before after : Planner} {history : History} (slot : ℕ) (kind : HostAccess)
+      → HostStep before slot kind after
+      → Runs before history → Runs after (makes (host_access kind slot) ∷ history)

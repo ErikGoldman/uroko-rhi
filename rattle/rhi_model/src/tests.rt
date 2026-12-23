@@ -88,6 +88,26 @@ fn a_barrier_without_the_write_access_makes_nothing_available()
     );
 }
 
+/// The write is over before the last barrier, and something has flushed it by then. But nothing says that the flush comes
+/// before what the barrier shows, which is what a memory dependency needs.
+#[test]
+#[partial]
+fn a_flush_that_the_barrier_does_not_wait_for_is_of_no_use()
+    panics_only_if { ⊤ }
+{
+    let flushed_for_copies =
+        barrier((stage::COMPUTE_SHADER, access::SHADER_WRITE), (stage::COPY, access::COPY_READ), None);
+    let without_a_flush = barrier((stage::COMPUTE_SHADER, 0), (stage::FRAGMENT_SHADER, access::SHADER_READ), None);
+    let read = read_in(stage::FRAGMENT_SHADER);
+    assert!(
+        last_result(&[dispatch_write(), flushed_for_copies, without_a_flush, read]) == Err(Problem::UnorderedAfterWrite)
+    );
+    assert!(
+        last_result(&[dispatch_write(), signal(Queue::Graphics, 1), without_a_flush, read])
+            == Err(Problem::UnorderedAfterWrite)
+    );
+}
+
 #[test]
 #[partial]
 fn a_write_after_a_read_needs_only_an_execution_dependency()
@@ -222,6 +242,20 @@ fn a_partial_cpu_write_does_not_show_the_rest()
             == Err(Problem::UnorderedAfterWrite)
     );
     assert!(last_result(&[gpu_write, to_host(access::HOST), finish, done, cpu_write]) == Ok(()));
+}
+
+/// The CPU can wait only for what the signal came after.
+#[test]
+#[partial]
+fn a_barrier_after_the_signal_shows_the_cpu_nothing()
+    panics_only_if { ⊤ }
+{
+    let gpu_write = uses(Queue::Graphics, stage::COPY, access::COPY_WRITE, None);
+    let to_host = barrier((stage::COPY, access::COPY_WRITE), (stage::HOST, access::HOST_READ), None);
+    let (finish, done) = (signal(Queue::Graphics, 1), Command::HostWait { timeline: FRAMES, value: 1 });
+    let read_back = uses(Queue::Host, stage::HOST, access::HOST_READ, None);
+    assert!(last_result(&[gpu_write, finish, to_host, done, read_back]) == Err(Problem::UnorderedAfterWrite));
+    assert!(last_result(&[gpu_write, to_host, finish, done, read_back]) == Ok(()));
 }
 
 /// A submission shows the GPU what the CPU wrote, but not what the GPU itself wrote before that.

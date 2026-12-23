@@ -13,6 +13,8 @@ pub mod stage {
     pub const COMPUTE_SHADER: u32 = 128;
     pub const COPY: u32 = 256;
     pub const HOST: u32 = 512;
+    /// What a queue runs.
+    pub const DEVICE: u32 = 511;
     pub const ALL: u32 = 1023;
 }
 

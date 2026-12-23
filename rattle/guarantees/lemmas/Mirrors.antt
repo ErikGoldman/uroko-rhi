@@ -1,0 +1,146 @@
+-- What it is for commands of Vulkan to be those of a stream of the RHI's model, as one piece of memory sees them.
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, refl, true, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≢◌, ◌∷◌
+from Rattle.guarantees.specs.Lemmas.Names use Names
+from Rattle.rhi.types use AsyncCompute, Graphics, Transfer, backend-QueueKind as QueueKind
+from Rattle.rhi_model.specs.Lemmas.Own use barrier_onto, own
+use Rattle.rhi_model.specs.Ordering as model
+from Rattle.rhi_model.specs.State use HOST_ACCESS
+use Rattle.rhi_model.specs.State as state
+use Rattle.rhi_model.types as rhi
+from Rattle.guarantees.specs.Passes use subresource
+from Rattle.rhi_semantics.specs use queue
+from Rattle.rhi_vulkan.specs use access_bit, queue_index, stage_bit
+use Rattle.rhi_vulkan.specs as lowered
+use Rattle.vulkan_model.specs as vulkan
+from Rattle.vulkan_model.specs use Every, Has, Memory, Misses, Place, on_host, on_queue
+from std.Path use subst, sym
+
+-- ---- Names
+
+abbrev pub place : rhi.stream-Queue → Place
+place rhi.Graphics = on_queue 0
+place rhi.AsyncCompute = on_queue 1
+place rhi.Transfer = on_queue 2
+place rhi.Host = on_host
+
+pub place_of_queue : (on : QueueKind) → place (queue on) ≡ on_queue (queue_index on)
+place_of_queue Graphics = refl
+place_of_queue AsyncCompute = refl
+place_of_queue Transfer = refl
+
+abbrev pub transition_of : Option rhi.stream-Transition → Option vulkan.Transition
+transition_of None = None
+transition_of (Some it) = Some (record { old = lowered.layout it.from; new = lowered.layout it.to })
+
+abbrev pub layout_of : Option rhi.stream-Layout → Option ℕ
+layout_of None = None
+layout_of (Some it) = Some (lowered.layout it)
+
+mod _ (at : Memory) where
+  -- ---- Accesses
+
+  -- Vulkan's access is a part of the model's.
+  pub record Meant (meant : rhi.stream-Access) (told : vulkan.Access) : Type 0 where
+    pub same_place : told.place ≡ place meant.queue
+    pub covered : vulkan.covers told.extent at ≡ true → state.covers meant.range (subresource at) ≡ true
+    pub some_stage : told.stages ≢ 0
+    pub stages : (flag : ℕ) → Has told.stages flag
+        → (stage : ℕ) × model.Has meant.stages stage × (stage < 10) × (flag ≡ stage_bit stage)
+    pub access : (flag : ℕ) → Has told.access flag
+        → (bit : ℕ) × model.Has meant.access bit × (bit < 12) × (flag ≡ access_bit bit)
+    pub layout_is : told.layout ≡ layout_of meant.layout
+    pub on_device : meant.queue ≢ rhi.Host → (stage : ℕ) → model.Has meant.stages stage → stage ≢ 9
+    pub host_stage : meant.queue ≡ rhi.Host → (stage : ℕ) → model.Has meant.stages stage → stage ≡ 9
+    pub host_access : meant.queue ≡ rhi.Host → (bit : ℕ) → model.Has meant.access bit → model.Has HOST_ACCESS bit
+
+  -- ---- Barriers
+
+  pub record NamesAccess (mask flags : ℕ) : Type 0 where
+    pub named : (bit : ℕ) → bit < 12 → model.Has mask bit → Has flags (access_bit bit)
+
+  pub record Told (meant : rhi.stream-Barrier) (told : vulkan.Dependency) : Type 0 where
+    pub source : Names meant.source_stages told.source_stages
+    pub destination : Names meant.destination_stages told.destination_stages
+    pub source_access : NamesAccess meant.source_access told.source_access
+    pub destination_access : NamesAccess meant.destination_access told.destination_access
+    pub covered : vulkan.covers told.extent at ≡ state.covers meant.range (subresource at)
+    pub transition_is : told.transition ≡ transition_of meant.transition
+
+  -- One of the barriers of a call is for the memory.
+  pub record Among (meant : rhi.stream-Barrier) (all : List vulkan.Dependency) : Type 0 where
+    pub before : List vulkan.Dependency
+    pub it : vulkan.Dependency
+    pub after : List vulkan.Dependency
+    pub all_are : all ≡ before ++ (it ∷ after)
+    pub told : Told meant it
+    pub none_before : Every (Misses at) before
+    pub none_after : Every (Misses at) after
+
+  -- ---- Commands
+
+  -- The model has these, and nothing of Vulkan's is for them.
+  pub data Silent : rhi.stream-Command → Type 0 where
+    not_made : (it : rhi.stream-Access) → Silent (rhi.Access it)
+    of_another : (it : rhi.stream-Barrier) → state.covers it.range (subresource at) ≡ false → Silent (rhi.Barrier it)
+
+  -- These don't touch the memory.
+  pub data Idle : vulkan.Command → Type 0 where
+    untouched : (it : vulkan.Access) → vulkan.covers it.extent at ≡ false → Idle (vulkan.makes it)
+    unmet : (on : ℕ) (all : List vulkan.Dependency) → Every (Misses at) all → Idle (vulkan.pipeline_barrier on all)
+
+  -- The flags of a semaphore are of every command, and those of a wait have no host stage.
+  pub data Stands : rhi.stream-Command → vulkan.Command → Type 0 where
+    access : {meant : rhi.stream-Access} {told : vulkan.Access} → Meant meant told
+        → Stands (rhi.Access meant) (vulkan.makes told)
+    barrier : {meant : rhi.stream-Barrier} {all : List vulkan.Dependency} (on : QueueKind) → meant.queue ≡ queue on
+        → state.covers meant.range (subresource at) ≡ true → Among meant all
+        → Stands (rhi.Barrier meant) (vulkan.pipeline_barrier (queue_index on) all)
+    submit : (on : QueueKind) → Stands (rhi.Submit (queue on)) (vulkan.submit (queue_index on))
+    signal : (on : QueueKind) (timeline value : ℕ)
+        → Stands (rhi.Signal (queue on) timeline value) (vulkan.signal (queue_index on) timeline value 0x10000)
+    wait : (on : QueueKind) (timeline value : ℕ) {mask flags : ℕ} → Names mask flags
+        → ((stage : ℕ) → model.Has mask stage → stage ≢ 9)
+        → Stands (rhi.Wait (queue on) timeline value mask) (vulkan.wait (queue_index on) timeline value flags)
+    host_wait : (timeline value : ℕ) → Stands (rhi.HostWait timeline value) (vulkan.host_wait timeline value)
+
+  pub data Mirrors : model.History → vulkan.History → Type 0 where
+    start : Mirrors [] []
+    silent : {history : model.History} {told : vulkan.History} {command : rhi.stream-Command} → Silent command
+        → Mirrors history told → Mirrors (command ∷ history) told
+    idle : {history : model.History} {told : vulkan.History} {command : vulkan.Command} → Idle command
+        → Mirrors history told → Mirrors history (command ∷ told)
+    both : {history : model.History} {told : vulkan.History} {command : rhi.stream-Command} {command' : vulkan.Command}
+        → Stands command command' → Mirrors history told → Mirrors (command ∷ history) (command' ∷ told)
+
+  -- ---- Events
+
+  pub data Same : model.Event → vulkan.Event → Type 0 where
+    accesses : {meant : rhi.stream-Access} {told : vulkan.Access} → Meant meant told
+        → Same (model.accesses meant) (vulkan.accesses told)
+    transitions : {meant : rhi.stream-Barrier} {told : vulkan.Dependency} (on : QueueKind) → meant.queue ≡ queue on
+        → Told meant told → Same (model.transitions meant) (vulkan.transitions (queue_index on) told)
+
+  -- ---- The history of the memory alone
+
+  abbrev pub alone : model.History → model.History
+  alone = own (subresource at)
+
+  -- `own` keeps a barrier for the memory and drops any other. These say so of whatever `P` says of the history.
+  pub dropped : (P : model.History → Type 0) (it : rhi.stream-Barrier) (history : model.History)
+      → state.covers it.range (subresource at) ≡ false → P (alone (rhi.Barrier it ∷ history)) → P (alone history)
+  dropped P it history none = subst (λ (is_own : Bool). P (barrier_onto is_own it (alone history))) none
+
+  pub undropped : (P : model.History → Type 0) (it : rhi.stream-Barrier) (history : model.History)
+      → state.covers it.range (subresource at) ≡ false → P (alone history) → P (alone (rhi.Barrier it ∷ history))
+  undropped P it history none = subst (λ (is_own : Bool). P (barrier_onto is_own it (alone history))) (sym none)
+
+  pub kept : (P : model.History → Type 0) (it : rhi.stream-Barrier) (history : model.History)
+      → state.covers it.range (subresource at) ≡ true → P (alone (rhi.Barrier it ∷ history))
+      → P (rhi.Barrier it ∷ alone history)
+  kept P it history here = subst (λ (is_own : Bool). P (barrier_onto is_own it (alone history))) here
+
+  pub unkept : (P : model.History → Type 0) (it : rhi.stream-Barrier) (history : model.History)
+      → state.covers it.range (subresource at) ≡ true → P (rhi.Barrier it ∷ alone history)
+      → P (alone (rhi.Barrier it ∷ history))
+  unkept P it history here = subst (λ (is_own : Bool). P (barrier_onto is_own it (alone history))) (sym here)

@@ -1,0 +1,210 @@
+-- Execution and memory dependencies, and what a data race is.
+--
+-- For an event, `later` has what comes after it, with the latest first.
+
+from RattleGenerated.Prelude use None, Option, Some, [], true, ℕ, ⊤, ◌++◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌≤◌, ◌⊎◌
+from Rattle.vulkan_model.specs.Commands use
+    ALL_COMMANDS, Access, Any, Command, Dependency, HOST, HOST_READ, HOST_WRITE, Has, History, Memory, Place,
+    Transition, WRITES, covers, host_wait, makes, on_host, on_queue, pipeline_barrier, signal, submit, wait
+
+-- ---- Events
+
+pub data Event : Type 0 where
+  accesses : Access → Event
+  -- "Image layout transitions may perform read and write accesses on all memory bound to the image subresource range".
+  transitions : (queue : ℕ) → Dependency → Event
+
+abbrev pub Moves : Option Transition → Type 0
+Moves None = ⊥
+Moves (Some _) = ⊤
+
+-- The command does this to the memory.
+abbrev pub Does : Memory → Command → Event → Type 0
+Does at (makes access) (accesses it) = (it ≡ access) × (covers access.extent at ≡ true)
+Does at (pipeline_barrier queue all) (transitions on it) = (on ≡ queue)
+    × Any (λ dependency. (it ≡ dependency) × (covers dependency.extent at ≡ true) × Moves dependency.transition) all
+Does _ _ _ = ⊥
+
+abbrev pub place_of : Event → Place
+place_of (accesses access) = access.place
+place_of (transitions queue _) = on_queue queue
+
+abbrev pub Writes : Event → Type 0
+Writes (accesses access) = (bit : ℕ) × Has access.access bit × Has WRITES bit
+Writes (transitions _ _) = ⊤
+
+-- ---- Execution dependencies
+
+abbrev pub InStages : (mask stage : ℕ) → Type 0
+InStages mask stage = Has mask stage ⊎ (Has mask ALL_COMMANDS × (stage ≢ HOST))
+
+-- "The first synchronization scope is limited to operations on the pipeline stages determined by the source stage mask".
+-- A stage that's only logically earlier is in the scope too, by the specification, and not here.
+--
+-- A transition is in no stage, since what synchronization commands do is "not executed by a defined pipeline stage. However
+-- other commands can still synchronize with them by using the synchronization scopes to create a dependency chain". So its
+-- own barrier starts the chain, by `Starts` below.
+abbrev pub InFirstScope : Event → (queue source_stages : ℕ) → Type 0
+InFirstScope (accesses access) queue source_stages = (access.place ≡ on_queue queue) × (access.stages ≢ 0)
+    × ((stage : ℕ) → Has access.stages stage → InStages source_stages stage)
+InFirstScope (transitions _ _) _ _ = ⊥
+
+-- The scope of a signal is "all commands that occur earlier in submission order" in its stages, and with `ALL_COMMANDS`
+-- also what the barriers among them do.
+abbrev pub InSignalScope : Event → (queue stages : ℕ) → Type 0
+InSignalScope (accesses access) queue stages = InFirstScope (accesses access) queue stages
+InSignalScope (transitions by _) queue stages = (by ≡ queue) × Has stages ALL_COMMANDS
+
+pub data Fact : Type 0 where
+  -- What runs later here, in this stage, "happens-after" the event.
+  orders : Place → (stage : ℕ) → Fact
+  -- The semaphore has the value, or a higher one, only once the event is over.
+  signals : (semaphore value : ℕ) → Fact
+
+abbrev pub Starts : Event → Fact → Type 0
+-- The CPU's own accesses are in order, by "the host memory model".
+Starts (accesses access) (orders place stage) = (access.place ≡ on_host) × (place ≡ on_host) × (stage ≡ HOST)
+-- A transition "happens-before the visibility operations" of its own barrier, and so before its second scope.
+Starts (transitions queue dependency) (orders place stage) =
+    (place ≡ on_queue queue) × InStages dependency.destination_stages stage × (stage ≢ HOST)
+Starts _ (signals _ _) = ⊥
+
+-- How a chain of dependencies from an event may begin: with a barrier that waits for it, or with one that flushes it.
+abbrev pub Beginning : Type 1
+Beginning = (queue : ℕ) → Dependency → Type 0
+
+mod _ (event : Event) (Begins : Beginning) (Known : Fact → Type 0) where
+  -- "An execution dependency chain exists if the intersection of ScopedOps₂ in ExeDepA and ScopedOps₁ in ExeDepB is not
+  -- an empty set." The host's stage "is not invoked by any commands recorded in a command buffer", so it never links a
+  -- chain here.
+  abbrev pub Chains : (queue stages : ℕ) → Type 0
+  Chains queue stages = (stage : ℕ) × Known (orders (on_queue queue) stage) × InStages stages stage
+
+  -- The dependency's second scope comes after the event.
+  abbrev pub Extends : (queue : ℕ) → Dependency → Type 0
+  Extends queue dependency = Begins queue dependency ⊎ Chains queue dependency.source_stages
+
+  -- What a command adds to what is known before it. All of the barriers of one command are judged by that alone, so none
+  -- of them chains with another of the same command.
+  abbrev pub Adds : Command → Fact → Type 0
+  Adds (pipeline_barrier queue all) (orders place stage) = (place ≡ on_queue queue) × (stage ≢ HOST)
+      × Any (λ dependency. InStages dependency.destination_stages stage × Extends queue dependency) all
+  -- "Host Write Ordering Guarantees": the first scope of a submission "includes execution of vkQueueSubmit on the host and
+  -- anything that happened-before it", and the second "all commands submitted in the same queue submission, and all
+  -- commands that occur later in submission order".
+  Adds (submit queue) (orders place stage) =
+      (place ≡ on_queue queue) × (stage ≢ HOST) × Known (orders on_host HOST)
+  Adds (signal queue semaphore value stages) (signals waited least) = (semaphore ≡ waited) × (value ≤ least)
+      × (InSignalScope event queue stages ⊎ Chains queue stages)
+  -- "A prior semaphore signal operation defines a memory dependency with a semaphore wait operation if the value the
+  -- semaphore is signaled with is greater than or equal to the value the semaphore is waited with". Whichever signal it
+  -- is, the ones with lower values are over by then, since each signal must "have a value greater than the current value of
+  -- the semaphore".
+  Adds (wait queue semaphore value stages) (orders place stage) = (place ≡ on_queue queue) × (stage ≢ HOST)
+      × InStages stages stage × Known (signals semaphore value)
+  Adds (host_wait semaphore value) (orders place stage) =
+      (place ≡ on_host) × (stage ≡ HOST) × Known (signals semaphore value)
+  Adds _ _ = ⊥
+
+abbrev pub Follows : Event → Beginning → (later : History) → Fact → Type 0
+Follows event _ [] fact = Starts event fact
+Follows event Begins (command ∷ later) fact =
+    Follows event Begins later fact ⊎ Adds event Begins (Follows event Begins later) command fact
+
+abbrev pub WaitsFor : Event → Beginning
+WaitsFor event queue dependency = InFirstScope event queue dependency.source_stages
+
+-- What comes after the event itself.
+abbrev pub Ended : Event → (later : History) → Fact → Type 0
+Ended event = Follows event (WaitsFor event)
+
+-- ---- Memory dependencies
+
+-- "Availability operations". For a barrier, "any type of access that is in a memory dependency's first access scope and
+-- occurs in ScopedOps₁ is made available".
+abbrev pub Flushes : Memory → Event → Beginning
+Flushes at (accesses access) queue dependency = (covers dependency.extent at ≡ true)
+    × WaitsFor (accesses access) queue dependency
+    × ((bit : ℕ) → Has access.access bit → Has WRITES bit → Has dependency.source_access bit)
+Flushes _ (transitions _ _) _ _ = ⊥
+
+-- What comes after the event and after an operation that made it available. "The availability operation happens-before the
+-- visibility operation", so it's not enough that both are there: the chain to what shows the event has to start at what
+-- flushed it.
+--
+-- Nothing else is needed where a chain starts otherwise. "Writes performed by a layout transition are automatically made
+-- available". The memory is `HOST_COHERENT`, so what the CPU writes needs no flush. For a signal, "the first access scope
+-- includes all memory access performed by the device".
+abbrev pub Settled : Memory → Event → (later : History) → Fact → Type 0
+Settled at event = Follows event (Flushes at event)
+
+pub data Viewer : Type 0 where
+  -- What runs later here, in this stage.
+  in_stage : Place → (stage : ℕ) → Viewer
+  -- The CPU, once it has waited for the semaphore to have the value.
+  once_signalled : (semaphore value : ℕ) → Viewer
+
+abbrev pub IsHostAccess : ℕ → Type 0
+IsHostAccess access = (access ≡ HOST_READ) ⊎ (access ≡ HOST_WRITE)
+
+abbrev pub StartsVisible : Event → Viewer → (access : ℕ) → Type 0
+StartsVisible (accesses by) (in_stage place stage) access =
+    (by.place ≡ on_host) × (place ≡ on_host) × (stage ≡ HOST) × IsHostAccess access
+StartsVisible (transitions queue dependency) (in_stage place stage) access = (place ≡ on_queue queue)
+    × InStages dependency.destination_stages stage × Has dependency.destination_access access
+StartsVisible _ (once_signalled _ _) _ = ⊥
+
+-- "Visibility operations", which make only what is available visible.
+mod _ (at : Memory) (event : Event) (later : History) (Seen : Viewer → (access : ℕ) → Type 0) where
+  abbrev pub Shows : Command → Viewer → (access : ℕ) → Type 0
+  Shows (pipeline_barrier queue all) (in_stage place stage) access = (place ≡ on_queue queue)
+      × Any (λ dependency. (covers dependency.extent at ≡ true) × InStages dependency.destination_stages stage
+          × Has dependency.destination_access access
+          × Extends event (Flushes at event) (Settled at event later) queue dependency) all
+  -- "The first access scope includes all host writes to mappable device memory that are available to the host memory
+  -- domain. The second access scope includes all memory access performed by the device."
+  Shows (submit queue) (in_stage place stage) _ =
+      (place ≡ on_queue queue) × (stage ≢ HOST) × (place_of event ≡ on_host)
+  -- "Semaphore Waiting": "the second access scope includes all memory access performed by the device".
+  Shows (wait queue semaphore value stages) (in_stage place stage) _ = (place ≡ on_queue queue) × (stage ≢ HOST)
+      × InStages stages stage × Settled at event later (signals semaphore value)
+  -- A barrier to the host's stage has made the write visible to it by a signal that comes after the barrier.
+  Shows (signal queue semaphore value stages) (once_signalled waited least) access = (semaphore ≡ waited)
+      × (value ≤ least) × Has stages ALL_COMMANDS × Seen (in_stage (on_queue queue) HOST) access
+  -- "Signaling a fence and waiting on the host does not guarantee that the results of memory accesses will be visible to
+  -- the host", without that barrier.
+  Shows (host_wait semaphore value) (in_stage place stage) access = (place ≡ on_host) × (stage ≡ HOST)
+      × Settled at event later (signals semaphore value) × Seen (once_signalled semaphore value) access
+  Shows _ _ _ = ⊥
+
+abbrev pub ShownTo : Memory → Event → (later : History) → Viewer → (access : ℕ) → Type 0
+ShownTo _ event [] viewer access = StartsVisible event viewer access
+ShownTo at event (command ∷ later) viewer access =
+    ShownTo at event later viewer access ⊎ Shows at event later (ShownTo at event later) command viewer access
+
+-- ---- Data races
+
+-- `next` comes after a write by `event`, with `between` between them: "read-after-write and write-after-write hazards need
+-- appropriate memory dependencies".
+abbrev pub AfterWrite : Memory → Event → (between : History) → (next : Event) → Type 0
+AfterWrite at event between (accesses access) = (stage bit : ℕ) → Has access.stages stage → Has access.access bit
+    → ShownTo at event between (in_stage access.place stage) bit
+-- "Applications must ensure that all memory writes have been made available before a layout transition is executed.
+-- Available memory is automatically made visible to a layout transition". The transition "happens-after the availability
+-- operations in the memory dependency", which are its own barrier's.
+AfterWrite at event between (transitions queue dependency) =
+    Extends event (Flushes at event) (Settled at event between) queue dependency
+
+-- "Write-after-read hazards can be solved with just an execution dependency".
+abbrev pub AfterRead : Event → (between : History) → (next : Event) → Type 0
+AfterRead event between (accesses access) =
+    (stage : ℕ) → Has access.stages stage → Ended event between (orders access.place stage)
+AfterRead event between (transitions queue dependency) =
+    Extends event (WaitsFor event) (Ended event between) queue dependency
+
+-- "If an application does not include dependencies to solve these hazards, it results in a data race."
+abbrev pub HazardFree : Memory → History → Type 0
+HazardFree at history = (newer between older : History) (second first : Command) (next event : Event)
+    → history ≡ newer ++ (second ∷ (between ++ (first ∷ older)))
+    → Does at second next → Does at first event
+    → (Writes event → AfterWrite at event between next) × (Writes next → AfterRead event between next)

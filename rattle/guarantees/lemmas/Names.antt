@@ -1,0 +1,257 @@
+-- The RHI's numbers for stages and accesses beside Vulkan's.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, bit_or, cond, eqb, false, inl, inr, refl, true, ℕ, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+use Rattle.rhi.types as rhi
+from Rattle.rhi.types use command-Access as Access, command-Stages as Stages
+from Rattle.rhi_model.specs.Lemmas.Masks use either, meets_has
+from Rattle.rhi_semantics.specs use meaning, shader_stages
+from Rattle.rhi_vulkan.specs use access_bit, accesses, flags_of_stages, stage_bit, stages
+from Rattle.rhi_vulkan.specs.Lemmas.Lowering use accesses_are_kept, stages_are_kept
+use Rattle.rhi_vulkan.specs as vulkan
+from Rattle.vulkan_model.specs use HOST, Has, InStages, IsHostAccess, WRITES
+from native.Bits use test_bit, test_bit-bit_or, test_bit-two-pow, test_bit_of_lt-two-pow, zero-test_bit
+from std.Path use subst, sym, ◌∙◌
+
+-- ---- One bit
+
+pub below : (mask most bit : ℕ) → mask < 2 ^ most → Has mask bit → bit < most
+below mask most bit small has = go (less bit most)
+  where
+    less : (one other : ℕ) → (one < other) ⊎ (other ≤ one)
+    less one other = omega
+    go : (bit < most) ⊎ (most ≤ bit) → bit < most
+    go (inl is) = is
+    go (inr past) = absurd (grind only (test_bit_of_lt-two-pow most mask bit small past, has))
+
+pub only_bit : (at bit : ℕ) → Has (2 ^ at) bit → bit ≡ at
+only_bit at bit has = grind only (test_bit-two-pow at bit, has)
+
+pub host_bit : (stage : ℕ) → stage < 10 → stage_bit stage ≡ HOST → stage ≡ 9
+host_bit zero _ is = absurd (grind only is)
+host_bit (suc zero) _ is = absurd (grind only is)
+host_bit (suc (suc zero)) _ is = absurd (grind only is)
+host_bit (suc (suc (suc zero))) _ is = absurd (grind only is)
+host_bit (suc (suc (suc (suc zero)))) _ is = absurd (grind only is)
+host_bit (suc (suc (suc (suc (suc zero))))) _ is = absurd (grind only is)
+host_bit (suc (suc (suc (suc (suc (suc zero)))))) _ is = absurd (grind only is)
+host_bit (suc (suc (suc (suc (suc (suc (suc zero))))))) _ is = absurd (grind only is)
+host_bit (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ is = absurd (grind only is)
+host_bit (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) _ _ = refl
+host_bit (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _)))))))))) small _ = absurd (omega only small)
+
+-- ---- Masks of stages
+
+-- The flags name every stage of the mask. The host's stage is never there alone, so that what runs on a queue can lead on
+-- from it.
+pub record Names (mask flags : ℕ) : Type 0 where
+  pub bounded : (stage : ℕ) → Has mask stage → stage < 10
+  pub named : (stage : ℕ) → Has mask stage → InStages flags (stage_bit stage)
+  pub leads : Has mask 9 → Has mask 0
+
+names : (mask : ℕ) → mask < 1024 → (Has mask 9 → Has mask 0) → Names mask (stages mask)
+names mask small leads = record {
+  bounded = λ stage has. below mask 10 stage small has;
+  named = λ stage has.
+    let in_ten = below mask 10 stage small has in
+    elim (stages_are_kept mask stage in_ten has) [
+      | inl it ↦ inl it
+      | inr (all, other) ↦ inr (all, λ host. other (host_bit stage in_ten host))
+    ];
+  leads = leads;
+}
+
+pub shader_names : (stages_ : Stages) → (shader_stages stages_ < 511)
+shader_names stages_ = go stages_.vertex stages_.fragment stages_.compute
+  where
+    go : (vertex fragment compute : Bool)
+        → bit_or (bit_or (cond vertex 4 0) (cond fragment 16 0)) (cond compute 128 0) < 511
+    go false false false = omega
+    go false false true = omega
+    go false true false = omega
+    go false true true = omega
+    go true false false = omega
+    go true false true = omega
+    go true true false = omega
+    go true true true = omega
+
+-- Below the host's stage, there is nothing to lead on from.
+pub device_names : (mask : ℕ) → mask < 512 → Names mask (stages mask)
+device_names mask small = names mask (omega only small) λ host. absurd (omega only (below mask 9 9 small host))
+
+pub waited_names : Names 511 (stages 511)
+waited_names = device_names 511 omega
+
+pub all_names : Names 1023 (stages 1023)
+unfolding test_bit
+all_names = names 1023 omega λ _. refl
+
+pub shaders : (stages_ : Stages) → Names (shader_stages stages_) (stages (shader_stages stages_))
+shaders stages_ = device_names (shader_stages stages_) (let small = shader_names stages_ in omega only small)
+
+pub meaning_names : (access : Access) → Names (meaning access).stages (stages (meaning access).stages)
+meaning_names rhi.Undefined = all_names
+meaning_names (rhi.RenderTarget _) = device_names 64 omega
+meaning_names (rhi.DepthWrite _) = device_names 40 omega
+meaning_names rhi.DepthRead = device_names 40 omega
+meaning_names (rhi.ShaderRead stages_) = shaders stages_
+meaning_names (rhi.ShaderWrite stages_) = shaders stages_
+meaning_names (rhi.ShaderReadWrite stages_) = shaders stages_
+meaning_names rhi.IndexRead = device_names 2 omega
+meaning_names rhi.IndirectArgs = device_names 1 omega
+meaning_names rhi.CopySrc = device_names 256 omega
+meaning_names rhi.CopyDst = device_names 256 omega
+meaning_names rhi.Present = device_names 64 omega
+meaning_names rhi.HostRead = all_names
+
+-- ---- From the flags back to the masks
+
+or_from : (one other bit : ℕ) → Has (bit_or one other) bit → Has one bit ⊎ Has other bit
+or_from one other bit has = either (sym (test_bit-bit_or one other bit) ∙ has)
+
+flag_from : (mask at value flag : ℕ) → Has (cond (vulkan.meets mask (2 ^ at)) (2 ^ value) 0) flag
+    → Has mask at × (flag ≡ value)
+flag_from mask at value flag has = go (vulkan.meets mask (2 ^ at)) refl has
+  where
+    go : (met : Bool) → vulkan.meets mask (2 ^ at) ≡ met → Has (cond met (2 ^ value) 0) flag
+        → Has mask at × (flag ≡ value)
+    go false _ none = absurd (grind only (none, zero-test_bit flag))
+    go true is some =
+      let (bit, in_mask, in_bit) = meets_has mask (2 ^ at) is in
+      (subst (Has mask) (only_bit at bit in_bit) in_mask, only_bit value flag some)
+
+stage_from : (mask flag : ℕ) → Has (flags_of_stages mask) flag
+    → (stage : ℕ) × Has mask stage × (stage < 10) × (flag ≡ stage_bit stage)
+stage_from mask flag has = elim (or_from _ _ flag has) [
+      | inl has9 ↦ elim (or_from _ _ flag has9) [
+      | inl has8 ↦ elim (or_from _ _ flag has8) [
+      | inl has7 ↦ elim (or_from _ _ flag has7) [
+      | inl has6 ↦ elim (or_from _ _ flag has6) [
+      | inl has5 ↦ elim (or_from _ _ flag has5) [
+      | inl has4 ↦ elim (or_from _ _ flag has4) [
+      | inl has3 ↦ elim (or_from _ _ flag has3) [
+      | inl has2 ↦ elim (or_from _ _ flag has2) [
+      | inl has1 ↦ let (is, at) = flag_from mask 0 1 flag has1 in (0, is, omega, at)
+      | inr it ↦ let (is, at) = flag_from mask 1 36 flag it in (1, is, omega, at)
+      ]
+      | inr it ↦ let (is, at) = flag_from mask 2 3 flag it in (2, is, omega, at)
+      ]
+      | inr it ↦ let (is, at) = flag_from mask 3 8 flag it in (3, is, omega, at)
+      ]
+      | inr it ↦ let (is, at) = flag_from mask 4 7 flag it in (4, is, omega, at)
+      ]
+      | inr it ↦ let (is, at) = flag_from mask 5 9 flag it in (5, is, omega, at)
+      ]
+      | inr it ↦ let (is, at) = flag_from mask 6 10 flag it in (6, is, omega, at)
+      ]
+      | inr it ↦ let (is, at) = flag_from mask 7 11 flag it in (7, is, omega, at)
+      ]
+      | inr it ↦ let (is, at) = flag_from mask 8 32 flag it in (8, is, omega, at)
+      ]
+      | inr it ↦ let (is, at) = flag_from mask 9 14 flag it in (9, is, omega, at)
+      ]
+
+pub named_stage : (mask flag : ℕ) → mask < 511 → Has (stages mask) flag
+    → (stage : ℕ) × Has mask stage × (stage < 10) × (flag ≡ stage_bit stage)
+named_stage mask flag small has = stage_from mask flag
+    (subst (λ (all : Bool). Has (cond all (bit_or 65536 16384) (flags_of_stages mask)) flag)
+      not_all (subst (λ (device : Bool). Has (cond (eqb mask 1023) (bit_or 65536 16384)
+        (cond device 65536 (flags_of_stages mask))) flag) not_device has))
+  where
+    not_all : eqb mask 1023 ≡ false
+    not_all = grind only small
+    not_device : eqb mask 511 ≡ false
+    not_device = grind only small
+
+-- ---- Accesses
+
+pub named_access : (mask flag : ℕ) → Has (accesses mask) flag
+    → (access : ℕ) × Has mask access × (access < 12) × (flag ≡ access_bit access)
+named_access mask flag has = elim (or_from _ _ flag has) [
+      | inl has11 ↦ elim (or_from _ _ flag has11) [
+      | inl has10 ↦ elim (or_from _ _ flag has10) [
+      | inl has9 ↦ elim (or_from _ _ flag has9) [
+      | inl has8 ↦ elim (or_from _ _ flag has8) [
+      | inl has7 ↦ elim (or_from _ _ flag has7) [
+      | inl has6 ↦ elim (or_from _ _ flag has6) [
+      | inl has5 ↦ elim (or_from _ _ flag has5) [
+      | inl has4 ↦ elim (or_from _ _ flag has4) [
+      | inl has3 ↦ elim (or_from _ _ flag has3) [
+      | inl has2 ↦ elim (or_from _ _ flag has2) [
+      | inl has1 ↦ let (is, at) = flag_from mask 0 0 flag has1 in (0, is, omega, at)
+      | inr it ↦ let (is, at) = flag_from mask 1 1 flag it in (1, is, omega, at)
+      ]
+      | inr it ↦ let (is, at) = flag_from mask 2 5 flag it in (2, is, omega, at)
+      ]
+      | inr it ↦ let (is, at) = flag_from mask 3 7 flag it in (3, is, omega, at)
+      ]
+      | inr it ↦ let (is, at) = flag_from mask 4 9 flag it in (4, is, omega, at)
+      ]
+      | inr it ↦ let (is, at) = flag_from mask 5 11 flag it in (5, is, omega, at)
+      ]
+      | inr it ↦ let (is, at) = flag_from mask 6 13 flag it in (6, is, omega, at)
+      ]
+      | inr it ↦ let (is, at) = flag_from mask 7 6 flag it in (7, is, omega, at)
+      ]
+      | inr it ↦ let (is, at) = flag_from mask 8 8 flag it in (8, is, omega, at)
+      ]
+      | inr it ↦ let (is, at) = flag_from mask 9 10 flag it in (9, is, omega, at)
+      ]
+      | inr it ↦ let (is, at) = flag_from mask 10 12 flag it in (10, is, omega, at)
+      ]
+      | inr it ↦ let (is, at) = flag_from mask 11 14 flag it in (11, is, omega, at)
+      ]
+
+pub access_named : (mask access : ℕ) → access < 12 → Has mask access → Has (accesses mask) (access_bit access)
+access_named mask access small has = accesses_are_kept mask access small has
+
+pub written_access : (access : ℕ) → access < 12 → Has WRITES (access_bit access) → Has 3968 access
+unfolding test_bit
+written_access zero _ is = absurd (grind only is)
+written_access (suc zero) _ is = absurd (grind only is)
+written_access (suc (suc zero)) _ is = absurd (grind only is)
+written_access (suc (suc (suc zero))) _ is = absurd (grind only is)
+written_access (suc (suc (suc (suc zero)))) _ is = absurd (grind only is)
+written_access (suc (suc (suc (suc (suc zero))))) _ is = absurd (grind only is)
+written_access (suc (suc (suc (suc (suc (suc zero)))))) _ is = absurd (grind only is)
+written_access (suc (suc (suc (suc (suc (suc (suc zero))))))) _ is = refl
+written_access (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ is = refl
+written_access (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) _ is = refl
+written_access (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) _ is = refl
+written_access (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) _ is = refl
+written_access (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _)))))))))))) small _ =
+    absurd (omega only small)
+
+pub access_written : (access : ℕ) → access < 12 → Has 3968 access → Has WRITES (access_bit access)
+unfolding test_bit
+access_written zero _ is = absurd (grind only is)
+access_written (suc zero) _ is = absurd (grind only is)
+access_written (suc (suc zero)) _ is = absurd (grind only is)
+access_written (suc (suc (suc zero))) _ is = absurd (grind only is)
+access_written (suc (suc (suc (suc zero)))) _ is = absurd (grind only is)
+access_written (suc (suc (suc (suc (suc zero))))) _ is = absurd (grind only is)
+access_written (suc (suc (suc (suc (suc (suc zero)))))) _ is = absurd (grind only is)
+access_written (suc (suc (suc (suc (suc (suc (suc zero))))))) _ is = refl
+access_written (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ is = refl
+access_written (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) _ is = refl
+access_written (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) _ is = refl
+access_written (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) _ is = refl
+access_written (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _)))))))))))) small _ =
+    absurd (omega only small)
+
+pub host_access_is : (access : ℕ) → access < 12 → Has 2112 access → IsHostAccess (access_bit access)
+unfolding test_bit
+host_access_is zero _ is = absurd (grind only is)
+host_access_is (suc zero) _ is = absurd (grind only is)
+host_access_is (suc (suc zero)) _ is = absurd (grind only is)
+host_access_is (suc (suc (suc zero))) _ is = absurd (grind only is)
+host_access_is (suc (suc (suc (suc zero)))) _ is = absurd (grind only is)
+host_access_is (suc (suc (suc (suc (suc zero))))) _ is = absurd (grind only is)
+host_access_is (suc (suc (suc (suc (suc (suc zero)))))) _ is = inl refl
+host_access_is (suc (suc (suc (suc (suc (suc (suc zero))))))) _ is = absurd (grind only is)
+host_access_is (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ is = absurd (grind only is)
+host_access_is (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) _ is = absurd (grind only is)
+host_access_is (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) _ is = absurd (grind only is)
+host_access_is (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) _ is = inr refl
+host_access_is (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _)))))))))))) small _ =
+    absurd (omega only small)

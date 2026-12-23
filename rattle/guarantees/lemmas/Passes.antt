@@ -1,0 +1,461 @@
+-- That a pass which keeps to what it declared, in Vulkan's terms, performs what it declared, in the model's.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Some, [], cond, false, inl, inr, refl, true, ℕ, ⊤, ◌<◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌⊎◌, ◌++◌
+from Rattle.guarantees.specs.Commands use
+    Effect, Effects, another, begins, copies_buffer, nothing, reads_back, syncs, uploads, works
+from Rattle.guarantees.specs.Frames use IsPassCommand, onto
+from Rattle.guarantees.specs.Lemmas.Mirrors use
+    Meant, Mirrors, access, both, idle, layout_of, not_made, place, place_of_queue, silent, unmet, untouched
+from Rattle.guarantees.specs.Lemmas.Names use below, named_access, named_stage, shader_names
+from Rattle.guarantees.specs.Passes use AtMostOnce, Each, Fits, Keeps, Untouched, covers_it, subresource
+use Rattle.rhi.types as types
+from Rattle.rhi.types use
+    AsyncCompute, Graphics, Transfer, backend-QueueKind as QueueKind, command-Access as Access, command-Use as Use
+from Rattle.rhi_framegraph.specs.Lemmas.Meanings use supported_stages
+from Rattle.rhi_framegraph.specs.Lemmas.Passes use overlap_if_shared
+from Rattle.rhi_framegraph.specs.Parts use gpu_writes, is_present, is_supported
+from Rattle.rhi_framegraph.specs.Planning use any_overlap, overlaps_any
+from Rattle.rhi_framegraph.specs.Streams use
+    EachFollows, Follows, NoneCovers, OnlyThese, Performs, WritesOnce, accesses_of, covers_any, is_handover, use_of
+use Rattle.rhi_framegraph.specs.Streams as streams
+from Rattle.rhi_framegraph.types use planner-Pass as Pass
+from Rattle.rhi_model.specs.Lemmas.Masks use contains_if, has_none, some_bit
+use Rattle.rhi_model.specs.Ordering as model
+from Rattle.rhi_model.specs.Planning use IsPartOf
+from Rattle.rhi_model.specs.State use covers, writes
+use Rattle.rhi_model.types as rhi
+from Rattle.rhi_semantics.specs use access_of, is_image, meaning, queue, range
+from Rattle.rhi_vulkan.specs use queue_index
+use Rattle.rhi_vulkan.specs as lowered
+from Rattle.rhi_vulkan.specs.Commands use Command
+from Rattle.vulkan_model.specs use Every, History, Memory, makes, on_queue, pipeline_barrier
+use Rattle.vulkan_model.specs as vulkan
+from native.List use get_elem?
+from std.List use map
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- What the commands of a pass can do
+
+-- An access on the queue, or a barrier for nothing.
+abbrev pub IsOwn : (queue : ℕ) → vulkan.Command → Type 0
+IsOwn queue (makes it) = it.place ≡ on_queue queue
+IsOwn _ (pipeline_barrier _ all) = all ≡ []
+IsOwn _ _ = ⊥
+
+every_append : {A : Type 0} {P : A → Type 0} (one other : List A) → Every P one → Every P other → Every P (one ++ other)
+every_append [] _ _ other = other
+every_append (_ ∷ rest) other (first, one) more = (first, every_append rest other one more)
+
+all_make : (queue : ℕ) (all : List vulkan.Access) → Every (λ it. it.place ≡ on_queue queue) all
+    → Every (IsOwn queue) (map makes all)
+all_make _ [] _ = tt
+all_make queue (_ ∷ rest) (first, others) = (first, all_make queue rest others)
+
+own_effect : {queue : ℕ} {command : Command} {did : List vulkan.Command} → Effect queue command did
+    → IsPassCommand command
+    → Every (IsOwn queue) did
+own_effect (begins _) _ = tt
+own_effect (syncs [] []) _ = (refl, tt)
+own_effect (syncs (_ ∷ _) _) (never, _) = absurd (grind only never)
+own_effect (syncs [] (_ ∷ _)) (_, never) = absurd (grind only never)
+own_effect (copies_buffer _) _ = (refl, (refl, tt))
+own_effect (uploads _) _ = (refl, (refl, tt))
+own_effect (reads_back _) _ = (refl, (refl, tt))
+own_effect {queue} (works all _ there) _ = all_make queue all there
+
+pub own_effects : {queue : ℕ} {commands : List Command} {did : List vulkan.Command} → Effects queue commands did
+    → Every IsPassCommand commands → Every (IsOwn queue) did
+own_effects nothing _ = tt
+own_effects (another effect rest) (first, others) = every_append _ _ (own_effect effect first) (own_effects rest others)
+
+-- ---- Uses
+
+pub is_true : (it : Bool) → (it ≡ true) ⊎ (it ≡ false)
+is_true true = inl refl
+is_true false = inr refl
+
+small_stages : (it : Access) → is_handover it ≡ false → (meaning it).stages < 511
+small_stages types.Undefined never = absurd (grind only never)
+small_stages (types.RenderTarget _) _ = omega
+small_stages (types.DepthWrite _) _ = omega
+small_stages types.DepthRead _ = omega
+small_stages (types.ShaderRead stages_) _ = shader_names stages_
+small_stages (types.ShaderWrite stages_) _ = shader_names stages_
+small_stages (types.ShaderReadWrite stages_) _ = shader_names stages_
+small_stages types.IndexRead _ = omega
+small_stages types.IndirectArgs _ = omega
+small_stages types.CopySrc _ = omega
+small_stages types.CopyDst _ = omega
+small_stages types.Present never = absurd (grind only never)
+small_stages types.HostRead never = absurd (grind only never)
+
+some_access : (it : Access) → is_handover it ≡ false → (meaning it).access ≢ 0
+some_access types.Undefined never = absurd (grind only never)
+some_access (types.RenderTarget types.Load) _ = λ none. absurd (omega only none)
+some_access (types.RenderTarget types.Clear) _ = λ none. absurd (omega only none)
+some_access (types.RenderTarget types.Discard) _ = λ none. absurd (omega only none)
+some_access (types.DepthWrite types.Load) _ = λ none. absurd (omega only none)
+some_access (types.DepthWrite types.Clear) _ = λ none. absurd (omega only none)
+some_access (types.DepthWrite types.Discard) _ = λ none. absurd (omega only none)
+some_access types.DepthRead _ = λ none. absurd (omega only none)
+some_access (types.ShaderRead _) _ = λ none. absurd (omega only none)
+some_access (types.ShaderWrite _) _ = λ none. absurd (omega only none)
+some_access (types.ShaderReadWrite _) _ = λ none. absurd (omega only none)
+some_access types.IndexRead _ = λ none. absurd (omega only none)
+some_access types.IndirectArgs _ = λ none. absurd (omega only none)
+some_access types.CopySrc _ = λ none. absurd (omega only none)
+some_access types.CopyDst _ = λ none. absurd (omega only none)
+some_access types.Present never = absurd (grind only never)
+some_access types.HostRead never = absurd (grind only never)
+
+written_is_given : (it : Access) → gpu_writes it ≡ true → is_handover it ≡ false
+written_is_given types.Undefined never = absurd (grind only never)
+written_is_given (types.RenderTarget _) _ = refl
+written_is_given (types.DepthWrite _) _ = refl
+written_is_given types.DepthRead _ = refl
+written_is_given (types.ShaderRead _) _ = refl
+written_is_given (types.ShaderWrite _) _ = refl
+written_is_given (types.ShaderReadWrite _) _ = refl
+written_is_given types.IndexRead _ = refl
+written_is_given types.IndirectArgs _ = refl
+written_is_given types.CopySrc _ = refl
+written_is_given types.CopyDst _ = refl
+written_is_given types.Present never = absurd (grind only never)
+written_is_given types.HostRead never = absurd (grind only never)
+
+given_is_unpresented : (it : Access) → is_handover it ≡ false → is_present it ≡ false
+given_is_unpresented types.Present never = never
+given_is_unpresented types.Undefined _ = refl
+given_is_unpresented (types.RenderTarget _) _ = refl
+given_is_unpresented (types.DepthWrite _) _ = refl
+given_is_unpresented types.DepthRead _ = refl
+given_is_unpresented (types.ShaderRead _) _ = refl
+given_is_unpresented (types.ShaderWrite _) _ = refl
+given_is_unpresented (types.ShaderReadWrite _) _ = refl
+given_is_unpresented types.IndexRead _ = refl
+given_is_unpresented types.IndirectArgs _ = refl
+given_is_unpresented types.CopySrc _ = refl
+given_is_unpresented types.CopyDst _ = refl
+given_is_unpresented types.HostRead _ = refl
+
+writes_it : (on : rhi.stream-Queue) (used : Use) → gpu_writes used.access ≡ true → writes (access_of on used) ≡ true
+writes_it on used = go used.access
+  where
+    go : (it : Access) → gpu_writes it ≡ true
+        → writes (access_of on (record { resource = used.resource; access = it })) ≡ true
+    go (types.RenderTarget types.Load) _ = refl
+    go (types.RenderTarget types.Clear) _ = refl
+    go (types.RenderTarget types.Discard) _ = refl
+    go (types.DepthWrite types.Load) _ = refl
+    go (types.DepthWrite types.Clear) _ = refl
+    go (types.DepthWrite types.Discard) _ = refl
+    go (types.ShaderWrite _) _ = refl
+    go (types.ShaderReadWrite _) _ = refl
+    go types.CopyDst _ = refl
+    go types.Undefined never = absurd (grind only never)
+    go types.DepthRead never = absurd (grind only never)
+    go (types.ShaderRead _) never = absurd (grind only never)
+    go types.IndexRead never = absurd (grind only never)
+    go types.IndirectArgs never = absurd (grind only never)
+    go types.CopySrc never = absurd (grind only never)
+    go types.Present never = absurd (grind only never)
+    go types.HostRead never = absurd (grind only never)
+
+not_host : (on : QueueKind) → queue on ≢ rhi.Host
+not_host Graphics never = absurd (grind only never)
+not_host AsyncCompute never = absurd (grind only never)
+not_host Transfer never = absurd (grind only never)
+
+mod _ (at : Memory) where
+  -- ---- One access
+
+  meant : (on : QueueKind) (used : Use) (it : vulkan.Access) → covers_it used at → it.place ≡ on_queue (queue_index on)
+      → Fits used it → Meant at (access_of (queue on) used) it
+  meant on used it covered there fits = record {
+    same_place = there ∙ sym (place_of_queue on);
+    covered = λ _. covered;
+    some_stage = fits.some_stage;
+    stages = λ flag has. named_stage (meaning used.access).stages flag (small_stages used.access fits.touches)
+      (fits.stages flag has);
+    access = λ flag has. named_access (meaning used.access).access flag (fits.accesses flag has);
+    layout_is = fits.layout ∙ by_kind (is_image used.resource);
+    on_device = λ _ stage has host.
+      let small = small_stages used.access fits.touches in
+      let past = below (meaning used.access).stages 9 9 (omega only small)
+        (subst (model.Has (meaning used.access).stages) host has) in
+      absurd (omega only past);
+    host_stage = λ host. absurd (not_host on host);
+    host_access = λ host. absurd (not_host on host);
+  }
+    where
+      by_kind : (image : Bool) → cond image (Some (lowered.layout (meaning used.access).layout)) None
+          ≡ layout_of (cond image (Some (meaning used.access).layout) None)
+      by_kind true = refl
+      by_kind false = refl
+
+  whole : (on : QueueKind) (used : Use) → covers_it used at → is_handover used.access ≡ false
+      → (meaning used.access).stages ≢ 0
+      → IsPartOf (subresource at) (is_image used.resource) (queue on) (use_of used.access) (access_of (queue on) used)
+  whole on used covered given some = record {
+    covered = covered;
+    on_queue = refl;
+    some_stage = some;
+    some_access = some_access used.access given;
+    in_stages = contains_if _ _ λ _ has. has;
+    in_access = contains_if _ _ λ _ has. has;
+    layout = refl;
+  }
+
+  -- ---- The commands of a pass
+
+  -- However the history was before, it still mirrors Vulkan's afterwards.
+  abbrev pub Mirrored : List rhi.stream-Access → List vulkan.Command → Type 0
+  Mirrored made did = (history : model.History) (told : History) → Mirrors at history told
+      → Mirrors at (streams.onto (accesses_of made) history) (onto did told)
+
+  idles : (queue : ℕ) (did : List vulkan.Command) → Every (IsOwn queue) did → Untouched at did → Mirrored [] did
+  idles _ [] _ _ _ _ mirrors = mirrors
+  idles queue (makes it ∷ rest) (_, own) (none, others) history told mirrors =
+      idles queue rest own others history (makes it ∷ told)
+          (idle (untouched it (misses (vulkan.covers it.extent at) refl)) mirrors)
+    where
+      misses : (covered : Bool) → vulkan.covers it.extent at ≡ covered → vulkan.covers it.extent at ≡ false
+      misses true is = absurd (none is)
+      misses false is = is
+  idles queue (pipeline_barrier on all ∷ rest) (nothing_, own) others history told mirrors =
+      idles queue rest own others history (pipeline_barrier on all ∷ told)
+        (idle (unmet on all (subst (Every (vulkan.Misses at)) (sym nothing_) tt)) mirrors)
+  idles _ (vulkan.submit _ ∷ _) (never, _) _ _ _ _ = absurd never
+  idles _ (vulkan.signal _ _ _ _ ∷ _) (never, _) _ _ _ _ = absurd never
+  idles _ (vulkan.wait _ _ _ _ ∷ _) (never, _) _ _ _ _ = absurd never
+  idles _ (vulkan.host_wait _ _ ∷ _) (never, _) _ _ _ _ = absurd never
+
+  mod _ (on : QueueKind) (used : Use) (covered : covers_it used at) where
+    -- One access of the model's for the one that writes, or for none.
+    once : (did : List vulkan.Command) → Every (IsOwn (queue_index on)) did → Each at (Fits used) did
+        → AtMostOnce at did
+        → Mirrored [ access_of (queue on) used ] did
+    once [] _ _ _ _ _ mirrors = silent (not_made _) mirrors
+    once (makes it ∷ rest) (there, own) (fits, others) (first, later) history told mirrors =
+        elim (is_true (vulkan.covers it.extent at)) [
+          | inl touches ↦ idles (queue_index on) rest own (first touches) _ (makes it ∷ told)
+              (both (access (meant on used it covered there (fits touches))) mirrors)
+          | inr misses ↦ once rest own others later history (makes it ∷ told) (idle (untouched it misses) mirrors)
+        ]
+    once (pipeline_barrier by all ∷ rest) (nothing_, own) others later history told mirrors =
+        once rest own others later history (pipeline_barrier by all ∷ told)
+          (idle (unmet by all (subst (Every (vulkan.Misses at)) (sym nothing_) tt)) mirrors)
+    once (vulkan.submit _ ∷ _) (never, _) _ _ _ _ _ = absurd never
+    once (vulkan.signal _ _ _ _ ∷ _) (never, _) _ _ _ _ _ = absurd never
+    once (vulkan.wait _ _ _ _ ∷ _) (never, _) _ _ _ _ _ = absurd never
+    once (vulkan.host_wait _ _ ∷ _) (never, _) _ _ _ _ _ = absurd never
+
+    -- One for each that reads.
+    record Read (did : List vulkan.Command) : Type 0 where
+      made : List rhi.stream-Access
+      only_these : OnlyThese (subresource at) on used made
+      mirrored : Mirrored made did
+
+    read : is_handover used.access ≡ false → (did : List vulkan.Command) → Every (IsOwn (queue_index on)) did
+        → Each at (Fits used) did → Read did
+    read _ [] _ _ = record { made = []; only_these = tt; mirrored = λ _ _ mirrors. mirrors }
+    read given (makes it ∷ rest) (there, own) (fits, others) =
+        let later = read given rest own others in
+        elim (is_true (vulkan.covers it.extent at)) [
+          | inl touches ↦ record {
+              made = access_of (queue on) used ∷ later.made;
+              only_these = ((λ _. whole on used covered given (has_stage (fits touches))), later.only_these);
+              mirrored = λ history told mirrors. later.mirrored _ (makes it ∷ told)
+                (both (access (meant on used it covered there (fits touches))) mirrors);
+            }
+          | inr misses ↦ record {
+              made = later.made;
+              only_these = later.only_these;
+              mirrored = λ history told mirrors. later.mirrored history (makes it ∷ told)
+                  (idle (untouched it misses) mirrors);
+            }
+        ]
+      where
+        has_stage : Fits used it → (meaning used.access).stages ≢ 0
+        has_stage it_fits none =
+          let (flag, has) = some_bit it.stages it_fits.some_stage in
+          let (stage, in_mask, _, _) = named_stage (meaning used.access).stages flag (small_stages used.access given)
+            (it_fits.stages flag has) in
+          absurd (has_none stage (subst (λ mask. model.Has mask stage) none in_mask))
+    read given (pipeline_barrier by all ∷ rest) (nothing_, own) others =
+        let later = read given rest own others in
+        record {
+          made = later.made;
+          only_these = later.only_these;
+          mirrored = λ history told mirrors. later.mirrored history (pipeline_barrier by all ∷ told)
+            (idle (unmet by all (subst (Every (vulkan.Misses at)) (sym nothing_) tt)) mirrors);
+        }
+    read _ (vulkan.submit _ ∷ _) (never, _) _ = absurd never
+    read _ (vulkan.signal _ _ _ _ ∷ _) (never, _) _ = absurd never
+    read _ (vulkan.wait _ _ _ _ ∷ _) (never, _) _ = absurd never
+    read _ (vulkan.host_wait _ _ ∷ _) (never, _) _ = absurd never
+
+  -- ---- The one use that has the memory
+
+  record Covering (uses : List Use) : Type 0 where
+    place_ : ℕ
+    used : Use
+    found : get_elem? uses place_ ≡ Some used
+    covered : covers_it used at
+
+  covering : (uses : List Use) → Covering uses ⊎ (covers_any uses (subresource at) ≡ false)
+  covering [] = inr refl
+  covering (first ∷ rest) = elim (is_true (covers (range first.resource) (subresource at))) [
+    | inl here ↦ inl (record { place_ = 0; used = first; found = refl; covered = here })
+    | inr misses ↦ elim (covering rest) [
+        | inl later ↦ inl (record {
+            place_ = suc later.place_; used = later.used; found = later.found; covered = later.covered;
+          })
+        | inr none ↦ inr (ap (λ b. cond b true (covers_any rest (subresource at))) misses ∙ none)
+      ]
+  ]
+
+  overlaps_there : (it : Use) (uses : List Use) (index : ℕ) (other : Use) → get_elem? uses index ≡ Some other
+      → covers_it it at → covers_it other at → overlaps_any it.resource uses ≡ true
+  overlaps_there _ [] _ _ never _ _ = absurd (grind only never)
+  overlaps_there it (first ∷ _) zero other is here there =
+      let same : first ≡ other = (let some : Some first ≡ Some other = is in grind only some) in
+      grind only (overlap_if_shared it.resource first.resource (subresource at) here
+        (subst (λ u. covers_it u at) (sym same) there))
+  overlaps_there it (_ ∷ rest) (suc index) other is here there =
+      grind only (overlaps_there it rest index other is here there)
+
+  only_one : (uses : List Use) (one other : ℕ) (it that : Use) → any_overlap uses ≡ false → get_elem? uses one ≡ Some it
+      → get_elem? uses other ≡ Some that → covers_it it at → covers_it that at → it ≡ that
+  only_one [] _ _ _ _ _ never _ _ _ = absurd (grind only never)
+  only_one (_ ∷ _) zero zero _ _ _ is is' _ _ = grind only (is, is')
+  only_one (first ∷ rest) zero (suc other) it that apart is is' here there =
+      let same : first ≡ it = (let some : Some first ≡ Some it = is in grind only some) in
+      absurd (grind only (apart, overlaps_there first rest other that is'
+          (subst (λ u. covers_it u at) (sym same) here) there))
+  only_one (first ∷ rest) (suc one) zero it that apart is is' here there =
+      let same : first ≡ that = (let some : Some first ≡ Some that = is' in grind only some) in
+      absurd (grind only (apart, overlaps_there first rest one it is
+          (subst (λ u. covers_it u at) (sym same) there) here))
+  only_one (_ ∷ rest) (suc one) (suc other) it that apart is is' here there =
+      only_one rest one other it that (grind only apart) is is' here there
+
+  each_follows : (on : QueueKind) (uses : List Use) (made : List rhi.stream-Access)
+      → ((index : ℕ) (used : Use) → get_elem? uses index ≡ Some used → covers_it used at
+        → Follows (subresource at) on used made)
+      → EachFollows (subresource at) on uses made
+  each_follows _ [] _ _ = tt
+  each_follows on (first ∷ rest) made all =
+      (all 0 first refl, each_follows on rest made λ index. all (suc index))
+
+  never_covered : (uses : List Use) (index : ℕ) (used : Use) → covers_any uses (subresource at) ≡ false
+      → get_elem? uses index ≡ Some used → covers_it used at → ⊥
+  never_covered [] _ _ _ is _ = absurd (grind only is)
+  never_covered (first ∷ _) zero used none is here =
+      let same : first ≡ used = (let some : Some first ≡ Some used = is in grind only some) in
+      absurd (grind only (none, subst (λ u. covers_it u at) (sym same) here))
+  never_covered (first ∷ rest) (suc index) used none is here = never_covered rest index used (grind only none) is here
+
+  each_as : {P Q : vulkan.Access → Type 0} (did : List vulkan.Command) → ((it : vulkan.Access) → P it → Q it)
+      → Each at P did → Each at Q did
+  each_as [] _ _ = tt
+  each_as (makes it ∷ rest) turn (first, others) = ((λ touches. turn it (first touches)), each_as rest turn others)
+  each_as (pipeline_barrier _ _ ∷ rest) turn others = each_as rest turn others
+  each_as (vulkan.submit _ ∷ rest) turn others = each_as rest turn others
+  each_as (vulkan.signal _ _ _ _ ∷ rest) turn others = each_as rest turn others
+  each_as (vulkan.wait _ _ _ _ ∷ rest) turn others = each_as rest turn others
+  each_as (vulkan.host_wait _ _ ∷ rest) turn others = each_as rest turn others
+
+  -- ---- A pass
+
+  pub record Performed (pass : Pass) (did : List vulkan.Command) : Type 0 where
+    pub made : List rhi.stream-Access
+    pub performs : Performs (subresource at) pass made
+    pub mirrored : Mirrored made did
+
+  -- The planner takes no use that its queue doesn't have.
+  abbrev pub AllSupported : Pass → Type 0
+  AllSupported pass = (index : ℕ) (used : Use) → get_elem? pass.uses index ≡ Some used
+      → (image mapped : Bool) × (is_supported pass.queue image mapped used.access ≡ true)
+
+  pub performed : (pass : Pass) (did : List vulkan.Command) → any_overlap pass.uses ≡ false → AllSupported pass
+      → Every (IsOwn (queue_index pass.queue)) did → Keeps at pass did → Performed pass did
+  performed pass did apart supported own keeps = elim (covering pass.uses) [
+      | inr none ↦ record {
+          made = [];
+          performs = record {
+            each = each_follows pass.queue pass.uses [] λ index used is here.
+                absurd (never_covered pass.uses index used none is here);
+            nothing_else = λ _. tt;
+          };
+          mirrored = idles (queue_index pass.queue) did own
+            (each_as did (λ _ (index, used, is, here, _).
+                never_covered pass.uses index used none is here) keeps.declared);
+        }
+      | inl it ↦ by_use it
+    ]
+    where
+      by_use : Covering pass.uses → Performed pass did
+      by_use it = go (gpu_writes it.used.access) refl (is_handover it.used.access) refl
+        where
+          fits : Each at (Fits it.used) did
+          fits = each_as did (λ access_ (index, used, is, here, fits_).
+            subst (λ u. Fits u access_)
+                (only_one pass.uses index it.place_ used it.used apart is it.found here it.covered)
+              fits_) keeps.declared
+          performs_ : (made : List rhi.stream-Access) → Follows (subresource at) pass.queue it.used made
+              → Performs (subresource at) pass made
+          performs_ made follows = record {
+            each = each_follows pass.queue pass.uses made λ index used is here.
+              subst (λ u. Follows (subresource at) pass.queue u made)
+                (only_one pass.uses it.place_ index it.used used apart it.found is it.covered here) follows;
+            nothing_else = λ none. absurd (never_covered pass.uses it.place_ it.used none it.found it.covered);
+          }
+          go : (does_write : Bool) → gpu_writes it.used.access ≡ does_write → (handed : Bool)
+              → is_handover it.used.access ≡ handed → Performed pass did
+          go true does _ _ =
+            let given = written_is_given it.used.access does in
+            let (image, mapped, ok) = supported it.place_ it.used it.found in
+            let written = access_of (queue pass.queue) it.used in
+            record {
+              made = [ written ];
+              performs = performs_ [ written ] (subst (λ b.
+                  cond b (WritesOnce (subresource at) pass.queue it.used [ written ])
+                  (cond (is_handover it.used.access) (NoneCovers (subresource at) [ written ])
+                    (OnlyThese (subresource at) pass.queue it.used [ written ]))) (sym does)
+                (record {
+                  before = [];
+                  write = written;
+                  after = [];
+                  made_is = refl;
+                  none_before = tt;
+                  none_after = tt;
+                  is_part = whole pass.queue it.used it.covered given
+                      (supported_stages pass.queue image mapped it.used.access ok
+                    (given_is_unpresented it.used.access given));
+                  does_write = writes_it (queue pass.queue) it.used does;
+                }));
+              mirrored = once pass.queue it.used it.covered did own fits
+                (keeps.once it.place_ it.used it.found it.covered does);
+            }
+          go false none true handed = record {
+            made = [];
+            performs = performs_ [] (subst (λ b. cond b (WritesOnce (subresource at) pass.queue it.used [])
+                (cond (is_handover it.used.access) ⊤ ⊤)) (sym none)
+              (subst (λ b. cond b ⊤ ⊤) (sym handed) tt));
+            mirrored = idles (queue_index pass.queue) did own
+              (each_as did (λ _ it_fits. absurd (grind only (it_fits.touches, handed))) fits);
+          }
+          go false none false given =
+            let so = read pass.queue it.used it.covered given did own fits in
+            record {
+              made = so.made;
+              performs = performs_ so.made (subst (λ b. cond b (WritesOnce (subresource at) pass.queue it.used so.made)
+                  (cond (is_handover it.used.access) (NoneCovers (subresource at) so.made)
+                    (OnlyThese (subresource at) pass.queue it.used so.made))) (sym none)
+                (subst (λ b. cond b (NoneCovers (subresource at) so.made)
+                    (OnlyThese (subresource at) pass.queue it.used so.made)) (sym given) so.only_these));
+              mirrored = so.mirrored;
+            }

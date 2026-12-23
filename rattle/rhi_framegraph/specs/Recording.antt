@@ -1,16 +1,16 @@
 -- What the lists of a frame hold, and that its submissions are the plan's. The relations of a list are its backend's.
 
-from RattleGenerated.Prelude use
-    List, None, Option, Some, [], length, ℕ, ⊤, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
-from Rattle.rhi.specs use Adding, Call, CopyBuffer, CopyBufferToTexture, Step, Submitted, buffer_use, synced, touched, view_use
+from RattleGenerated.Prelude use List, None, Option, Some, [], length, ℕ, ⊤, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
+from Rattle.rhi.specs use
+    Adding, Call, CopyBuffer, CopyBufferToTexture, Step, Submitted, buffer_use, synced, touched, view_use
 from Rattle.rhi.types use
     CopyDst, CopySrc, Transfer, backend-QueueKind as QueueKind, backend-Submission as Submission,
-    command-Use as Use, evidence-SubmissionLog as SubmissionLog
+    command-Barrier as Barrier, command-Use as Use, evidence-SubmissionLog as SubmissionLog
 from Rattle.rhi_framegraph.specs.Planning use joined
 from Rattle.rhi_framegraph.types use
     planner-Batch as Batch, planner-Pass as Pass, planner-PlannedPass as PlannedPass, recording-Chunk as Chunk,
-    recording-GroupPass as GroupPass,
-    recording-Order as Order, uploads-Destination as Destination, uploads-Upload as Upload
+    recording-GroupPass as GroupPass, recording-Order as Order, uploads-Destination as Destination,
+    uploads-Upload as Upload
 from Rattle.rhi_framegraph.types.uploads-Destination use Buffer as ToBuffer, Texture as ToTexture
 from native.List use get_elem?
 
@@ -26,20 +26,29 @@ pub data Works {L : Type 0} (Adds : Adding L) (start : L) : List Use → L → T
   more : {done uses : List Use} {now after : L} → Works Adds start done now → Adds now (touched uses) after
       → Works Adds start (done ++ uses) after
 
+-- A pass that needs no barrier records none.
+abbrev pub Syncs : {L : Type 0} → Adding L → (before : L) → List Barrier → (after : L) → Type 0
+Syncs _ before [] after = after ≡ before
+Syncs Adds before (first ∷ rest) after = Adds before (synced (first ∷ rest)) after
+
 -- A pass's barriers and then its commands.
 pub record PassAdded {L : Type 0} (Adds : Adding L) (before : L) (planned : PlannedPass) (uses : List Use) (after : L)
     : Type 0 where
   pub now : L
-  pub barriers : Adds before (synced planned.barriers) now
+  pub barriers : Syncs Adds before planned.barriers now
   pub works : Works Adds now uses after
 
+-- What is asked of a pass, by its uses and by the list before and after its commands.
+abbrev pub Doing : Type 0 → Type 1
+Doing L = PlannedPass → List Use → (before after : L) → Type 0
+
 -- The list has these passes and nothing else. What each did is as `Did` asks.
-pub data Holds {L : Type 0} (Fresh : L → Type 0) (Adds : Adding L) (Did : PlannedPass → List Use → Type 0)
+pub data Holds {L : Type 0} (Fresh : L → Type 0) (Adds : Adding L) (Did : Doing L)
     : List PlannedPass → List (List Use) → L → Type 0 where
   empty : {list : L} → Fresh list → Holds Fresh Adds Did [] [] list
   another : {passes : List PlannedPass} {made : List (List Use)} {now after : L} (planned : PlannedPass)
-      (uses : List Use) → Holds Fresh Adds Did passes made now → PassAdded Adds now planned uses after
-      → Did planned uses → Holds Fresh Adds Did (passes ++ [ planned ]) (made ++ [ uses ]) after
+      (uses : List Use) → Holds Fresh Adds Did passes made now → (added : PassAdded Adds now planned uses after)
+      → Did planned uses added.now after → Holds Fresh Adds Did (passes ++ [ planned ]) (made ++ [ uses ]) after
 
 -- ---- Uploads
 
@@ -65,17 +74,18 @@ abbrev pub upload_passes : List Upload → List Pass
 upload_passes [] = []
 upload_passes (first ∷ rest) = record { queue = Transfer; uses = upload_uses first } ∷ upload_passes rest
 
--- A pass that is an upload does its copy. The uploads are the first of the frame's passes.
-abbrev pub Uploads : List Upload → PlannedPass → List Use → Type 0
-Uploads uploads planned uses =
-    (upload : Upload) → get_elem? uploads planned.pass ≡ Some upload → uses ≡ upload_uses upload
+-- A pass that is an upload does its copy and nothing else. The uploads are the first of the frame's passes.
+abbrev pub Uploads : {L : Type 0} → Adding L → List Upload → Doing L
+Uploads Adds uploads planned uses before after = (upload : Upload) → get_elem? uploads planned.pass ≡ Some upload
+    → (uses ≡ upload_uses upload) × Adds before (steps_of_upload upload) after
 
 -- What a list for the queue holds, by the relations of its backend.
 abbrev pub Holding : Type 0 → Type 1
 Holding L = QueueKind → List PlannedPass → L → Type 0
 
 abbrev pub Held : {L : Type 0} → (QueueKind → L → Type 0) → Adding L → List Upload → Holding L
-Held Fresh Adds uploads on passes list = (made : List (List Use)) × Holds (Fresh on) Adds (Uploads uploads) passes made list
+Held Fresh Adds uploads on passes list = (made : List (List Use))
+    × Holds (Fresh on) Adds (Uploads Adds uploads) passes made list
 
 -- ---- Chunks
 
@@ -186,7 +196,8 @@ pub data Logged {L : Type 0} (before : SubmissionLog L)
       → Submitted now submitted.0 submitted.1 after → Logged before (done ++ [ submitted ]) after
 
 -- The device took the submissions of these batches.
-pub record Takes {L : Type 0} (H : Holding L) (before : SubmissionLog L) (batches : List Batch) (after : SubmissionLog L)
+pub record Takes {L : Type 0} (H : Holding L) (before : SubmissionLog L) (batches : List Batch)
+    (after : SubmissionLog L)
     : Type 0 where
   pub submissions : List (QueueKind × Submission L)
   pub are_planned : Submits H submissions batches

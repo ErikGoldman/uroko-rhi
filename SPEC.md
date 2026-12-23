@@ -69,6 +69,8 @@ Calls run downward. Only `rhi-null` feeds the model checker; the Vulkan backend 
 | `rhi-null` | Recording backend for tests and CI | `rhi`, `rhi-model`, `rhi-semantics` |
 | `rhi-semantics` | What each abstract `Access` and `Barrier` means in the model | `rhi`, `rhi-model` |
 | `rhi-model` | Formal sync model and executable hazard checker | Nothing |
+| `vulkan-model` | Formal model of the Vulkan that the backend uses, from the specification’s text; no code | Nothing |
+| `guarantees` | The theorems about what Vulkan does with a frame, as far as it does what `vulkan-model` says; no code | `rhi-framegraph`, `rhi-vulkan` and the two models |
 | `vk-shim` | Small C library that calls Vulkan; trusted, not proved | Vulkan, Vulkan Memory Allocator |
 | `window-shim` | Small C library that opens a window and polls its events; trusted, not proved | A windowing library |
 
@@ -311,7 +313,15 @@ Vulkan is the only GPU backend. These rules keep Vulkan details inside `rhi-vulk
 
 ## Formal Vulkan sync model v0
 
-The v0 model covers only the Vulkan the RHI emits: synchronization2 barriers, dynamic rendering, timeline semaphores and concurrent sharing. Within that subset it defines exactly when two accesses to the same memory are safely ordered.
+The v0 model covers only the Vulkan the RHI emits: synchronization2 barriers, dynamic rendering, timeline semaphores and concurrent sharing. Within that subset it defines when two accesses to the same memory are safely ordered.
+
+There are two models, and a proof between them.
+
+- **`vulkan_model`** is written from the Vulkan specification, in Vulkan's own terms: its flags by their bit numbers, `vkCmdPipelineBarrier2` with all of its barriers, `vkQueueSubmit2`, `vkWaitSemaphores`, layouts and valid usage. Its comments quote the sentence that each rule is from. `lemmas/Examples.antt` proves that right uses are free of data races by it, and that common mistakes are not.
+- **`rhi_model`** is what the planner reasons in and what the checker runs. It is simpler and somewhat stricter.
+- **`guarantees`** proves that whatever is hazard-free by the second is free of data races by the first, once lowered. So nothing rests on `rhi_model` being right about Vulkan: a mistake in it that mattered would break that proof.
+
+The rest of this section describes the rules that they share.
 
 **In scope**
 
@@ -334,13 +344,17 @@ The v0 model covers only the Vulkan the RHI emits: synchronization2 barriers, dy
 | --- | --- | --- |
 | Barrier | Earlier commands on its queue, at its source stages | Later commands on its queue, at its destination stages |
 | Signal, matched by a wait for a value ≥ the signalled one | All earlier commands on the signalling queue | Later commands on the waiting queue, at the wait stages |
+| Host wait for a timeline value | What the matching signal comes after | What the CPU does later |
+| Submission | What the CPU did before it | All commands of the submission and later ones on its queue |
+
+The barriers of one `vkCmdPipelineBarrier2` don't chain with each other, only with those of earlier and later calls. No wait of a queue has the host's stage, and no chain on a queue goes through it.
 
 Operation *o* *chains* to a later operation *o′* if some stage of some queue, at a point between them, is in both *o*’s second scope and *o′*’s first scope. No event has to occur there: two back-to-back barriers chain if the first’s destination stages and the second’s source stages overlap.
 
 **Dependencies.** The model derives two relations between events. Both are defined over a chain of operations o₁, …, oₙ with n ≥ 1, in which each chains to the next.
 
 - **Execution dependency**, e₁ →exec e₂: there is a chain with e₁ in o₁’s first scope and e₂ in oₙ’s second scope. A barrier’s resource range doesn’t limit its execution dependency.
-- **Memory dependency**, e₁ →mem e₂: there is such a chain, and in it an operation that makes e₁’s write *available*, and that operation or a later one that makes it *visible* to e₂.
+- **Memory dependency**, e₁ →mem e₂: there is such a chain, and in it an operation that makes e₁’s write *available*, and that operation or a later one that makes it *visible* to e₂. The chain has to start at the operation that makes the write available, since "the availability operation happens-before the visibility operation". It isn't enough that something else has flushed the write by then, such as a signal that nothing waited for.
   - A barrier makes the write available if e₁ is in its own first scope, its source access mask includes a(e₁), and its range covers the overlap of res(e₁) and res(e₂).
   - A barrier makes it visible if e₂ is in its own second scope, its destination access mask includes a(e₂), and its range covers that overlap.
   - A signal makes every write in its first scope available, and its wait makes all available writes visible to every access in its second scope.
@@ -357,12 +371,12 @@ Two conflicting events on different queues with no dependency either way violate
 
 **Layout condition.** Each image subresource has a current layout, changed only by transition events. Every access requires a specific layout (for example, sampled reads require `SHADER_READ_ONLY_OPTIMAL` or `GENERAL`). The stream is layout-correct when every access finds its required layout at its position in dependency order. A read after a transition from `UNDEFINED`, with no write in between, is flagged as reading undefined contents.
 
-**Host condition.** The CPU may write or reuse memory last used by a submission with signal value *v* only after a host wait observes the timeline at or past *v*.
+**Host condition.** The CPU may write or reuse memory last used by a submission with signal value *v* only after a host wait observes the timeline at or past *v*. To read what the GPU wrote, it also needs a barrier that shows the write to the host's stage, recorded before the signal that it waits for. `HostRead` gives that barrier.
 
 **Across frames.** The model treats the frame stream as unbounded. A window of recent frames isn’t enough to check it: a texture written in frame 1 and first read in frame 100 still needs a memory dependency and the right layout, however few frames are in flight. So the checker and the planner carry a *resource state* from frame to frame. For each subresource it holds:
 
 - the current layout, and whether the contents are defined;
-- the last write, and the queues, stages and accesses to which it is available and visible;
+- the last write, which of its accesses still need a flush, and the queues, stages and accesses that come after it and to which it is visible;
 - the reads since that write, by queue and stage.
 
 An older access needs no record, since any new one that conflicts with it is ordered through these. The state’s size is bounded by the number of live subresources, queues and stages, and not by the number of frames. Destroying a resource drops its state. Proofs use induction over frames, with the resource state as the invariant.
@@ -376,7 +390,7 @@ An older access needs no record, since any new one that conflicts with it is ord
 
 **How the model is checked against reality.** It is tested, not proved, to match Vulkan.
 
-1. **Against the spec:** every rule above cites the Vulkan specification’s synchronization chapter, and the spec’s published synchronization examples are encoded as test cases.
+1. **Against the spec:** `vulkan_model` quotes the Vulkan specification for its rules, and the published synchronization examples are test cases of the checker.
 2. **Against Khronos validation:** recorded streams are replayed on real devices with synchronization validation enabled. The checker has to report every hazard that the layer does, including in deliberately broken streams. The reverse doesn’t hold: the layer can’t see what a shader reaches through a device address, so it misses hazards on bindless buffers that the checker finds. Each such difference is reviewed by hand. `differential` does this for random streams. One difference in the other direction is known: a write may follow a read of a buffer by a barrier on *another* resource, since Vulkan limits only a barrier's memory dependency to its resource. The layer reports that write anyway. The test accepts such a report only if the checker makes it too once each resource is left with its own barriers. The planner never relies on it.
 3. **Against hardware:** small concurrency test programs, each with a missing barrier, run on AMD, NVIDIA and Intel GPUs. Where hardware shows a bad outcome the model allows, the model is wrong. Hardware that tolerates a missing barrier proves nothing.
 
@@ -384,18 +398,24 @@ An older access needs no record, since any new one that conflicts with it is ord
 
 | Device | Driver | Result for 2,000 streams, over all three queues |
 | --- | --- | --- |
-| NVIDIA RTX 5080 | Mesa's `dzn`, over Direct3D 12 | The checker misses nothing that the layer reports. All 910 streams that it accepts are right, and 37 that it refuses went wrong |
-| AMD Radeon, integrated | The same | The same, but 5 that it refuses went wrong |
+| NVIDIA RTX 5080 | Mesa's `dzn`, over Direct3D 12 | The checker misses nothing that the layer reports. All 930 streams that it accepts are right, and 15 that it refuses went wrong |
+| AMD Radeon, integrated | The same | The same, but 1 that it refuses went wrong |
 | CPU | Mesa's `llvmpipe` | The same for 300 streams, but a CPU driver reorders little |
 | Intel | | Not run, for want of the hardware |
 
 `dzn` isn't a conformant driver, and turns Vulkan's barriers into Direct3D's before the GPU's own driver sees them. So a run on each vendor's own Vulkan driver is still to do, with `bazel test //:vulkan_tests` on such a machine. That run is put off to M5. The streams copy by commands and by compute shaders. They don't draw, so races with attachments aren't looked for. On these devices the transfer queue is another name for the graphics queue.
 
-**Trusted base.** The driver, the GPU, the driver’s shader compiler, `vk-shim` and the contracts assumed for it, Rattle itself (a research preview with known holes), and the claim that this model matches the Vulkan specification.
+**Trusted base.** The driver, the GPU, the driver’s shader compiler, `vk-shim` and the contracts assumed for it, Rattle itself (a research preview with known holes), and the claim that `vulkan_model` matches the Vulkan specification.
 
 ## Proof obligations
 
 v0 has to prove the 9 properties in the first table, and does. Together they rule out stale handles, use-after-free on the GPU, missing or wrong barriers, and frame-overlap bugs for every command stream the planner can emit. Every obligation is also checked at runtime by `rhi-model` in CI, so a gap in a proof still shows up as a failing test.
+
+**What it comes to.** `every_frame_is_sound` in `guarantees/lemmas/Theorems.antt` says this, of any number of frames:
+
+> If Vulkan does what `vulkan_model` says, and each pass touches only what it declared, then for every buffer and every image subresource there is no data race, each access and layout transition finds the image in the right layout, and no barrier command has two barriers for it.
+
+`every_run_is_timely` adds that timeline values only go up, and that every wait is for a value that was already submitted. The premises are what the contracts of `Planner`, `submissions` and the Vulkan backend's list and `submit` give. The assumptions below say what is outside.
 
 **Required for v0**
 
@@ -426,12 +446,15 @@ v0 has to prove the 9 properties in the first table, and does. Together they rul
 | A slot's object is its own | `Table` in `rhi_vulkan/src/table.rt`: whatever threads put in or take out, `get` and `take` give only an object that was made for that slot. The lock's invariant says so. A surface texture's semaphores have its slot by an invariant of `Texture` |
 | F2 | `rhi/specs/Ring.antt` |
 | Q1 | `never_deadlocks` in `rhi_framegraph/lemmas/Timing.antt`, for all that `specs/Runs.antt` says can happen |
-| L1, L2 | `rhi_vulkan/proofs/Lowering.antt` |
+| L1, L2 | `rhi_vulkan/lemmas/Lowering.antt` |
+| All of B1, B2, Q1, L1 and L2, about Vulkan itself | `guarantees/lemmas/Theorems.antt`. `Lives` and `Runs` in `specs/Lives.antt` say what can happen, and `specs/Frames.antt` what Vulkan does with a submission. That no read sees undefined contents is still B2's, as Vulkan allows such a read |
 | L1, L2 for what Vulkan is told | `Adds` in `rhi_vulkan/specs/Commands.antt`, which every method of the Vulkan list is proved to meet: a barrier is one `vkCmdPipelineBarrier2` with the lowered masks, the layouts and the subresources of exactly the barriers that were asked for, a copy is one copy between the right slots, and nothing else records either. `Tells` in `specs/Submission.antt` says the same of the lists, waits and signals of a `vkQueueSubmit2` |
 
 **What they assume or leave out**
 
-- A pass touches what it says it does, and writes once what it says it writes (`Performs` in `specs/Streams.antt`). Nothing can check that of a bindless shader but validation.
+- A pass touches what it says it does, and writes once what it says it writes (`Performs` in `specs/Streams.antt`, and `CallersKeep` in `guarantees/specs/Frames.antt`). Nothing can check that of a bindless shader but validation. All draws to an attachment count as one write, since Vulkan orders those itself. The descriptors and attachments that a pass uses are taken to name the layout of the declared use.
+- The binary semaphores and the presentation of a window are outside `vulkan_model`, and so is anything that would share or free memory in use. A texture of a window starts as new when it is acquired.
+- That a queue supports the stages it is given, and a stage the accesses, is tested under validation and not proved.
 - Proofs see the Vulkan commands only in a ghost record that `rhi_vulkan/src/commands.rt` keeps beside its calls of the shim. That each of its functions makes the call that it records, and that `vk_shim.c` passes it on to Vulkan, is read and tested, not proved.
 - Each Vulkan object is given its slot, and an image its aspect, in the few places of `rhi_vulkan/src` where Vulkan gives the handle. That those places name the right slot is read, as no contract sees which handle Vulkan makes.
 - What starts and ends rendering, with its attachments, and what sets the viewport or the push constants is recorded only as no barrier and no copy, as `CommandList`'s contracts say no more of it. `Does` is a contract of each call by itself. The theorems about whole frames are still about what is touched, and not about what is drawn or copied.

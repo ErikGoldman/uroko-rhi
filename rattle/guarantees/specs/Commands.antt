@@ -1,0 +1,93 @@
+-- What Vulkan does with the commands that a list holds.
+
+from RattleGenerated.Prelude use List, None, Option, Some, [], ℕ, ◌++◌, ◌∷◌, ◌≡◌
+from Rattle.rhi_vulkan.specs.Commands use
+    Begin, BufferSync, Command, CopyBuffer, CopyBufferToImage, CopyImageToBuffer, ImageSync, IsWork, PipelineBarrier,
+    buffer_told, image_told, written
+from Rattle.rhi_vulkan.types use
+    commands-BufferCopy as BufferCopy, commands-CommandBuffer as CommandBuffer, shim-ImageCopy as ImageCopy
+from Rattle.vulkan_model.specs use
+    Access, Dependency, Every, Extent, makes, on_queue, pipeline_barrier, subresources, whole_buffer
+use Rattle.vulkan_model.specs as vulkan
+from RattleOwnership.Model use unlisted
+from std.List use map
+
+-- ---- Barriers
+
+abbrev pub of_buffer_sync : BufferSync → Dependency
+of_buffer_sync it = record {
+  source_stages = it.masks.source_stages;
+  source_access = it.masks.source_access;
+  destination_stages = it.masks.destination_stages;
+  destination_access = it.masks.destination_access;
+  extent = whole_buffer it.slot;
+  transition = None;
+}
+
+abbrev pub of_image_sync : ImageSync → Dependency
+of_image_sync it = record {
+  source_stages = it.masks.source_stages;
+  source_access = it.masks.source_access;
+  destination_stages = it.masks.destination_stages;
+  destination_access = it.masks.destination_access;
+  extent = subresources it.slot it.first_mip it.mips it.first_layer it.layers;
+  transition = Some (record { old = it.old_layout; new = it.new_layout });
+}
+
+abbrev pub dependencies : List BufferSync → List ImageSync → List Dependency
+dependencies buffers images = map of_buffer_sync buffers ++ map of_image_sync images
+
+-- ---- Copies
+
+-- `VK_PIPELINE_STAGE_2_COPY_BIT`, `VK_ACCESS_2_TRANSFER_READ_BIT` and `VK_ACCESS_2_TRANSFER_WRITE_BIT`
+abbrev pub COPY : ℕ
+COPY = 0x100000000
+
+abbrev pub TRANSFER_READ : ℕ
+TRANSFER_READ = 0x800
+
+abbrev pub TRANSFER_WRITE : ℕ
+TRANSFER_WRITE = 0x1000
+
+abbrev pub copies_from : (queue : ℕ) → Extent → (layout : Option ℕ) → Access
+copies_from queue extent layout =
+    record { place = on_queue queue; stages = COPY; access = TRANSFER_READ; extent = extent; layout = layout }
+
+abbrev pub copies_to : (queue : ℕ) → Extent → (layout : Option ℕ) → Access
+copies_to queue extent layout =
+    record { place = on_queue queue; stages = COPY; access = TRANSFER_WRITE; extent = extent; layout = layout }
+
+abbrev pub image_of : ImageCopy → Extent
+image_of copy = subresources copy.image.slot copy.mip 1 copy.layer 1
+
+-- ---- Commands
+
+-- The commands of the model that are a command's effect, on a queue. The model has nothing for a pipeline, a viewport or
+-- how much a draw draws.
+pub data Effect (queue : ℕ) : Command → List vulkan.Command → Type 0 where
+  begins : (family : ℕ) → Effect queue (Begin family) []
+  syncs : (buffers : _) (images : _) → Effect queue (PipelineBarrier buffers images)
+      [ pipeline_barrier queue (dependencies (map buffer_told buffers) (map image_told images)) ]
+  copies_buffer : (copy : BufferCopy) → Effect queue (CopyBuffer copy) [
+        makes (copies_from queue (whole_buffer copy.source.slot) None),
+        makes (copies_to queue (whole_buffer copy.destination.slot) None)
+      ]
+  -- `list.rt` tells both kinds of copy the layout that is for them.
+  uploads : (copy : ImageCopy) → Effect queue (CopyBufferToImage copy)
+      [ makes (copies_from queue (whole_buffer copy.buffer.slot) None),
+          makes (copies_to queue (image_of copy) (Some 7)) ]
+  reads_back : (copy : ImageCopy) → Effect queue (CopyImageToBuffer copy)
+      [ makes (copies_from queue (image_of copy) (Some 6)),
+          makes (copies_to queue (whole_buffer copy.buffer.slot) None) ]
+  -- Any accesses at all, since they depend on the shaders. `Keeps` in `Passes.antt` is what is asked of them.
+  works : {command : Command} (accesses : List Access) → IsWork command
+      → Every (λ access. access.place ≡ on_queue queue) accesses → Effect queue command (map makes accesses)
+
+pub data Effects (queue : ℕ) : List Command → List vulkan.Command → Type 0 where
+  nothing : Effects queue [] []
+  another : {command : Command} {rest : List Command} {did later : List vulkan.Command} → Effect queue command did
+      → Effects queue rest later → Effects queue (command ∷ rest) (did ++ later)
+
+-- The command buffer holds these, by its record.
+abbrev pub Contains : CommandBuffer → List Command → Type 0
+Contains buffer all = unlisted buffer.recorded.part ≡ map written all

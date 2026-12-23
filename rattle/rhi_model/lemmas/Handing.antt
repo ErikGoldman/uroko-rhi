@@ -1,0 +1,136 @@
+-- What a signal hands over to the CPU, the CPU sees once it has waited for it.
+
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_or, cond, eqb, false, inl, inr, leb, refl, true, ℕ, ◌&&◌, ◌++◌, ◌≡◌, ◌∷◌, ◌≤◌
+from Rattle.rhi_model.specs.Lemmas.Masks use both, contains_has, contains_if, either, has_none, or_left, or_right
+from Rattle.rhi_model.specs.Ordering use Has
+from Rattle.rhi_model.specs.State use
+    HOST_ACCESS, HOST_STAGE, before_signal, contains, handing, host_access, memory_after, same_queue, shown_to_host,
+    visible_to
+from Rattle.rhi_model.types use
+    HostWait, Signal, Submit, Wait, stream-Command as Command, stream-Queue as Queue, stream-Subresource as Subresource,
+    subresource-HandOver as HandOver, subresource-Visibility as Visibility, subresource-Write as Write
+use Rattle.rhi_model.types as types
+from std.Path use subst, sym
+
+-- ---- What a queue showed to the host's stage
+
+shown_so_far : (all : List Visibility) (queue : Queue) (so_far bit : ℕ) → Has so_far bit
+    → Has (shown_to_host all queue so_far) bit
+shown_so_far [] _ _ _ has = has
+shown_so_far (seen ∷ rest) queue so_far bit has =
+    shown_so_far rest queue (cond (same_queue seen.queue queue && contains seen.stages HOST_STAGE)
+      (bit_or so_far seen.access) so_far) bit (go (same_queue seen.queue queue && contains seen.stages HOST_STAGE))
+  where
+    go : (b : Bool) → Has (cond b (bit_or so_far seen.access) so_far) bit
+    go false = has
+    go true = or_left so_far seen.access bit has
+
+shown_has : (all : List Visibility) (queue : Queue) (access so_far bit : ℕ)
+    → visible_to all queue HOST_STAGE access ≡ true → Has access bit → Has (shown_to_host all queue so_far) bit
+shown_has [] _ _ _ _ never _ = absurd (grind only never)
+shown_has (seen ∷ rest) queue access so_far bit shown has =
+    elim (either {a = same_queue seen.queue queue &&
+        (contains seen.stages HOST_STAGE && contains seen.access access)} shown) [
+      | inl here ↦
+          let (same, inside) = both {a = same_queue seen.queue queue} here in
+          let (stages_, access_) = both {a = contains seen.stages HOST_STAGE} inside in
+          let both_are : (same_queue seen.queue queue && contains seen.stages HOST_STAGE) ≡ true =
+            grind only (same, stages_) in
+          subst (λ b. Has (shown_to_host rest queue (cond b (bit_or so_far seen.access) so_far)) bit) (sym both_are)
+            (shown_so_far rest queue (bit_or so_far seen.access) bit
+              (or_right so_far seen.access bit (contains_has seen.access access bit access_ has)))
+      | inr later ↦ shown_has rest queue access (cond (same_queue seen.queue queue && contains seen.stages HOST_STAGE)
+          (bit_or so_far seen.access) so_far) bit later has
+    ]
+
+-- ---- What is on record
+
+given_so_far : (all : List HandOver) (timeline value so_far bit : ℕ) → Has so_far bit
+    → Has (host_access all timeline value so_far) bit
+given_so_far [] _ _ _ _ has = has
+given_so_far (given ∷ rest) timeline value so_far bit has =
+    given_so_far rest timeline value (cond (eqb given.timeline timeline && leb given.value value)
+      (bit_or so_far given.access) so_far) bit (go (eqb given.timeline timeline && leb given.value value))
+  where
+    go : (b : Bool) → Has (cond b (bit_or so_far given.access) so_far) bit
+    go false = has
+    go true = or_left so_far given.access bit has
+
+given_still : (all : List HandOver) (last : HandOver) (timeline value so_far bit : ℕ)
+    → Has (host_access all timeline value so_far) bit → Has (host_access (all ++ [ last ]) timeline value so_far) bit
+given_still [] last timeline value so_far bit has = given_so_far [ last ] timeline value so_far bit has
+given_still (given ∷ rest) last timeline value so_far bit has =
+    given_still rest last timeline value (cond (eqb given.timeline timeline && leb given.value value)
+      (bit_or so_far given.access) so_far) bit has
+
+given_last : (all : List HandOver) (timeline value waited access so_far bit : ℕ) → value ≤ waited → Has access bit
+    → Has (host_access
+        (all ++ [ record { timeline = timeline; value = value; access = access } ]) timeline waited so_far) bit
+given_last [] timeline value waited access so_far bit within has =
+    let is : (eqb timeline timeline && leb value waited) ≡ true = grind only within in
+    subst (λ b. Has (cond b (bit_or so_far access) so_far) bit) (sym is) (or_right so_far access bit has)
+given_last (given ∷ rest) timeline value waited access so_far bit within has =
+    given_last rest timeline value waited access (cond (eqb given.timeline timeline && leb given.value waited)
+      (bit_or so_far given.access) so_far) bit within has
+
+-- ---- What the CPU gets
+
+-- Once the CPU has waited for the value, or for a later one, it sees all that it can do.
+abbrev pub IsGiven : Write → (timeline value : ℕ) → Type 0
+IsGiven it timeline value =
+    (waited bit : ℕ) → value ≤ waited → Has HOST_ACCESS bit → Has (host_access it.handed timeline waited 0) bit
+
+pub gives_all : (it : Write) (timeline : ℕ) {value : ℕ} (waited : ℕ) → value ≤ waited → IsGiven it timeline value
+    → contains (host_access it.handed timeline waited 0) HOST_ACCESS ≡ true
+gives_all it timeline waited within given =
+    contains_if (host_access it.handed timeline waited 0) HOST_ACCESS λ bit has. given waited bit within has
+
+pub signal_gives : (it : Write) (at : Subresource) (queue : Queue) (timeline value : ℕ)
+    → before_signal it.event queue ≡ true → visible_to it.visible queue HOST_STAGE HOST_ACCESS ≡ true
+    → IsGiven (memory_after it (Signal queue timeline value) at) timeline value
+signal_gives it at queue timeline value before shown waited bit within has =
+    subst (λ b. Has (host_access (cond b (handing it timeline value
+        (shown_to_host it.visible queue 0)) it).handed timeline waited 0) bit) (sym before)
+      (go (eqb (shown_to_host it.visible queue 0) 0) refl)
+  where
+    here : Has (shown_to_host it.visible queue 0) bit
+    here = shown_has it.visible queue HOST_ACCESS 0 bit shown has
+    go : (none : Bool) → eqb (shown_to_host it.visible queue 0) 0 ≡ none
+        → Has (host_access (cond none it (record it {
+            handed = it.handed ++ [ record { timeline = timeline; value = value; access =
+                shown_to_host it.visible queue 0 } ]
+          })).handed timeline waited 0) bit
+    go false _ = given_last it.handed timeline value waited (shown_to_host it.visible queue 0) 0 bit within here
+    go true is =
+      let nothing : shown_to_host it.visible queue 0 ≡ 0 = grind only is in
+      absurd (has_none bit (subst (λ mask. Has mask bit) nothing here))
+
+pub handed_grows : (it : Write) (command : Command) (at : Subresource) (timeline value bit : ℕ)
+    → Has (host_access it.handed timeline value 0) bit
+    → Has (host_access (memory_after it command at).handed timeline value 0) bit
+handed_grows it (Signal queue of_timeline signalled) _ timeline value bit has =
+    go (before_signal it.event queue) (eqb (shown_to_host it.visible queue 0) 0)
+  where
+    go : (before none : Bool) → Has (host_access (cond before (cond none it (record it {
+            handed = it.handed
+              ++ [ record { timeline = of_timeline; value = signalled; access = shown_to_host it.visible queue 0 } ]
+          })) it).handed timeline value 0) bit
+    go false _ = has
+    go true true = has
+    go true false = given_still it.handed
+      (record { timeline = of_timeline; value = signalled; access = shown_to_host it.visible queue 0 }) timeline value 0
+      bit has
+handed_grows it (types.Access access) at timeline value bit has = has
+handed_grows it (types.Barrier barrier) at timeline value bit has =
+    let same : (memory_after it (types.Barrier barrier) at).handed ≡ it.handed = grind in
+    subst (λ all. Has (host_access all timeline value 0) bit) (sym same) has
+handed_grows it (Submit to) at timeline value bit has =
+    let same : (memory_after it (Submit to) at).handed ≡ it.handed = grind in
+    subst (λ all. Has (host_access all timeline value 0) bit) (sym same) has
+handed_grows it (Wait to of_timeline waited stages) at timeline value bit has =
+    let same : (memory_after it (Wait to of_timeline waited stages) at).handed ≡ it.handed = grind in
+    subst (λ all. Has (host_access all timeline value 0) bit) (sym same) has
+handed_grows it (HostWait of_timeline waited) at timeline value bit has =
+    let same : (memory_after it (HostWait of_timeline waited) at).handed ≡ it.handed = grind in
+    subst (λ all. Has (host_access all timeline value 0) bit) (sym same) has

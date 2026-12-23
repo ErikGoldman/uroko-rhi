@@ -1,0 +1,263 @@
+-- If the model's checker takes the history, Vulkan's layouts match. A command's barriers are for different memory.
+
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, refl, true, ℕ, ◌&&◌, ◌++◌, ◌≡◌, ◌∷◌, ◌⊎◌
+from Rattle.guarantees.specs.Lemmas.Mirrors use
+    Mirrors, access, alone, barrier, both, dropped, host_wait, idle, kept, layout_of, not_made, of_another, signal,
+    silent, start, submit, transition_of, unmet, untouched, wait
+from Rattle.guarantees.specs.Passes use subresource
+from Rattle.rhi_model.specs.Lemmas.Masks use either
+use Rattle.rhi_model.specs.Lemmas.Masks as masks
+from Rattle.rhi_model.specs.Ordering use runs_all, then_runs
+use Rattle.rhi_model.specs.Ordering as model
+from Rattle.rhi_model.specs.State use
+    allows, following, has_layout, layout_allows, may_transition, recording, runs, runs_transition, same_layout,
+    transitioning, writes
+use Rattle.rhi_model.specs.State as state
+from Rattle.rhi_model.types use subresource-State as State
+use Rattle.rhi_model.types as rhi
+from Rattle.rhi_vulkan.specs use layout
+from Rattle.vulkan_model.specs use
+    BarriersApart, Dependency, Every, FindsLayout, History, LayoutsMatch, MayMove, Memory, Misses, layout_after,
+    layout_past
+use Rattle.vulkan_model.specs as vulkan
+from std.Path use ap, subst, sym, ◌∙◌
+
+one_layout : (one other : rhi.stream-Layout) → same_layout one other ≡ true → one ≡ other
+one_layout rhi.Undefined rhi.Undefined _ = refl
+one_layout rhi.General rhi.General _ = refl
+one_layout rhi.ColorAttachment rhi.ColorAttachment _ = refl
+one_layout rhi.DepthAttachment rhi.DepthAttachment _ = refl
+one_layout rhi.DepthReadOnly rhi.DepthReadOnly _ = refl
+one_layout rhi.ShaderReadOnly rhi.ShaderReadOnly _ = refl
+one_layout rhi.CopySource rhi.CopySource _ = refl
+one_layout rhi.CopyDestination rhi.CopyDestination _ = refl
+one_layout rhi.Present rhi.Present _ = refl
+one_layout one other is = grind (is)
+
+-- ---- What the checker does to the layout
+
+ran_before : (before : Option State) (command : rhi.stream-Command) {after : State}
+    → then_runs before command ≡ Some after
+    → (now : State) × (before ≡ Some now) × (runs now command ≡ Some after)
+ran_before None _ never = absurd (grind only never)
+ran_before (Some now) _ is = (now, refl, is)
+
+pub record Unmoved (before after : State) : Type 0 where
+  pub same_at : after.at ≡ before.at
+  pub same_now : after.layout ≡ before.layout
+
+access_runs : (now after : State) (it : rhi.stream-Access) → runs now (rhi.Access it) ≡ Some after
+    → Unmoved now after × (state.covers it.range now.at ≡ true → has_layout it.layout now.layout ≡ true)
+access_runs now after it is = go (state.covers it.range now.at) refl (allows now it) refl is
+  where
+    recorded : (does : Bool) → Some (recording now it) ≡ Some after → writes it ≡ does → Unmoved now after
+    recorded true ran does =
+      let ran_to : recording now it ≡ after = grind only ran in
+      record { same_at = ap (λ s. s.at) (sym ran_to) ∙ grind only does; same_now =
+          ap (λ s. s.layout) (sym ran_to) ∙ grind only does }
+    recorded false ran does =
+      let ran_to : recording now it ≡ after = grind only ran in
+      record { same_at = ap (λ s. s.at) (sym ran_to) ∙ grind only does; same_now =
+          ap (λ s. s.layout) (sym ran_to) ∙ grind only does }
+    go : (covered : Bool) → state.covers it.range now.at ≡ covered → (allowed : Bool) → allows now it ≡ allowed
+        → cond covered (cond allowed (Some (recording now it)) None) (Some now) ≡ Some after
+        → Unmoved now after × (state.covers it.range now.at ≡ true → has_layout it.layout now.layout ≡ true)
+    go false outside _ _ ran =
+      let ran_to : now ≡ after = grind only ran in
+      (record { same_at = ap (λ s. s.at) (sym ran_to); same_now = ap (λ s. s.layout) (sym ran_to) },
+       λ inside. absurd (grind only (inside, outside)))
+    go true _ false _ never = absurd (grind only never)
+    go true _ true allowed ran =
+      (recorded (writes it) ran refl, λ _. (masks.both {a = has_layout it.layout now.layout} (masks.both allowed).1).0)
+
+following_runs : (now after : State) (command : rhi.stream-Command) → Some (following now command) ≡ Some after
+    → Unmoved now after
+following_runs now after command ran =
+    let ran_to : following now command ≡ after = grind only ran in
+    record { same_at = ap (λ s. s.at) (sym ran_to); same_now = ap (λ s. s.layout) (sym ran_to) }
+
+pub record Moved (at : Memory) (told : Option vulkan.Transition) (before after : State) : Type 0 where
+  pub same_at : after.at ≡ before.at
+  pub now_is : layout after.layout ≡ layout_after told (layout before.layout)
+  pub may : MayMove told (layout before.layout)
+
+barrier_runs : (at : Memory) (now after : State) (it : rhi.stream-Barrier) → now.at ≡ subresource at
+    → state.covers it.range (subresource at) ≡ true → runs now (rhi.Barrier it) ≡ Some after
+    → Moved at (transition_of it.transition) now after
+barrier_runs at now after it place_is covered ran = go it.transition ran
+  where
+    go : (transition : Option rhi.stream-Transition) → runs_transition now it transition ≡ Some after
+        → Moved at (transition_of transition) now after
+    go None ran' =
+      let still = following_runs now after (rhi.Barrier it) ran' in
+      record { same_at = still.same_at; now_is = ap layout still.same_now; may = tt }
+    go (Some transition) ran' = moves (state.covers it.range now.at)
+        (ap (λ p. state.covers it.range p) place_is ∙ covered)
+        (layout_allows now transition && may_transition now it) refl ran'
+      where
+        from_allowed : layout_allows now transition ≡ true
+            → (layout transition.from ≡ 0) ⊎ (layout transition.from ≡ layout now.layout)
+        from_allowed allowed = elim (either {a = same_layout transition.from rhi.Undefined} allowed) [
+          | inl discards ↦ inl (ap layout (one_layout transition.from rhi.Undefined discards))
+          | inr keeps ↦ inr (ap layout (one_layout transition.from now.layout keeps))
+        ]
+        moves : (inside : Bool) → inside ≡ true → (allowed : Bool)
+            → (layout_allows now transition && may_transition now it) ≡ allowed
+            → cond inside (cond allowed (Some (transitioning now it transition)) None)
+                (Some (following now (rhi.Barrier it))) ≡ Some after
+            → Moved at (transition_of (Some transition)) now after
+        moves false never _ _ _ = absurd (grind only never)
+        moves true _ false _ never = absurd (grind only never)
+        moves true _ true allowed ran'' =
+          let ran_to : transitioning now it transition ≡ after = grind only ran'' in
+          record {
+            same_at = ap (λ s. s.at) (sym ran_to);
+            now_is = ap (λ s. layout s.layout) (sym ran_to);
+            may = from_allowed (masks.both {a = layout_allows now transition} allowed).0;
+          }
+
+-- ---- What Vulkan's barriers do to it
+
+mod _ (at : Memory) where
+  past_misses : (all : List Dependency) (now : ℕ) → Every (Misses at) all → layout_past at all now ≡ now
+  past_misses [] _ _ = refl
+  past_misses (first ∷ rest) now (misses, others) =
+      ap (λ b. layout_past at rest (cond b (layout_after first.transition now) now)) misses
+          ∙ past_misses rest now others
+
+  past_one : (before : List Dependency) (it : Dependency) (after : List Dependency) (now : ℕ) → Every (Misses at) before
+      → vulkan.covers it.extent at ≡ true → Every (Misses at) after
+      → layout_past at (before ++ (it ∷ after)) now ≡ layout_after it.transition now
+  past_one [] it after now _ covered none =
+      ap (λ b. layout_past at after (cond b (layout_after it.transition now) now)) covered
+        ∙ past_misses after (layout_after it.transition now) none
+  past_one (first ∷ rest) it after now (misses, none) covered others =
+      ap (λ b. layout_past at (rest ++ (it ∷ after)) (cond b (layout_after first.transition now) now)) misses
+        ∙ past_one rest it after now none covered others
+
+  misses_may : (all : List Dependency) (now : ℕ) → Every (Misses at) all
+      → Every (λ it. vulkan.covers it.extent at ≡ true → MayMove it.transition now) all
+  misses_may [] _ _ = tt
+  misses_may (_ ∷ rest) now (misses, others) =
+      ((λ covered. absurd (grind only (misses, covered))), misses_may rest now others)
+
+  one_may : (before : List Dependency) (it : Dependency) (after : List Dependency) (now : ℕ) → Every (Misses at) before
+      → MayMove it.transition now → Every (Misses at) after
+      → Every (λ it'. vulkan.covers it'.extent at ≡ true → MayMove it'.transition now) (before ++ (it ∷ after))
+  one_may [] it after now _ may none = ((λ _. may), misses_may after now none)
+  one_may (_ ∷ rest) it after now (misses, none) may others =
+      ((λ covered. absurd (grind only (misses, covered))), one_may rest it after now none may others)
+
+  -- ---- Both together
+
+  pub record Matched (told : History) (now : State) : Type 0 where
+    pub same_at : now.at ≡ subresource at
+    pub now_is : vulkan.layout_of at told ≡ layout now.layout
+    pub match : LayoutsMatch at told
+
+  unmoved : {told : History} {before after : State} {command : vulkan.Command} → Matched told before
+      → Unmoved before after
+      → vulkan.layout_of at (command ∷ told) ≡ vulkan.layout_of at told → LayoutsMatch at (command ∷ told)
+      → Matched (command ∷ told) after
+  unmoved matched still same match = record {
+    same_at = still.same_at ∙ matched.same_at;
+    now_is = same ∙ matched.now_is ∙ ap layout (sym still.same_now);
+    match = match;
+  }
+
+  pub layouts_match : {history : model.History} {told : History} (now : State) → Mirrors at history told
+      → runs_all (subresource at) (alone at history) ≡ Some now → Matched told now
+  layouts_match now start ran =
+      let ran_to : state.new_state (subresource at) ≡ now = grind only ran in
+      record { same_at = ap (λ s. s.at) (sym ran_to); now_is = ap (λ s. layout s.layout) ran_to; match = tt }
+  layouts_match now (idle (untouched it misses) rest) ran =
+      let so = layouts_match now rest ran in
+      record {
+        same_at = so.same_at;
+        now_is = so.now_is;
+        match = ((λ covered. absurd (grind only (misses, covered))), so.match);
+      }
+  layouts_match now (idle {told = told} (unmet on all none) rest) ran =
+      let so = layouts_match now rest ran in
+      record {
+        same_at = so.same_at;
+        now_is = past_misses all (vulkan.layout_of at told) none ∙ so.now_is;
+        match = (misses_may all (vulkan.layout_of at told) none, so.match);
+      }
+  layouts_match now (silent {history = history} (not_made it) rest) ran =
+      let (before, earlier, last) = ran_before (runs_all (subresource at) (alone at history)) (rhi.Access it) ran in
+      let so = layouts_match before rest earlier in
+      let still = (access_runs before now it last).0 in
+      record {
+        same_at = still.same_at ∙ so.same_at;
+        now_is = so.now_is ∙ ap layout (sym still.same_now);
+        match = so.match;
+      }
+  layouts_match now (silent {history = history} (of_another it none) rest) ran = layouts_match now rest
+      (dropped at (λ h. runs_all (subresource at) h ≡ Some now) it history none ran)
+  layouts_match now (both {history} {told} (access {meant} {told = made} same) rest) ran =
+      let (before, earlier, last) = ran_before (runs_all (subresource at) (alone at history)) (rhi.Access meant) ran in
+      let so = layouts_match before rest earlier in
+      let (still, found) = access_runs before now meant last in
+      unmoved so still refl
+        ((λ covered. subst (λ l. FindsLayout l (vulkan.layout_of at told)) (sym same.layout_is)
+            (finds meant.layout before so.now_is
+              (found (ap (λ p. state.covers meant.range p) so.same_at ∙ same.covered covered)))),
+          so.match)
+    where
+      finds : (wanted : Option rhi.stream-Layout) (before : State) → vulkan.layout_of at told ≡ layout before.layout
+          → has_layout wanted before.layout ≡ true → FindsLayout (layout_of wanted) (vulkan.layout_of at told)
+      finds None _ _ _ = tt
+      finds (Some it) before now_is has = now_is ∙ ap layout (sym (one_layout it before.layout has))
+  layouts_match now (both {history} {told} (barrier {meant} {all} by is_queue here among) rest) ran =
+      let (before, earlier, last) = ran_before (runs_all (subresource at) (alone at history)) (rhi.Barrier meant)
+        (kept at (λ h. runs_all (subresource at) h ≡ Some now) meant history here ran) in
+      let so = layouts_match before rest earlier in
+      let moved = barrier_runs at before now meant so.same_at here last in
+      let transition_is = among.told.transition_is in
+      record {
+        same_at = moved.same_at ∙ so.same_at;
+        now_is = ap (λ l. layout_past at l (vulkan.layout_of at told)) among.all_are
+          ∙ past_one among.before among.it among.after (vulkan.layout_of at told) among.none_before
+              (among.told.covered ∙ here) among.none_after
+          ∙ ap (λ t. layout_after t (vulkan.layout_of at told)) transition_is
+          ∙ ap (layout_after (transition_of meant.transition)) so.now_is
+          ∙ sym moved.now_is;
+        match = (subst (Every λ it. vulkan.covers it.extent at ≡ true
+            → MayMove it.transition (vulkan.layout_of at told))
+            (sym among.all_are)
+            (one_may among.before among.it among.after (vulkan.layout_of at told) among.none_before
+              (subst (λ t. MayMove t (vulkan.layout_of at told)) (sym transition_is)
+                (subst (MayMove (transition_of meant.transition)) (sym so.now_is) moved.may)) among.none_after),
+          so.match);
+      }
+  layouts_match now (both {history} (submit on) rest) ran =
+      let (before, earlier, last) = ran_before (runs_all (subresource at) (alone at history)) _ ran in
+      let so = layouts_match before rest earlier in
+      unmoved so (following_runs before now _ last) refl so.match
+  layouts_match now (both {history} (signal _ _ _) rest) ran =
+      let (before, earlier, last) = ran_before (runs_all (subresource at) (alone at history)) _ ran in
+      let so = layouts_match before rest earlier in
+      unmoved so (following_runs before now _ last) refl so.match
+  layouts_match now (both {history} (wait _ _ _ _ _) rest) ran =
+      let (before, earlier, last) = ran_before (runs_all (subresource at) (alone at history)) _ ran in
+      let so = layouts_match before rest earlier in
+      unmoved so (following_runs before now _ last) refl so.match
+  layouts_match now (both {history} (host_wait _ _) rest) ran =
+      let (before, earlier, last) = ran_before (runs_all (subresource at) (alone at history)) _ ran in
+      let so = layouts_match before rest earlier in
+      unmoved so (following_runs before now _ last) refl so.match
+
+  pub apart : {history : model.History} {told : History} → Mirrors at history told → BarriersApart at told
+  apart start = tt
+  apart (silent _ rest) = apart rest
+  apart (idle (untouched _ _) rest) = apart rest
+  apart (idle (unmet _ _ none) rest) = (inl none, apart rest)
+  apart (both (access _) rest) = apart rest
+  apart (both (barrier _ _ _ among) rest) =
+      (inr (among.before, among.it, among.after, among.all_are, among.none_before, among.none_after), apart rest)
+  apart (both (submit _) rest) = apart rest
+  apart (both (signal _ _ _) rest) = apart rest
+  apart (both (wait _ _ _ _ _) rest) = apart rest
+  apart (both (host_wait _ _) rest) = apart rest

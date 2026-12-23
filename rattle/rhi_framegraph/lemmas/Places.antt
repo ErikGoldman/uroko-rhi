@@ -1,0 +1,131 @@
+-- Where the plan has each pass, and what the planner checked of it.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, Some, [], inl, inr, length, refl, true, ℕ, ◌+◌, ◌++◌, ◌≡◌, ◌∷◌
+from Rattle.rhi.types use
+    backend-QueueKind as QueueKind, backend-Wait as Wait, command-Barrier as Barrier, command-Use as Use
+from Rattle.rhi_framegraph.specs.Lemmas.Leading use all_append
+from Rattle.rhi_framegraph.specs.Lemmas.Recording use split_at
+from Rattle.rhi_framegraph.specs.Parts use is_supported
+from Rattle.rhi_framegraph.specs.Planning use Joins, Planned, Table, Uses, joins, nothing, starts
+use Rattle.rhi_framegraph.specs.Planning as planning
+from Rattle.rhi_framegraph.specs.Recording use All
+from Rattle.rhi_framegraph.types use
+    part-Place as Place, planner-Batch as Batch, planner-Pass as Pass, planner-PlannedPass as PlannedPass,
+    planner-Signalled as Signalled
+from native.List use get_elem?
+from std.Path use subst, sym
+
+-- ---- What a queue has to support
+
+-- The planner takes no use that its queue doesn't have.
+abbrev pub AllSupported : QueueKind → List Use → Type 0
+AllSupported on uses = (index : ℕ) (used : Use) → get_elem? uses index ≡ Some used
+    → (image mapped : Bool) × (is_supported on image mapped used.access ≡ true)
+
+only_one : {A : Type 0} (it : A) (index : ℕ) {other : A} → get_elem? [ it ] index ≡ Some other
+    → (index ≡ 0) × (it ≡ other)
+only_one _ zero is = (refl, grind only is)
+only_one _ (suc _) never = absurd (grind only never)
+
+uses_supported : {place : Place} {before : Table} {waits : List Wait} {after : Table} {waits' : List Wait}
+    {uses : List Use} {barriers : List Barrier}
+    → Uses place before waits uses after waits' barriers → AllSupported place.queue uses
+uses_supported planning.none _ _ never = absurd (grind only never)
+uses_supported {place} (planning.another {done} used step place_is access_is _ earlier it) index other is =
+    elim (split_at done [ used ] index other is) [
+      | inl (_, there) ↦ uses_supported earlier index other there
+      | inr (own, _, there) ↦
+          let used_is = (only_one used own there).1 in
+          (it.tracked.is_image, it.tracked.host_visible,
+            subst (λ (u : Use).
+                is_supported place.queue it.tracked.is_image it.tracked.host_visible u.access ≡ true) used_is
+              (subst (λ a. is_supported place.queue it.tracked.is_image it.tracked.host_visible a ≡ true) access_is
+                (subst (λ (p : Place).
+                    is_supported p.queue it.tracked.is_image it.tracked.host_visible step.access ≡ true)
+                  place_is it.use_.supported)))
+    ]
+
+joins_supported : {pass : Pass} {index : ℕ} {before after : Table} {batch batch' : Batch}
+    → Joins pass index before batch after batch' → AllSupported pass.queue pass.uses
+joins_supported {pass} join = subst (λ on. AllSupported on pass.uses) join.same_queue_ (uses_supported join.uses)
+
+pushed_supported : (done : List Pass) (last : Pass)
+    → ((index : ℕ) (pass : Pass) → get_elem? done index ≡ Some pass → AllSupported pass.queue pass.uses)
+    → AllSupported last.queue last.uses → (index : ℕ) (pass : Pass) → get_elem? (done ++ [ last ]) index ≡ Some pass
+    → AllSupported pass.queue pass.uses
+pushed_supported done last before it index pass is = elim (split_at done [ last ] index pass is) [
+  | inl (_, there) ↦ before index pass there
+  | inr (own, _, there) ↦ subst (λ (p : Pass). AllSupported p.queue p.uses) (only_one last own there).1 it
+]
+
+pub all_supported : {table : Table} {first : Signalled} {after : Table} {signalled : Signalled} {passes : List Pass}
+    {batches : List Batch}
+    → Planned table first passes after signalled batches
+    → (index : ℕ) (pass : Pass) → get_elem? passes index ≡ Some pass → AllSupported pass.queue pass.uses
+all_supported nothing = λ _ _ never. absurd (grind only never)
+all_supported (joins {done} pass planned it) = pushed_supported done pass (all_supported planned) (joins_supported it)
+all_supported (starts {done} pass planned _ _ _ it) =
+    pushed_supported done pass (all_supported planned) (joins_supported it)
+
+-- ---- Where it is
+
+pub record IsPlaced (passes : List Pass) (on : QueueKind) (planned : PlannedPass) : Type 0 where
+  pub pass : Pass
+  pub found : get_elem? passes planned.pass ≡ Some pass
+  pub queue_is : pass.queue ≡ on
+
+still_there : {A : Type 0} (some others : List A) (index : ℕ) {it : A} → get_elem? some index ≡ Some it
+    → get_elem? (some ++ others) index ≡ Some it
+still_there [] _ _ never = absurd (grind only never)
+still_there (_ ∷ _) _ zero is = is
+still_there (_ ∷ rest) others (suc index) is = still_there rest others index is
+
+at_the_end : {A : Type 0} (some : List A) (last : A) → get_elem? (some ++ [ last ]) (length some) ≡ Some last
+at_the_end [] _ = refl
+at_the_end (_ ∷ rest) last = at_the_end rest last
+
+abbrev pub AllPlaced : List Pass → List Batch → Type 0
+AllPlaced passes = All λ batch. All (IsPlaced passes batch.queue) batch.passes
+
+more_passes : (done : List Pass) (last : Pass) (on : QueueKind) (passes : List PlannedPass)
+    → All (IsPlaced done on) passes
+    → All (IsPlaced (done ++ [ last ]) on) passes
+more_passes _ _ _ [] _ = tt
+more_passes done last on (planned ∷ rest) (first, others) = (record {
+    pass = first.pass;
+    found = still_there done [ last ] planned.pass first.found;
+    queue_is = first.queue_is;
+  }, more_passes done last on rest others)
+
+more_batches : (done : List Pass) (last : Pass) (batches : List Batch) → AllPlaced done batches
+    → AllPlaced (done ++ [ last ]) batches
+more_batches _ _ [] _ = tt
+more_batches done last (batch ∷ rest) (first, others) =
+    (more_passes done last batch.queue batch.passes first, more_batches done last rest others)
+
+all_split : {A : Type 0} {P : A → Type 0} (one : List A) {other : List A} → All P (one ++ other)
+    → All P one × All P other
+all_split [] all = (tt, all)
+all_split (_ ∷ rest) (first, all) = let (one, other) = all_split rest all in ((first, one), other)
+
+joined_placed : (done : List Pass) (pass : Pass) {before after : Table} {batch batch' : Batch}
+    → All (IsPlaced done batch.queue) batch.passes → Joins pass (length done) before batch after batch'
+    → All (IsPlaced (done ++ [ pass ]) batch'.queue) batch'.passes
+joined_placed done pass {batch = batch} {batch'} placed join =
+    subst (λ q. All (IsPlaced (done ++ [ pass ]) q) batch'.passes) (sym join.queue_kept)
+      (subst (All (IsPlaced (done ++ [ pass ]) batch.queue)) (sym join.passes_are)
+        (all_append (IsPlaced (done ++ [ pass ]) batch.queue) batch.passes _
+            (more_passes done pass batch.queue batch.passes placed)
+          (record { pass = pass; found = at_the_end done pass; queue_is = sym join.same_queue_ }, tt)))
+
+pub all_placed : {table : Table} {first : Signalled} {after : Table} {signalled : Signalled} {passes : List Pass}
+    {batches : List Batch}
+    → Planned table first passes after signalled batches → AllPlaced passes batches
+all_placed nothing = tt
+all_placed (joins {done} {batches = batches} pass planned join) =
+    let (before, (last, _)) = all_split batches (all_placed planned) in
+    all_append _ batches _ (more_batches done pass batches before) (joined_placed done pass last join, tt)
+all_placed (starts {done} {batches = batches} {batch = batch} pass planned _ new _ join) =
+    all_append _ batches _ (more_batches done pass batches (all_placed planned))
+      (joined_placed done pass (subst (All (IsPlaced done batch.queue)) (sym new.passes_are) tt) join, tt)

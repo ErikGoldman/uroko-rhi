@@ -4,7 +4,7 @@
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, length, max, not, refl, true, ℕ, ⊤, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌, ◌||◌
+    Bool, Some, [], false, inl, inr, leb, length, max, not, refl, true, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌
 from Rattle.rhi.types use AsyncCompute, Graphics, Transfer, Undefined, backend-QueueKind as QueueKind
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, same_or_not
 from Rattle.rhi_framegraph.specs.Lemmas.Frames use Counted, plan_is_safe
@@ -13,20 +13,19 @@ from Rattle.rhi_framegraph.specs.Lemmas.Passes use Tracks
 from Rattle.rhi_framegraph.specs.Lemmas.Quiet use access_elsewhere, host_wait_quiet
 from Rattle.rhi_framegraph.specs.Lemmas.Steps use Between, Shared, hosted_, placed, presented, stays, untouched
 from Rattle.rhi_framegraph.specs.Lemmas.Windows use part_at, part_in
-from Rattle.rhi_framegraph.specs.Lives use IsNew, Lives, Touches, is_odd
+from Rattle.rhi_framegraph.specs.Lives use Lives, is_odd
 from Rattle.rhi_framegraph.specs.Parts use
-    can_host, is_done, is_host_read, is_hosts, is_present, new_part, same_queue, timeline_of, value_on
-from Rattle.rhi_framegraph.specs.Planning use
-    HostStep, HostUse, IsBehind, Table, latest, padding, planner_waited, tracking
+    can_host, is_done, is_hosts, is_present, new_part, same_queue, timeline_of, value_on
+from Rattle.rhi_framegraph.specs.Planning use IsBehind, latest, padding, tracking
 from Rattle.rhi_framegraph.specs.Resources use new_parts, new_row
-from Rattle.rhi_framegraph.specs.Streams use batches_of, onto, use_of
+from Rattle.rhi_framegraph.specs.Streams use batches_of, onto
 from Rattle.rhi_framegraph.types use
-    Read, Write, part-Part as Part, part-Place as Place, planner-Planner as Planner, planner-Signalled as Signalled,
+    Read, Write, part-Part as Part, planner-Planner as Planner, planner-Signalled as Signalled,
     tracked-HostAccess as HostAccess, tracked-Tracked as Tracked
-from Rattle.rhi_model.specs.Lemmas.Masks use both, either
+from Rattle.rhi_model.specs.Lemmas.Masks use both
 use Rattle.rhi_model.specs.Lemmas.Safety as rules
 from Rattle.rhi_model.specs.Ordering use HazardFree, History, runs_all
-from Rattle.rhi_model.specs.Planning use IsPartOf, Phase, Safe, handed, host_use, hosted, lent, offered
+from Rattle.rhi_model.specs.Planning use IsPartOf, Phase, Safe, host_use, hosted
 from Rattle.rhi_model.specs.State use HOST_STAGE, READ_ACCESS, covers, meets, writes
 use Rattle.rhi_model.types as model
 from Rattle.rhi_semantics.specs use queue
@@ -92,18 +91,21 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
       go mapped refl (same_queue place.queue on) refl (leb place.value (value_on until on)) refl (can_host part) refl
     where
       still : ((mapped ≡ true) → can_host part ≡ true → value_on (latest waited until) place.queue < place.value)
-          → Between at image mapped (latest waited until) part (model.HostWait (timeline_of on) (value_on until on) ∷ history)
+          → Between at image mapped (latest waited until) part
+              (model.HostWait (timeline_of on) (value_on until on) ∷ history)
       still ahead = placed place is filled some kept
         (Safe.elsewhere _ (host_wait_quiet at (timeline_of on) (value_on until on)) safe) λ mapped_. record {
           is_buffer = (shared mapped_).is_buffer;
-          lent_ = λ only. Safe.elsewhere _ (host_wait_quiet at (timeline_of on) (value_on until on)) ((shared mapped_).lent_ only);
+          lent_ = λ only. Safe.elsewhere _ (host_wait_quiet at (timeline_of on) (value_on until on))
+              ((shared mapped_).lent_ only);
           offered_ = λ handing. Safe.elsewhere _ (host_wait_quiet at (timeline_of on) (value_on until on))
             ((shared mapped_).offered_ handing);
           is_ahead = ahead mapped_;
         }
       go : (is_mapped : Bool) → mapped ≡ is_mapped → (same : Bool) → same_queue place.queue on ≡ same
           → (done : Bool) → leb place.value (value_on until on) ≡ done → (can : Bool) → can_host part ≡ can
-          → Between at image mapped (latest waited until) part (model.HostWait (timeline_of on) (value_on until on) ∷ history)
+          → Between at image mapped (latest waited until) part
+              (model.HostWait (timeline_of on) (value_on until on) ∷ history)
       go false unmapped _ _ _ _ _ _ = still λ mapped_. absurd (grind only (mapped_, unmapped))
       go true _ false other _ _ _ _ = still λ mapped_ can.
         let nothing : value_on until place.queue ≡ 0 =
@@ -197,7 +199,7 @@ pub record Known (at : model.stream-Subresource) (planner : Planner) (history : 
   pub counted : Counted planner.signalled history
   pub behind : (on : QueueKind) → value_on planner.waited on ≤ value_on planner.signalled on
 
-known : {at : model.stream-Subresource} {planner : Planner} {history : History} → Lives at planner history
+pub known : {at : model.stream-Subresource} {planner : Planner} {history : History} → Lives at planner history
     → Known at planner history
 known {at} (Lives.begins {before = before} tracked new behind) = record {
   mapped = tracked.host_visible;
@@ -223,7 +225,8 @@ known {at} (Lives.begins {before = before} tracked new behind) = record {
       Safe.begins (queue on) purpose (not_host on) no_layout
     go true mapped_ =
       let is_buffer = sym new.image_is ∙ new.only_buffers mapped_ in
-      hosted_ is_buffer (λ never. absurd (grind only never)) (λ none. absurd (omega only none)) (Safe.starts_hosted is_buffer)
+      hosted_ is_buffer (λ never. absurd (grind only never)) (λ none. absurd (omega only none))
+          (Safe.starts_hosted is_buffer)
 known {at} {planner} {history} (Lives.others keeps signalled_ waited_ lives) =
     let so = known lives in
     record {
@@ -251,7 +254,8 @@ known {at} {planner} (Lives.plans {history = history} {plan = plan} made (planne
       buffer = so.buffer;
       part = part;
       tracks = tracks;
-      between = subst (λ w. Between at (is_odd at.resource) so.mapped w part (onto (batches_of made plan.batches) history))
+      between = subst (λ w. Between at (is_odd at.resource) so.mapped w part
+          (onto (batches_of made plan.batches) history))
         (sym waited_) between;
       counted = counted;
       behind = subst (λ w. (on : QueueKind) → value_on w on ≤ value_on planner.signalled on) (sym waited_) behind;
@@ -301,7 +305,8 @@ known {at} {planner} (Lives.touches {before = before} {history = history} slot k
             (sym waited_) (other_buffer at (is_odd at.resource) so.mapped access
               (touching.elsewhere (λ same. absurd (other (sym same)))) so.between);
           counted = subst (λ s. Counted s (model.Access access ∷ history)) (sym signalled_) so.counted;
-          behind = subst (λ p. (on : QueueKind) → value_on p.waited on ≤ value_on p.signalled on) (sym step.after_is) so.behind;
+          behind = subst (λ p. (on : QueueKind) → value_on p.waited on ≤ value_on p.signalled on)
+              (sym step.after_is) so.behind;
         }
       | inl same ↦
           let it : step.tracked ≡ so.tracks.tracked =
@@ -319,7 +324,8 @@ known {at} {planner} (Lives.touches {before = before} {history = history} slot k
               tracked = step.next;
               found = ap (λ p. get_elem? p.resources at.resource) step.after_is
                 ∙ ap (get_elem? (set before.resources (slot * 2) (Some step.next))) same
-                ∙ at_set_same before.resources (slot * 2) (Some step.next) (at_bound before.resources (slot * 2) step.found);
+                ∙ at_set_same before.resources (slot * 2) (Some step.next)
+                    (at_bound before.resources (slot * 2) step.found);
               is_part = ap (λ t. part_at t.layers at.layer at.mip) use_.after_is ∙ filled_there
                 ∙ ap (λ p. Some (record p { is_filled = true })) part_is;
               image_is = ap (λ t. t.is_image) use_.after_is ∙ ap (λ t. t.is_image) it ∙ so.tracks.image_is;
@@ -339,23 +345,29 @@ known {at} {planner} (Lives.touches {before = before} {history = history} slot k
     ]
 
 -- What the planner accepts is safe, by the model's rules.
-some_phase : {at : model.stream-Subresource} {image mapped : Bool} {waited : Signalled} {part : Part} {history : History}
+some_phase : {at : model.stream-Subresource} {image mapped : Bool} {waited : Signalled} {part : Part}
+    {history : History}
     → Between at image mapped waited part history → (phase : Phase) × Safe at image phase history
-some_phase (untouched _ _ _ _ safe) = (_, safe Graphics (record { stages = 0; access = 0; layout = model.Undefined }) refl)
+some_phase (untouched _ _ _ _ safe) =
+    (_, safe Graphics (record { stages = 0; access = 0; layout = model.Undefined }) refl)
 some_phase (presented _ phase safe) = (phase, safe)
 some_phase (placed _ _ _ _ _ safe _) = (_, safe)
 some_phase (hosted_ _ _ _ safe) = (_, safe)
+
+pub lives_safely : {at : model.stream-Subresource} {planner : Planner} {history : History} → Lives at planner history
+    → (phase : Phase) × Safe at (is_odd at.resource) phase history
+lives_safely lives = some_phase (known lives).between
 
 -- B1: no two events there conflict without a dependency between them.
 pub never_a_hazard : {at : model.stream-Subresource} {planner : Planner} {history : History} → Lives at planner history
     → HazardFree at history
 never_a_hazard {at} {history = history} lives =
-    let (phase, safe) = some_phase (known lives).between in
+    let (phase, safe) = lives_safely lives in
     rules.safe_is_hazard_free at (is_odd at.resource) phase history safe
 
 -- B2: the model's checker accepts the history, which it does only if every access finds its layout and contents.
 pub always_accepted : {at : model.stream-Subresource} {planner : Planner} {history : History} → Lives at planner history
     → (state : model.subresource-State) × (runs_all at history ≡ Some state)
 always_accepted {at} {history = history} lives =
-    let (phase, safe) = some_phase (known lives).between in
+    let (phase, safe) = lives_safely lives in
     rules.safe_is_accepted at (is_odd at.resource) phase history safe

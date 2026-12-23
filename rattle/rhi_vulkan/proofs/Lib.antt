@@ -1,9 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-pub mod Lowering
 pub mod Commands
-pub mod Written
 pub mod Tables
 from RattleGenerated.Prelude use [], refl, ◌∷◌
 from Rattle.core.specs.Lemmas.Auto use auto
@@ -22,10 +20,11 @@ from Rattle.rhi_vulkan.crate.needs use
     list-impl-CommandList-for-VulkanList-dispatch_indirect-returns-goal,
     list-impl-CommandList-for-VulkanList-copy_buffer_to_texture-returns-goal,
     list-impl-CommandList-for-VulkanList-copy_texture_to_buffer-returns-goal
-from Rattle.rhi_vulkan.crate.proofs.Commands use called, read_back, untouched, worked
+from Rattle.rhi_vulkan.crate.proofs.Commands use called, untouched, worked
+from Rattle.rhi_vulkan.specs.Lemmas.Written use read_back
 from Rattle.rhi_vulkan.specs.Commands use
-    BindIndexBuffer, CopyBuffer, CopyBufferToImage, CopyImageToBuffer, Draw, DrawIndexed, Grew, PipelineBarrier, barriers, buffer_copy,
-    buffer_told, image_told, readback, upload
+    BindIndexBuffer, CopyBuffer, CopyBufferToImage, CopyImageToBuffer, Draw, DrawIndexed, Grew, PipelineBarrier,
+    barriers, buffer_copy, buffer_told, image_told, readback, upload
 from Rattle.rhi_vulkan.types use commands-BufferCopy as BufferCopy
 from std.List use append-nil, append_assoc, map, map-append
 from std.Path use ap, ◌∙◌
@@ -71,7 +70,8 @@ pub list-impl-CommandList-for-VulkanList-copy_buffer_to_texture-returns {𝓁}
 list-impl-CommandList-for-VulkanList-copy_buffer_to_texture-returns known =
     let made = known.image_copy.result in
     let copy = known.image_copy.ensures.value in
-    let grew : Grew known.args.self.old.commands [ CopyBufferToImage known.image_copy.result ] known.args.self.new.commands =
+    let grew : Grew known.args.self.old.commands [ CopyBufferToImage known.image_copy.result ]
+        known.args.self.new.commands =
       grind only (known.copy_buffer_to_image.ensures.value, known.end-self) in
     record {
       touches = record {
@@ -87,7 +87,8 @@ pub list-impl-CommandList-for-VulkanList-copy_texture_to_buffer-returns {𝓁}
 list-impl-CommandList-for-VulkanList-copy_texture_to_buffer-returns known =
     let made = known.image_copy.result in
     let copy = known.image_copy.ensures.value in
-    let grew : Grew known.args.self.old.commands [ CopyImageToBuffer known.image_copy.result ] known.args.self.new.commands =
+    let grew : Grew known.args.self.old.commands [ CopyImageToBuffer known.image_copy.result ]
+        known.args.self.new.commands =
       grind only (known.copy_image_to_buffer.ensures.value, known.end-self) in
     record {
       touches = record {
@@ -112,14 +113,16 @@ pub list-impl-CommandList-for-VulkanList-set_graphics_pipeline-returns {𝓁}
 list-impl-CommandList-for-VulkanList-set_graphics_pipeline-returns known =
     called known.args.self.old known.args.self.new (rhi.SetGraphicsPipeline known.args.pipeline.key)
       known.bind_pipeline.ensures.value
-      (ap (λ l. l.commands) known.end-self) tt (known.deref-get.result.now, ap (λ it. it.slot) known.deref-get.ensures.value ∙ known.get.ensures.value, refl)
+      (ap (λ l. l.commands) known.end-self) tt (known.deref-get.result.now,
+          ap (λ it. it.slot) known.deref-get.ensures.value ∙ known.get.ensures.value, refl)
 
 pub list-impl-CommandList-for-VulkanList-set_compute_pipeline-returns {𝓁}
     : list-impl-CommandList-for-VulkanList-set_compute_pipeline-returns-goal {𝓁}
 list-impl-CommandList-for-VulkanList-set_compute_pipeline-returns known =
     called known.args.self.old known.args.self.new (rhi.SetComputePipeline known.args.pipeline.key)
       known.bind_pipeline.ensures.value
-      (ap (λ l. l.commands) known.end-self) tt (known.deref-get.result.now, ap (λ it. it.slot) known.deref-get.ensures.value ∙ known.get.ensures.value, refl)
+      (ap (λ l. l.commands) known.end-self) tt (known.deref-get.result.now,
+          ap (λ it. it.slot) known.deref-get.ensures.value ∙ known.get.ensures.value, refl)
 
 pub list-impl-CommandList-for-VulkanList-set_index_buffer-returns {𝓁}
     : list-impl-CommandList-for-VulkanList-set_index_buffer-returns-goal {𝓁}
@@ -134,26 +137,32 @@ pub list-impl-CommandList-for-VulkanList-draw-returns {𝓁}
     : list-impl-CommandList-for-VulkanList-draw-returns-goal {𝓁}
 list-impl-CommandList-for-VulkanList-draw-returns known =
     called known.args.self.old known.args.self.new
-      {command = Draw known.args.vertices.start known.length_of.result known.args.instances.start known.length_of-2.result}
+      {command = Draw known.args.vertices.start known.length_of.result known.args.instances.start
+          known.length_of-2.result}
       (rhi.Draw known.args.vertices known.args.instances)
       known.draw.ensures.value
-      (ap (λ l. l.commands) known.end-self) tt (grind only (known.length_of.ensures.value, known.length_of-2.ensures.value))
+      (ap (λ l. l.commands) known.end-self) tt (grind only
+          (known.length_of.ensures.value, known.length_of-2.ensures.value))
 
 pub list-impl-CommandList-for-VulkanList-draw_indexed-returns {𝓁}
     : list-impl-CommandList-for-VulkanList-draw_indexed-returns-goal {𝓁}
 list-impl-CommandList-for-VulkanList-draw_indexed-returns known =
     called known.args.self.old known.args.self.new
-      {command = DrawIndexed known.args.indices.start known.length_of.result known.args.base known.args.instances.start known.length_of-2.result}
+      {command = DrawIndexed known.args.indices.start known.length_of.result known.args.base known.args.instances.start
+          known.length_of-2.result}
       (rhi.DrawIndexed known.args.indices known.args.base known.args.instances)
       known.draw_indexed.ensures.value
-      (ap (λ l. l.commands) known.end-self) tt (grind only (known.length_of.ensures.value, known.length_of-2.ensures.value))
+      (ap (λ l. l.commands) known.end-self) tt (grind only
+          (known.length_of.ensures.value, known.length_of-2.ensures.value))
 
 pub list-impl-CommandList-for-VulkanList-draw_indexed_indirect_count-returns {𝓁}
     : list-impl-CommandList-for-VulkanList-draw_indexed_indirect_count-returns-goal {𝓁}
 list-impl-CommandList-for-VulkanList-draw_indexed_indirect_count-returns known =
-    called known.args.self.old known.args.self.new (rhi.DrawIndexedIndirectCount known.args.args known.args.count known.args.max)
+    called known.args.self.old known.args.self.new
+        (rhi.DrawIndexedIndirectCount known.args.args known.args.count known.args.max)
       known.draw_indexed_indirect_count.ensures.value
-      (ap (λ l. l.commands) known.end-self) tt (known.buffer.result, known.buffer-2.result, known.buffer.ensures.value, known.buffer-2.ensures.value, refl)
+      (ap (λ l. l.commands) known.end-self) tt (known.buffer.result, known.buffer-2.result, known.buffer.ensures.value,
+          known.buffer-2.ensures.value, refl)
 
 pub list-impl-CommandList-for-VulkanList-dispatch-returns {𝓁}
     : list-impl-CommandList-for-VulkanList-dispatch-returns-goal {𝓁}

@@ -2,14 +2,15 @@
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], bit_and, cond, eqb, false, inl, inr, leb, not, refl, true, ℕ, ⊤, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, refl, true, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌,
+    ◌∷◌, ◌⊎◌
 from Rattle.rhi.types use
     backend-QueueKind as QueueKind, command-Access as Access, command-Barrier as Barrier,
     resource-ResourceRange as ResourceRange
 use Rattle.rhi.types as rhi
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
-from Rattle.rhi_framegraph.specs.Lemmas.Quiet use Quiet, barrier_elsewhere, barriers_append, quiet_append
-from Rattle.rhi_framegraph.specs.Lemmas.Steps use Served, Serves, source_use
+from Rattle.rhi_framegraph.specs.Lemmas.Quiet use Quiet, barriers_append, quiet_append
+from Rattle.rhi_framegraph.specs.Lemmas.Steps use Serves, source_use
 from Rattle.rhi_framegraph.specs.Lemmas.Windows use in_window, part_at, row_of
 from Rattle.rhi_framegraph.specs.Parts use source_of
 from Rattle.rhi_framegraph.specs.Resources use
@@ -32,7 +33,8 @@ from std.Path use ap, subst, sym, ◌∙◌
 counted_within : (first count index : ℕ) → state.within first count index ≡ within first (first + count) index
 counted_within first count index = grind
 
-pub window_covers : (resource : ResourceRange) (window : Window) (at : model.stream-Subresource) → IsWindow resource window
+pub window_covers : (resource : ResourceRange) (window : Window) (at : model.stream-Subresource)
+    → IsWindow resource window
     → (range resource).resource ≡ at.resource → covers (range resource) at ≡ in_window window at.layer at.mip
 window_covers resource window at is same =
     grind only (same, is.first_mip, is.end_mip, is.first_layer, is.end_layer,
@@ -114,7 +116,8 @@ meant on _ resource source after is = meant_if source.is_waited_for on resource 
     ∙ ap (λ i. barrier_between i (queue on) (range resource) (source_use source) (use_of after)) is
 
 mod _ (at : model.stream-Subresource) (image mapped : Bool) where
-  pub serves_after : (on : QueueKind) (source : Option Source) (after : Access) (front commands : List model.stream-Command)
+  pub serves_after : (on : QueueKind) (source : Option Source) (after : Access)
+      (front commands : List model.stream-Command)
       → Quiet at front → Serves at image mapped on source after commands
       → Serves at image mapped on source after (front ++ commands)
   serves_after _ None _ front commands quiet more = quiet_append at front commands quiet more
@@ -128,7 +131,8 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
     rest_quiet = served.rest_quiet;
   }
 
-  pub serves_before : (on : QueueKind) (source : Option Source) (after : Access) (commands back : List model.stream-Command)
+  pub serves_before : (on : QueueKind) (source : Option Source) (after : Access)
+      (commands back : List model.stream-Command)
       → Quiet at back → Serves at image mapped on source after commands
       → Serves at image mapped on source after (commands ++ back)
   serves_before _ None _ commands back quiet more = quiet_append at commands back more quiet
@@ -142,7 +146,8 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
     rest_quiet = quiet_append at served.rest back served.rest_quiet quiet;
   }
 
-  one_serves : (on : QueueKind) (resource : ResourceRange) (source : Source) (after : Access) → is_image resource ≡ image
+  one_serves : (on : QueueKind) (resource : ResourceRange) (source : Source) (after : Access)
+      → is_image resource ≡ image
       → covers (range resource) at ≡ true
       → Serves at image mapped on (Some source) after (barriers_of on [ barrier_after resource source after ])
   one_serves on resource source after image_is inside = record {
@@ -165,11 +170,12 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
       → covers (range resource) at ≡ false → Quiet at (barriers_of on (barrier_if resource source after))
   if_quiet _ _ None _ _ = tt
   if_quiet on resource (Some source) after outside =
-      (barrier_elsewhere at (barrier (queue on) (barrier_after resource source after)) outside, tt)
+      (outside, tt)
 
   -- ---- A row, and rows
 
-  mod _ (on : QueueKind) (resource : ResourceRange) (window : Window) (step : Step) (is : IsWindow resource window) where
+  mod _ (on : QueueKind) (resource : ResourceRange) (window : Window) (step : Step)
+      (is : IsWindow resource window) where
     abbrev here_of : (layer mip : ℕ) → Part → List Barrier
     here_of layer mip part = cond (within window.first_mip window.end_mip mip)
         (barrier_if (part_of resource layer mip) (source_of part step) step.after) []
@@ -188,7 +194,8 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
         → (layer ≢ at.layer) ⊎ (at.mip < i) → Quiet at (barriers_of on (row_barriers resource window step layer i row))
     row_quiet _ _ [] _ _ = tt
     row_quiet layer i (part ∷ rest) in_layers other =
-        subst (Quiet at) (sym (barriers_append on (here_of layer i part) (row_barriers resource window step layer (i + 1) rest)))
+        subst (Quiet at)
+            (sym (barriers_append on (here_of layer i part) (row_barriers resource window step layer (i + 1) rest)))
           (quiet_append at (barriers_of on (here_of layer i part)) _
             (cell_quiet layer i part in_layers (elim other [
               | inl layer_ ↦ inl layer_
@@ -209,9 +216,12 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
         let (in_layers, in_mips) = both {a = within window.first_layer window.end_layer at.layer} inside in
         let it : first ≡ part = grind only found in
         let i_is : i ≡ at.mip = omega only counted in
-        let here : Serves at image mapped on (source_of part step) step.after (barriers_of on (here_of at.layer i first)) =
-          subst (λ p. Serves at image mapped on (source_of part step) step.after (barriers_of on (here_of at.layer i p))) (sym it)
-            (subst (λ n. Serves at image mapped on (source_of part step) step.after (barriers_of on (here_of at.layer n part)))
+        let here : Serves at image mapped on (source_of part step) step.after
+            (barriers_of on (here_of at.layer i first)) =
+          subst (λ p. Serves at image mapped on (source_of part step) step.after
+              (barriers_of on (here_of at.layer i p))) (sym it)
+            (subst (λ n. Serves at image mapped on (source_of part step) step.after
+                (barriers_of on (here_of at.layer n part)))
               (sym i_is)
               (subst (λ b. Serves at image mapped on (source_of part step) step.after (barriers_of on
                   (cond b (barrier_if (part_of resource at.layer at.mip) (source_of part step) step.after) [])))
@@ -219,16 +229,20 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
                 (if_serves on (part_of resource at.layer at.mip) (source_of part step) step.after
                   (same_kind resource at.layer at.mip ∙ image_is) (part_here resource window at is same inside)))) in
         subst (Serves at image mapped on (source_of part step) step.after)
-          (sym (barriers_append on (here_of at.layer i first) (row_barriers resource window step at.layer (i + 1) rest)))
+          (sym (barriers_append on (here_of at.layer i first)
+              (row_barriers resource window step at.layer (i + 1) rest)))
           (serves_before on (source_of part step) step.after (barriers_of on (here_of at.layer i first)) _
-            (row_quiet at.layer (i + 1) rest in_layers (inr (let next : at.mip < i + 1 = omega only counted in next))) here)
+            (row_quiet at.layer (i + 1) rest in_layers
+                (inr (let next : at.mip < i + 1 = omega only counted in next))) here)
     row_serves i (first ∷ rest) (suc j) {part} found counted image_is same inside =
         let (in_layers, _) = both {a = within window.first_layer window.end_layer at.layer} inside in
         subst (Serves at image mapped on (source_of part step) step.after)
-          (sym (barriers_append on (here_of at.layer i first) (row_barriers resource window step at.layer (i + 1) rest)))
+          (sym (barriers_append on (here_of at.layer i first)
+              (row_barriers resource window step at.layer (i + 1) rest)))
           (serves_after on (source_of part step) step.after (barriers_of on (here_of at.layer i first)) _
             (cell_quiet at.layer i first in_layers (inr (λ same_. absurd (omega only (counted, same_)))))
-            (row_serves (i + 1) rest j found (let next : i + 1 + j ≡ at.mip = omega only counted in next) image_is same inside))
+            (row_serves (i + 1) rest j found (let next : i + 1 + j ≡ at.mip =
+                omega only counted in next) image_is same inside))
 
     abbrev rows_here : (layer : ℕ) → List Part → List Barrier
     rows_here layer row =
@@ -264,8 +278,10 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
         let i_is : i ≡ at.layer = omega only counted in
         let zero_ : 0 + at.mip ≡ at.mip = omega in
         let here : Serves at image mapped on (source_of part step) step.after (barriers_of on (rows_here i first)) =
-          subst (λ r. Serves at image mapped on (source_of part step) step.after (barriers_of on (rows_here i r))) (sym it)
-            (subst (λ n. Serves at image mapped on (source_of part step) step.after (barriers_of on (rows_here n row))) (sym i_is)
+          subst (λ r. Serves at image mapped on (source_of part step) step.after (barriers_of on (rows_here i r)))
+              (sym it)
+            (subst (λ n. Serves at image mapped on (source_of part step) step.after (barriers_of on (rows_here n row)))
+                (sym i_is)
               (subst (λ b. Serves at image mapped on (source_of part step) step.after (barriers_of on
                   (cond b (row_barriers resource window step at.layer 0 row) []))) (sym in_layers)
                 (row_serves 0 row at.mip at_mip zero_ image_is same inside))) in
@@ -305,7 +321,8 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
         let i_is : i ≡ i + 0 = omega in
         let zero_ : 0 + mip ≡ mip = omega in
         row_has_it source 0 row mip
-          (subst (RowHas window step source 0) it (here (ap (within window.first_layer window.end_layer) i_is ∙ inside)))
+          (subst (RowHas window step source 0) it (here
+              (ap (within window.first_layer window.end_layer) i_is ∙ inside)))
           at_mip (ap (within window.first_mip window.end_mip) zero_ ∙ in_mips)
     layers_have_it source i (_ ∷ rest) (suc j) mip (_, later) found at_mip inside in_mips =
         let next : i + 1 + j ≡ i + suc j = omega in
@@ -322,7 +339,8 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
         let (in_layers, in_mips) = both {a = within window.first_layer window.end_layer at.layer} inside in
         let zero_ : 0 + at.layer ≡ at.layer = omega in
         elim given [
-          | inl each ↦ subst (λ l. Serves at image mapped on (source_of part step) step.after (barriers_of on l)) (sym each)
+          | inl each ↦ subst (λ l. Serves at image mapped on (source_of part step) step.after (barriers_of on l))
+              (sym each)
               (layers_serve 0 layers at.layer found at_mip zero_ image_is same inside)
           | inr (source, have, one) ↦
               let source_is = layers_have_it source 0 layers at.layer at.mip have found at_mip
@@ -330,7 +348,8 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
               subst (λ l. Serves at image mapped on (source_of part step) step.after (barriers_of on l)) (sym one)
                 (subst (λ s. Serves at image mapped on s step.after
                     (barriers_of on [ barrier_after resource source step.after ])) (sym source_is)
-                  (one_serves on resource source step.after image_is (window_covers resource window at is same ∙ inside)))
+                  (one_serves on resource source step.after image_is
+                      (window_covers resource window at is same ∙ inside)))
         ]
 
     -- A barrier over other parts, or another resource, does nothing here.
@@ -339,7 +358,8 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) where
         → Quiet at (barriers_of on (row_barriers resource window step layer i row))
     outside_row _ _ [] _ _ = tt
     outside_row layer i (part ∷ rest) outside in_layers =
-        subst (Quiet at) (sym (barriers_append on (here_of layer i part) (row_barriers resource window step layer (i + 1) rest)))
+        subst (Quiet at)
+            (sym (barriers_append on (here_of layer i part) (row_barriers resource window step layer (i + 1) rest)))
           (quiet_append at (barriers_of on (here_of layer i part)) _
             (go (within window.first_mip window.end_mip i) refl) (outside_row layer (i + 1) rest outside in_layers))
       where
