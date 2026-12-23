@@ -5,7 +5,7 @@ use std::vec::Vec;
 use rhi::backend::{Backend, Device, NativeWindow, QueueKind, SurfaceError, WindowSystem, OpenOptions};
 use rhi::command::{Access, CommandList, LoadOp, Use};
 use rhi::resource::{Buffer, BufferDesc, BufferRange, Handle, ResourceRange, Texture, TextureRange};
-use rhi_framegraph::{Alive, FrameError, Frames, Gpu, HostError, Object, Pass, PlanError, Recorder, UploadError, UsedPipelines};
+use rhi_framegraph::{Alive, FrameError, Frames, Gpu, HostError, Object, Pass, PassList, PlanError, Recorder, UploadError, UsedPipelines};
 use rhi_null::{Null, NullDevice, NullList};
 
 const DESC: BufferDesc = BufferDesc { size: 64, host_visible: false };
@@ -17,7 +17,7 @@ struct Copies {
 }
 
 impl Recorder<NullList> for Copies {
-    fn record(&mut self, _pass: usize, list: &mut NullList) {
+    fn record(&mut self, _pass: usize, list: &mut PassList<NullList>) {
         let whole = |buffer: Handle<Buffer>| BufferRange { buffer, offset: 0, size: 64 };
         list.copy_buffer(whole(self.from), whole(self.to));
     }
@@ -133,11 +133,11 @@ struct Draws {
 }
 
 impl Recorder<NullList> for Draws {
-    fn record(&mut self, pass: usize, list: &mut NullList) {
+    fn record(&mut self, pass: usize, list: &mut PassList<NullList>) {
         // Presenting takes no command.
         if let Some(used) = self.uses.get(pass) {
             if used.access != Access::Present {
-                list.declare(used);
+                list.declare(&[*used]);
             }
         }
     }

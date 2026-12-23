@@ -1,0 +1,31 @@
+-- What the queues get when lists are submitted, whatever the lists are to their backend.
+
+from RattleGenerated.Prelude use List, [], ◌++◌, ◌≡◌, ◌∷◌
+from Rattle.rhi.specs use Adding, Records, Step
+from Rattle.rhi.types use backend-QueueKind as QueueKind, backend-Signal as Signal, backend-Submission as Submission
+from Rattle.rhi_framegraph.specs.Streams use waits_of
+use Rattle.rhi_model.types as model
+from Rattle.rhi_semantics.specs use events, queue
+
+-- The lists recorded these steps, one list after the other.
+pub data Recorded {L : Type 0} (Fresh : L → Type 0) (Adds : Adding L) : List L → List Step → Type 0 where
+  none : Recorded Fresh Adds [] []
+  another : {lists : List L} {steps own : List Step} (start list : L) → Fresh start → Records Adds start own list
+      → Recorded Fresh Adds lists steps → Recorded Fresh Adds (list ∷ lists) (own ++ steps)
+
+abbrev pub signals_of : QueueKind → List Signal → List model.stream-Command
+signals_of _ [] = []
+signals_of on (first ∷ rest) = model.Signal (queue on) first.timeline first.value ∷ signals_of on rest
+
+abbrev pub submission_of : {L : Type 0} → QueueKind × Submission L → List Step → List model.stream-Command
+submission_of (on, submission) steps = (model.Submit (queue on) ∷ waits_of on submission.waits)
+    ++ (events (queue on) steps ++ signals_of on submission.signals)
+
+-- The commands that the queues get.
+pub data Streamed {L : Type 0} (Fresh : L → Type 0) (Adds : Adding L)
+    : List (QueueKind × Submission L) → List model.stream-Command → Type 0 where
+  nothing : Streamed Fresh Adds [] []
+  more : {submissions : List (QueueKind × Submission L)} {commands : List model.stream-Command} {steps : List Step}
+      (submitted : QueueKind × Submission L) → Streamed Fresh Adds submissions commands
+      → Recorded Fresh Adds submitted.1.lists steps
+      → Streamed Fresh Adds (submissions ++ [ submitted ]) (commands ++ submission_of submitted steps)

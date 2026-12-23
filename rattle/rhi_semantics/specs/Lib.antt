@@ -1,12 +1,13 @@
 -- What each abstract access means, as `src/lib.rt` computes it.
 
-from RattleGenerated.Prelude use Bool, None, Option, Some, bit_and, bit_or, cond, false, true, ℕ, ◌*◌, ◌+◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], bit_and, bit_or, cond, false, true, ℕ, ◌*◌, ◌+◌, ◌∷◌
 from Rattle.rhi.types use
     Clear, CopyDst, CopySrc, DepthRead, DepthWrite, Discard, HostRead, IndexRead, IndirectArgs, Load, Present,
     RenderTarget, ShaderRead, ShaderReadWrite, ShaderWrite, Undefined, command-Access as Access, command-LoadOp as LoadOp,
     AsyncCompute, Copies, Everything, Graphics, Shaders, Transfer, backend-QueueKind as QueueKind,
-    backend-WaitScope as WaitScope, command-Barrier as Barrier, command-Stages as Stages,
+    backend-WaitScope as WaitScope, command-Barrier as Barrier, command-Stages as Stages, command-Use as Use,
     resource-ResourceRange as ResourceRange
+from Rattle.rhi.specs use Step, Synced, Touched
 use Rattle.rhi.types as types
 use Rattle.rhi_model.types as model
 from Rattle.rhi_semantics.types use Meaning
@@ -77,3 +78,22 @@ barrier on it = record {
   transition = cond (is_image it.resource)
     (Some (record { from = (meaning it.before).layout; to = (meaning it.after).layout })) None;
 }
+
+-- ---- What a list records
+
+abbrev pub access_of : model.stream-Queue → Use → model.stream-Access
+access_of on used = record {
+  queue = on;
+  stages = (meaning used.access).stages;
+  access = (meaning used.access).access;
+  range = range used.resource;
+  layout = layout used.resource used.access;
+}
+
+abbrev pub event : model.stream-Queue → Step → model.stream-Command
+event on (Synced it) = model.Barrier (barrier on it)
+event on (Touched used) = model.Access (access_of on used)
+
+abbrev pub events : model.stream-Queue → List Step → List model.stream-Command
+events _ [] = []
+events on (first ∷ rest) = event on first ∷ events on rest

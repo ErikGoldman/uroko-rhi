@@ -14,7 +14,7 @@ use std::vec::Vec;
 use rhi::backend::{Device, NativeWindow, OpenOptions, QueueKind, SurfaceError, WindowSystem};
 use rhi::command::{Access, Attachment, CommandList, LoadOp, RenderingDesc, StoreOp, TextureView, Use};
 use rhi::resource::{Handle, ResourceRange, Texture, TextureRange};
-use rhi_framegraph::{Frames, Gpu, Pass, Recorder};
+use rhi_framegraph::{Frames, Gpu, Pass, PassList, Recorder};
 use rhi_vulkan::{cache, VulkanDevice};
 use window::Window;
 
@@ -120,7 +120,7 @@ struct Clear {
 }
 
 impl<L: CommandList> Recorder<L> for Clear {
-    fn record(&mut self, pass: usize, list: &mut L) {
+    fn record(&mut self, pass: usize, list: &mut PassList<L>) {
         if pass != 0 {
             return;
         }

@@ -9,7 +9,7 @@ use rhi::backend::{Backend, OpenOptions, QueueKind};
 use rhi::command::{Access, LoadOp, Stages, Use};
 use rhi::resource::{Buffer, BufferDesc, Format, Handle, ResourceRange, Texture, TextureDesc, TextureKind, TextureRange};
 use rhi::slots::Key;
-use rhi_framegraph::{FrameError, Frames, Gpu, Pass, Plan, PlanError, Planner, Recorder};
+use rhi_framegraph::{FrameError, Frames, Gpu, Pass, PassList, Plan, PlanError, Planner, Recorder};
 use rhi_null::{Null, NullDevice, NullList};
 
 const MIPS: u32 = 3;
@@ -45,13 +45,15 @@ struct Touches<'a> {
 }
 
 impl Recorder<NullList> for Touches<'_> {
-    fn record(&mut self, pass: usize, list: &mut NullList) {
+    fn record(&mut self, pass: usize, list: &mut PassList<NullList>) {
         let Some(pass) = self.passes.get(pass) else { panic!("the plan is for these passes") };
+        let mut by_commands = Vec::new();
         for used in &pass.uses {
             if !is_by_shader(used.access) {
-                list.declare(used);
+                by_commands.push(*used);
             }
         }
+        list.declare(&by_commands);
     }
 }
 

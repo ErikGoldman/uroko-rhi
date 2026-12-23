@@ -10,7 +10,7 @@ use rhi::resource::{
     Buffer, BufferDesc, BufferRange, ComputePipeline, Format, GraphicsPipeline, Handle, ResourceRange, Texture,
     TextureDesc, TextureRange,
 };
-use rhi_framegraph::{FrameError, Frames, Gpu, HostError, Pass, Recorder, UploadError};
+use rhi_framegraph::{FrameError, Frames, Gpu, HostError, Pass, PassList, Recorder, UploadError};
 
 /// The picture has one pixel for each.
 pub const COLUMNS: u32 = 16;
@@ -146,7 +146,7 @@ struct Scene {
 }
 
 impl<L: CommandList> Recorder<L> for Scene {
-    fn record(&mut self, pass: usize, list: &mut L) {
+    fn record(&mut self, pass: usize, list: &mut PassList<L>) {
         let resources = self.resources;
         let view = TextureView { texture: resources.target, mip: 0, layer: 0 };
         let whole = |buffer: Handle<Buffer>, size: u64| BufferRange { buffer, offset: 0, size };

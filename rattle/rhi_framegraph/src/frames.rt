@@ -129,6 +129,12 @@ impl<D: Device + Drop> Frames<D> {
         for group in groups {
             recorded.push(group.record(recorder));
         }
+        prove! {
+            (before : types.planner-Planner) × (uploads : _) × (plan : types.planner-Plan) × (chunks : _)
+              × specs.Plans before (uploads ++ passes.now) plan self.old.planner
+              × specs.Fits (specs.Held D-List-CommandList.Fresh D-List-CommandList.Adds) outline.orders chunks plan.batches
+              × specs.All (λ group. specs.IsAt chunks group.index group.passes) recorded
+        };
         self.submit(outline, recorded).map_err(FrameError::Device)
     }
 
@@ -136,7 +142,15 @@ impl<D: Device + Drop> Frames<D> {
     /// `most` passes.
     ///
     /// Then `submit` takes the outline and all of the groups. No other call of this frame loop may come in between.
-    pub fn begin(&mut self, passes: &[Pass], most: usize) -> Result<(Vec<Group<D>>, Outline<D>), FrameError> {
+    pub fn begin(&mut self, passes: &[Pass], most: usize) -> Result<(Vec<Group<D>>, Outline<D>), FrameError>
+        ensures {
+            (begun : _) → result ≡ Ok begun → (before : types.planner-Planner) × (uploads : _) × (plan : types.planner-Plan)
+              × (chunks : _) × specs.All specs.IsUpload uploads
+              × specs.Plans before (uploads ++ passes.now) plan self.new.planner
+              × specs.Fits (specs.Held D-List-CommandList.Fresh D-List-CommandList.Adds) begun.1.orders chunks plan.batches
+              × specs.All (λ group. specs.IsAt chunks group.index group.passes) begun.0
+        }
+    {
         self.apply_changes();
         let mut all = Vec::new();
         for upload in &self.uploads {

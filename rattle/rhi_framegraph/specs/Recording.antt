@@ -1,0 +1,124 @@
+-- What the lists of a frame hold, and that its submissions are the plan's. The relations of a list are its backend's.
+
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], length, ℕ, ⊤, ◌++◌, ◌≡◌, ◌∷◌
+from Rattle.rhi.specs use Adding, Step, buffer_use, synced, touched, view_use
+from Rattle.rhi.types use
+    CopyDst, CopySrc, Transfer, backend-QueueKind as QueueKind, backend-Submission as Submission, command-Use as Use
+from Rattle.rhi_framegraph.specs.Planning use joined
+from Rattle.rhi_framegraph.types use
+    planner-Batch as Batch, planner-Pass as Pass, planner-PlannedPass as PlannedPass, recording-GroupPass as GroupPass,
+    recording-Order as Order, uploads-Destination as Destination, uploads-Upload as Upload
+from Rattle.rhi_framegraph.types.uploads-Destination use Buffer as ToBuffer, Texture as ToTexture
+from native.List use get_elem?
+
+abbrev pub All : {A : Type 0} → (A → Type 0) → List A → Type 0
+All _ [] = ⊤
+All P (first ∷ rest) = P first × All P rest
+
+-- ---- Lists
+
+-- The commands of a pass, in any number of calls. None is a barrier.
+pub data Works {L : Type 0} (Adds : Adding L) (start : L) : List Use → L → Type 0 where
+  idle : Works Adds start [] start
+  more : {done uses : List Use} {now after : L} → Works Adds start done now → Adds now (touched uses) after
+      → Works Adds start (done ++ uses) after
+
+-- A pass's barriers and then its commands.
+pub record PassAdded {L : Type 0} (Adds : Adding L) (before : L) (planned : PlannedPass) (uses : List Use) (after : L)
+    : Type 0 where
+  pub now : L
+  pub barriers : Adds before (synced planned.barriers) now
+  pub works : Works Adds now uses after
+
+-- The list has these passes and nothing else.
+pub data Holds {L : Type 0} (Fresh : L → Type 0) (Adds : Adding L) : List PlannedPass → List (List Use) → L → Type 0 where
+  empty : {list : L} → Fresh list → Holds Fresh Adds [] [] list
+  another : {passes : List PlannedPass} {made : List (List Use)} {now after : L} (planned : PlannedPass)
+      (uses : List Use) → Holds Fresh Adds passes made now → PassAdded Adds now planned uses after
+      → Holds Fresh Adds (passes ++ [ planned ]) (made ++ [ uses ]) after
+
+abbrev pub Held : {L : Type 0} → (L → Type 0) → Adding L → List PlannedPass → L → Type 0
+Held Fresh Adds passes list = (made : List (List Use)) × Holds Fresh Adds passes made list
+
+-- ---- Uploads
+
+abbrev pub destination_use : Destination → Use
+destination_use (ToBuffer it) = buffer_use it CopyDst
+destination_use (ToTexture region) = view_use region.view CopyDst
+
+abbrev pub upload_uses : Upload → List Use
+upload_uses upload = [ buffer_use upload.from CopySrc, destination_use upload.to ]
+
+abbrev pub steps_of_upload : Upload → List Step
+steps_of_upload upload = touched (upload_uses upload)
+
+abbrev pub IsUpload : Pass → Type 0
+IsUpload pass = (upload : Upload) × (pass.queue ≡ Transfer) × (pass.uses ≡ upload_uses upload)
+
+-- ---- Groups
+
+abbrev pub planned_in : List GroupPass → List PlannedPass
+planned_in [] = []
+planned_in (first ∷ rest) = first.planned ∷ planned_in rest
+
+-- The group is the one at its place.
+abbrev pub IsAt : List (List PlannedPass) → (index : ℕ) → List GroupPass → Type 0
+IsAt chunks index passes = get_elem? chunks index ≡ Some (planned_in passes)
+
+-- ---- Orders
+
+abbrev pub HeldBy : {L : Type 0} → (List PlannedPass → L → Type 0) → List PlannedPass → Option L → Type 0
+HeldBy _ passes None = passes ≡ []
+HeldBy Holds_ passes (Some list) = Holds_ passes list
+
+pub record OrderOf {L : Type 0} (Holds_ : List PlannedPass → L → Type 0) (order : Order L)
+    (own : List (List PlannedPass)) (batch : Batch) : Type 0 where
+  pub uploaded : List PlannedPass
+  pub uploads_held : HeldBy Holds_ uploaded order.uploads
+  pub groups_are : order.groups ≡ length own
+  pub passes_are : batch.passes ≡ uploaded ++ joined own
+  pub batch_is : order.batch ≡ record batch { passes = [] }
+
+-- The groups of all of the orders, one after the other, have the passes of the plan.
+pub data Fits {L : Type 0} (Holds_ : List PlannedPass → L → Type 0)
+    : List (Order L) → List (List PlannedPass) → List Batch → Type 0 where
+  none : Fits Holds_ [] [] []
+  some : {orders : List (Order L)} {chunks : List (List PlannedPass)} {batches : List Batch} (order : Order L)
+      (own : List (List PlannedPass)) (batch : Batch) → OrderOf Holds_ order own batch
+      → Fits Holds_ orders chunks batches → Fits Holds_ (order ∷ orders) (own ++ chunks) (batch ∷ batches)
+
+-- ---- Submissions
+
+abbrev pub AllHold : {L : Type 0} → (List PlannedPass → L → Type 0) → List L → List (List PlannedPass) → Type 0
+AllHold _ [] chunks = chunks ≡ []
+AllHold Holds_ (list ∷ lists) chunks =
+    (first : List PlannedPass) × (rest : List (List PlannedPass)) × (chunks ≡ first ∷ rest) × Holds_ first list
+      × AllHold Holds_ lists rest
+
+-- A list that is there has the passes of its place.
+abbrev pub InPlace : {L : Type 0} → (List PlannedPass → L → Type 0) → List (Option L) → List (List PlannedPass) → Type 0
+InPlace {L} Holds_ lists chunks = (index : ℕ) (list : L) → get_elem? lists index ≡ Some (Some list)
+    → (passes : List PlannedPass) × (get_elem? chunks index ≡ Some passes) × Holds_ passes list
+
+abbrev pub each_some : {A : Type 0} → List A → List (Option A)
+each_some [] = []
+each_some (first ∷ rest) = Some first ∷ each_some rest
+
+pub record IsSubmission {L : Type 0} (Holds_ : List PlannedPass → L → Type 0) (submitted : QueueKind × Submission L)
+    (batch : Batch) : Type 0 where
+  pub chunks : List (List PlannedPass)
+  pub lists_hold : AllHold Holds_ submitted.1.lists chunks
+  pub passes_are : batch.passes ≡ joined chunks
+  pub queue_is : submitted.0 ≡ batch.queue
+  pub waits_are : submitted.1.waits ≡ batch.waits
+  pub signals_are : submitted.1.signals ≡ [ batch.signal ]
+  pub acquired_are : submitted.1.acquired ≡ batch.acquired
+  pub presented_are : submitted.1.presented ≡ batch.presented
+
+pub data Submits {L : Type 0} (Holds_ : List PlannedPass → L → Type 0)
+    : List (QueueKind × Submission L) → List Batch → Type 0 where
+  none : Submits Holds_ [] []
+  another : {submissions : List (QueueKind × Submission L)} {batches : List Batch}
+      (submitted : QueueKind × Submission L) (batch : Batch) → Submits Holds_ submissions batches
+      → IsSubmission Holds_ submitted batch → Submits Holds_ (submissions ++ [ submitted ]) (batches ++ [ batch ])

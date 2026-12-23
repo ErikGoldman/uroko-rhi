@@ -1,0 +1,223 @@
+-- That `recording.rt` records and submits the plan.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Recorded ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, None, Ok, Option, Some, [], inl, inr, length, refl, ℕ, ◌%◌, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from Rattle.alloc.contracts use vec-into_iter-IntoIter-read-Hidden
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.rhi.specs use synced
+from Rattle.rhi_framegraph.crate.needs use
+    recording-impl-Group-D-record-loop-pass-init-goal, recording-impl-Group-D-record-loop-pass-preserved-goal,
+    recording-in_order-loop-_group-preserved-goal, recording-in_order-loop-group-preserved-goal,
+    recording-new_group-loop-planned-preserved-goal, recording-record_uploads-loop-pass-init-goal,
+    recording-record_uploads-loop-pass-preserved-goal, recording-split-loop-batch-init-goal,
+    recording-split-loop-some-init-goal, recording-split-loop-some-preserved-goal,
+    recording-submissions-loop-order-init-goal, recording-submissions-loop-order-preserved-goal,
+    recording-submissions-returns-goal, recording-take_lists-loop-_group-preserved-goal
+from Rattle.rhi_framegraph.crate.proofs.Recording use
+    all_mapped, each_some_pushed, fits_first, fits_nothing, all_pushed, nothing_pushed, one_more, order_pushed, order_submitted, placed, planned_pushed, put_in_place, same_pushed,
+    stays_at, taken_hold
+from Rattle.rhi_framegraph.specs use
+    All, Fits, Held, HeldBy, Holds, InPlace, IsAt, IsSubmission, OrderOf, PassAdded, Submits, Works, each_some, idle,
+    joined, more, planned_in, upload_uses
+use Rattle.rhi_framegraph.specs as specs
+from RattleLanguage.Target use address_space
+from Rattle.rhi_framegraph.types use
+    planner-Batch as Batch, planner-PlannedPass as PlannedPass, recording-GroupPass as GroupPass, recording-Order as Order
+from native.List use get_elem?, length-append, set, take-append-drop
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub recording-impl-Group-D-record-loop-pass-init {𝓁} : recording-impl-Group-D-record-loop-pass-init-goal {𝓁}
+recording-impl-Group-D-record-loop-pass-init generics known =
+    ([], sym known.into_iter.ensures.value, ([], Holds.empty known.ranges.self-invariant.is_fresh))
+
+pub recording-impl-Group-D-record-loop-pass-preserved {𝓁} : recording-impl-Group-D-record-loop-pass-preserved-goal {𝓁}
+recording-impl-Group-D-record-loop-pass-preserved generics known =
+    let (done, passes_are, held) = known.loop-pass.invariant in
+    let pass = known.in-Some.field-0.now in
+    let split : known.loop-pass.pass-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+      grind only (known.next.ensures.value, known.in-Some.is) in
+    (done ++ [ pass ],
+      passes_are ∙ ap (λ l. done ++ l) split ∙ sym (append_assoc done [ pass ] known.borrow-next.new),
+      subst (λ p. Held generics.D-List-CommandList.Fresh generics.D-List-CommandList.Adds p known.record_pass-list.result) (sym (planned_pushed done pass))
+        (one_more pass.planned held known.record_pass-list.ensures.value))
+
+pub recording-record_uploads-loop-pass-init {𝓁} : recording-record_uploads-loop-pass-init-goal {𝓁}
+recording-record_uploads-loop-pass-init generics known =
+    ([], sym known.into_iter.ensures.value,
+      ([], Holds.empty (known.begin_list-list.ensures.value known.in_ok-list.field-0 known.in_ok-list.is)))
+
+pub recording-record_uploads-loop-pass-preserved {𝓁} : recording-record_uploads-loop-pass-preserved-goal {𝓁}
+recording-record_uploads-loop-pass-preserved generics known =
+    let (done, passes_are, held) = known.loop-pass.invariant in
+    let pass = known.in-Some.field-0.now in
+    let Adds = generics.D-List-CommandList.Adds in
+    let split : known.loop-pass.pass-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+      grind only (known.next.ensures.value, known.in-Some.is) in
+    let works : (uses : List _) × Works generics.D-List-CommandList.Adds known.borrow-barrier.new uses
+        known.after-match-get.list =
+      elim known.after-match-get.branch [
+          inl way ↦ (upload_uses way.in-Some-get.field-0.now, subst (Works Adds known.borrow-barrier.new _)
+            (sym way.list-is) (more {uses = upload_uses way.in-Some-get.field-0.now} idle way.record.ensures.value))
+        | inr way ↦ ([], subst (Works Adds known.borrow-barrier.new []) (sym way.list-is) idle)
+      ] in
+    let barriers : generics.D-List-CommandList.Adds known.loop-pass.list
+        (synced known.in-Some.field-0.now.barriers) known.borrow-barrier.new =
+      subst (λ b. Adds known.loop-pass.list (synced b) known.borrow-barrier.new)
+        known.deref.ensures.value known.barrier.ensures.value in
+    (done ++ [ pass ],
+      passes_are ∙ ap (λ l. done ++ l) split ∙ sym (append_assoc done [ pass ] known.borrow-next.new),
+      one_more pass held (works.0, record { now = known.borrow-barrier.new; barriers = barriers; works = works.1 }))
+
+pub recording-new_group-loop-planned-preserved {𝓁} : recording-new_group-loop-planned-preserved-goal {𝓁}
+recording-new_group-loop-planned-preserved generics known =
+    let last : GroupPass = record { planned = known.in-Some.field-0; shader_uses = known.match-get.shader_uses } in
+    let split : known.loop-planned.planned-iterator ≡ known.in-Some.field-0 ∷ known.borrow-next.new =
+      grind only (known.next.ensures.value, known.in-Some.is) in
+    ap (λ o. planned_in o ++ known.borrow-next.new) known.push.ensures.value
+      ∙ ap (λ p. p ++ known.borrow-next.new) (planned_pushed known.loop-planned.own last)
+      ∙ append_assoc (planned_in known.loop-planned.own) [ known.in-Some.field-0 ] known.borrow-next.new
+      ∙ ap (λ l. planned_in known.loop-planned.own ++ l) (sym split)
+      ∙ known.loop-planned.invariant
+
+pub recording-in_order-loop-_group-preserved {𝓁} : recording-in_order-loop-_group-preserved-goal {𝓁}
+recording-in_order-loop-_group-preserved generics known chunks =
+    subst (λ l. InPlace _ l chunks) (sym known.push.ensures.value)
+      (nothing_pushed _ known.loop-_group.lists chunks (known.loop-_group.invariant chunks))
+
+pub recording-in_order-loop-group-preserved {𝓁} : recording-in_order-loop-group-preserved-goal {𝓁}
+recording-in_order-loop-group-preserved generics known chunks all =
+    let (left, right) = known.loop-group.invariant chunks all in
+    let group = known.in-Some.field-0 in
+    let split : known.loop-group.group-iterator ≡ known.in-Some.field-0 ∷ known.borrow-next.new =
+      grind only (known.next.ensures.value, known.in-Some.is) in
+    let (is_at, later) = subst (All (λ g. IsAt chunks g.index g.passes)) split left in
+    let changed : known.borrow-deref_mut.new
+        ≡ set known.loop-group.lists known.in-Some.field-0.index (Some known.in-Some.field-0.list) =
+      grind only (known.end-value, known.deref_mut.ensures.before, known.deref_mut.ensures.after) in
+    (later, subst (λ l. InPlace _ l chunks) (sym changed)
+      (put_in_place _ known.loop-group.lists chunks group.index group.list (planned_in group.passes) is_at known.ranges-value-field-0.group-invariant.held right))
+
+pub recording-split-loop-batch-init {𝓁} : recording-split-loop-batch-init-goal {𝓁}
+recording-split-loop-batch-init generics known =
+    ([], [], sym known.into_iter.ensures.value,
+      subst (λ o. Fits _ o [] []) (sym known.new-orders.ensures.value) Fits.none,
+      subst (All _) (sym known.new-groups.ensures.value) tt, ap length known.new-groups.ensures.value)
+
+pub recording-submissions-returns {𝓁} : recording-submissions-returns-goal {𝓁}
+recording-submissions-returns generics known chunks batches fits all =
+    let (done, left, _, batches_are, submits, fit, _) = known.loop-order.invariant chunks batches fits all in
+    let over : left ≡ [] = fits_nothing (grind only (known.next.ensures.value, known.in-None-next.is)) fit in
+    subst (Submits _ known.loop-order.submissions) (sym (append-nil done) ∙ ap (λ l. done ++ l) (sym over) ∙ sym batches_are) submits
+
+pub recording-submissions-loop-order-init {𝓁} : recording-submissions-loop-order-init-goal {𝓁}
+recording-submissions-loop-order-init generics known chunks batches fits all =
+    ([], batches, chunks, refl, subst (λ s. Submits _ s []) (sym known.new-submissions.ensures.value) Submits.none,
+      subst (λ o. Fits _ o chunks batches) (sym known.into_iter.ensures.value) fits,
+      subst (λ l. InPlace _ l chunks) (sym known.into_iter-lists.ensures.value) (known.in_order.ensures.value chunks all))
+
+pub recording-submissions-loop-order-preserved {𝓁} : recording-submissions-loop-order-preserved-goal {𝓁}
+recording-submissions-loop-order-preserved generics known chunks batches fits all =
+    let H = Held generics.D-List-CommandList.Fresh generics.D-List-CommandList.Adds in
+    let (done, left, rest, batches_are, submits, fit, right) = known.loop-order.invariant chunks batches fits all in
+    let order = known.in-Some.field-0 in
+    let split : known.loop-order.order-iterator ≡ known.in-Some.field-0 ∷ known.borrow-next.new =
+      grind only (known.next.ensures.value, known.in-Some.is) in
+    let first = fits_first order known.borrow-next.new split fit in
+    let (taken, lists_are, count_is, lists_were) = known.take_lists.ensures.value in
+    let (hold, after) = taken_hold H taken known.borrow-take_lists.new first.own first.others
+      (count_is ∙ first.right.groups_are)
+      (subst (λ l. InPlace H l (first.own ++ first.others)) (sym lists_were)
+        (subst (InPlace H known.loop-order.lists) first.chunks_are right)) in
+    let uploads : ((known.in-Some.field-0.uploads ≡ None) × (known.after-match-uploads.own ≡ []))
+        ⊎ ((list : _) × (known.in-Some.field-0.uploads ≡ Some list) × (known.after-match-uploads.own ≡ [ list ])) =
+      elim known.after-match-uploads.branch [
+          inl way ↦ inr (way.in-Some-uploads.field-0, way.in-Some-uploads.is,
+            way.own-is ∙ way.push.ensures.value ∙ ap (λ l. l ++ [ way.in-Some-uploads.field-0 ]) known.new-own.ensures.value)
+        | inr way ↦ inl (way.in-None.is, way.own-is ∙ known.new-own.ensures.value)
+      ] in
+    let submitted = order_submitted H order first.own first.batch known.after-match-uploads.own taken
+      lists_are known.vec!from_array.ensures.value first.right uploads hold in
+    (done ++ [ first.batch ], first.later, first.others,
+      batches_are ∙ ap (λ l. done ++ l) first.batches_are ∙ sym (append_assoc done [ first.batch ] first.later),
+      subst (λ s. Submits H s (done ++ [ first.batch ])) (sym known.push-2.ensures.value)
+        (Submits.another _ first.batch submits submitted),
+      first.rest, after)
+
+pub recording-split-loop-some-init {𝓁} : recording-split-loop-some-init-goal {𝓁}
+recording-split-loop-some-init generics known =
+    let H = Held generics.D-List-CommandList.Fresh generics.D-List-CommandList.Adds in
+    let (chunks, done, batches_are, fits, all, same) = known.loop-batch.invariant in
+    let batch = known.in-Some.field-0 in
+    let own = known.chunks-chunks.result in
+    let split : known.loop-batch.batch-iterator ≡ known.in-Some.field-0 ∷ known.borrow-next.new =
+      grind only (known.next.ensures.value, known.in-Some.is) in
+    let taken : known.replace-planned.result ≡ known.in-Some.field-0.passes = known.replace-planned.ensures.value in
+    let (uploaded, held, passes_are) : (uploaded : List PlannedPass) × HeldBy H uploaded known.after-if-is_empty.recorded
+        × (known.in-Some.field-0.passes ≡ uploaded ++ joined known.chunks-chunks.result) =
+      elim known.after-if-is_empty.branch [
+          inl way ↦ (way.borrow-split_off.new,
+            subst (HeldBy H way.borrow-split_off.new) (sym way.recorded-is)
+              (way.record_uploads.ensures.value way.in_ok-record_uploads.field-0 way.in_ok-record_uploads.is),
+            sym taken ∙ sym (take-append-drop way.min.result known.replace-planned.result)
+              ∙ grind only (way.split_off-own.ensures.front, way.split_off-own.ensures.rest, way.planned-is,
+                known.chunks-chunks.ensures.value))
+        | inr way ↦ ([], subst (HeldBy H []) (sym way.recorded-is) refl,
+            sym taken ∙ sym way.planned-is ∙ sym known.chunks-chunks.ensures.value)
+      ] in
+    let order : OrderOf H _ own batch = record {
+      uploaded = uploaded;
+      uploads_held = held;
+      groups_are = known.len-2.ensures.value;
+      passes_are = passes_are;
+      batch_is = ap (λ p. record batch { passes = p }) (known.replace-planned.ensures.unnamed-2 ∙ known.new.ensures.value);
+    } in
+    (chunks ++ own, chunks, done ++ [ batch ],
+      batches_are ∙ ap (λ l. done ++ l) split ∙ sym (append_assoc done [ batch ] known.borrow-next.new),
+      subst (λ o. Fits H o (chunks ++ own) (done ++ [ batch ])) (sym known.push.ensures.value)
+        (order_pushed _ own batch fits order),
+      ap (λ l. chunks ++ l) (sym known.into_iter-2.ensures.value), all, same)
+
+pub recording-split-loop-some-preserved {𝓁} : recording-split-loop-some-preserved-goal {𝓁}
+recording-split-loop-some-preserved generics known =
+    let (chunks, before, done, batches_are, fits, chunks_are, all, same) = known.loop-some.invariant in
+    let own = known.in-Some-next.field-0 in
+    let split : known.loop-some.some-iterator ≡ known.in-Some-next.field-0 ∷ known.borrow-next-2.new =
+      grind only (known.next-2.ensures.value, known.in-Some-next.is) in
+    let group = known.in_ok-new_group.field-0 in
+    let (index_is, passes_are) = known.new_group.ensures.value group known.in_ok-new_group.is in
+    let last : IsAt (before ++ [ known.in-Some-next.field-0 ]) known.in_ok-new_group.field-0.index
+        known.in_ok-new_group.field-0.passes =
+      subst (λ p. get_elem? (before ++ [ p ]) group.index ≡ Some (planned_in group.passes)) passes_are
+        (placed before group.index group.passes (index_is ∙ known.len-3.ensures.value ∙ same)) in
+    (chunks, before ++ [ own ], done, batches_are, fits,
+      chunks_are ∙ ap (λ l. before ++ l) split ∙ sym (append_assoc before [ own ] known.borrow-next-2.new),
+      subst (All (λ g. IsAt (before ++ [ own ]) g.index g.passes)) (sym known.push-2.ensures.value)
+        (all_pushed _ known.loop-some.groups group
+          (all_mapped known.loop-some.groups (λ g. stays_at before [ own ] g.index g.passes) all) last),
+      ap length known.push-2.ensures.value ∙ same_pushed known.loop-some.groups before same)
+
+pub recording-take_lists-loop-_group-preserved {𝓁}
+    : ⦃the-vec-into_iter-IntoIter-read : vec-into_iter-IntoIter-read-Hidden {𝓁}⦄
+      → recording-take_lists-loop-_group-preserved-goal {𝓁}
+recording-take_lists-loop-_group-preserved generics known =
+    let (taken, to_is, count_is, in_range, lists_were) = known.loop-_group.invariant in
+    let list = known.in-Some-next.field-0 in
+    let split : known.loop-_group.lists ≡ Some known.in-Some-next.field-0 ∷ known.borrow-next.new =
+      grind only (known.next.ensures.value, known.in-Some.is, known.in-Some-next.is) in
+    let count : (known.loop-_group._group + 1) % 2 ^ 64 ≡ known.loop-_group._group + 1 =
+      omega (known.loop-_group-test.is, known.ranges.count, known.wide_words.address_space) in
+    let count_ : (known.loop-_group._group + 1) % address_space known.target ≡ known.loop-_group._group + 1 =
+      ap (λ size. (known.loop-_group._group + 1) % size) known.wide_words.address_space ∙ count in
+    (taken ++ [ list ],
+      known.push.ensures.value ∙ ap (λ l. l ++ [ list ]) to_is ∙ append_assoc known.args.to.old taken [ list ],
+      length-append taken [ list ] ∙ ap (λ n. n + 1) count_is ∙ sym count_,
+      subst (λ n. n ≤ known.args.count) (sym count_) (omega known.loop-_group-test.is),
+      ap (λ l. l ++ known.borrow-next.new) (each_some_pushed taken list)
+        ∙ append_assoc (each_some taken) [ Some list ] known.borrow-next.new
+        ∙ ap (λ l. each_some taken ++ l) (sym split) ∙ lists_were)

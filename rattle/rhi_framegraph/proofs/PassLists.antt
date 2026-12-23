@@ -1,0 +1,132 @@
+-- A pass list only adds to what the pass did before. So its commands never include a barrier.
+
+from RattleGenerated.Prelude use ThisTarget
+mod PassLists ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use List, [], ◌∷◌
+from Rattle.rhi.specs use Adding, Step, Touched, Touches, copies
+from Rattle.rhi.types use command-Use as Use
+from Rattle.rhi_framegraph.crate.needs use
+    pass_list-impl-PassList-List-declare-invariant_of-self-goal,
+    pass_list-impl-PassList-List-begin_rendering-invariant_of-self-goal,
+    pass_list-impl-PassList-List-end_rendering-invariant_of-self-goal,
+    pass_list-impl-PassList-List-set_viewport-invariant_of-self-goal,
+    pass_list-impl-PassList-List-set_scissor-invariant_of-self-goal,
+    pass_list-impl-PassList-List-set_graphics_pipeline-invariant_of-self-goal,
+    pass_list-impl-PassList-List-set_compute_pipeline-invariant_of-self-goal,
+    pass_list-impl-PassList-List-set_index_buffer-invariant_of-self-goal,
+    pass_list-impl-PassList-List-push_constants-invariant_of-self-goal,
+    pass_list-impl-PassList-List-draw-invariant_of-self-goal,
+    pass_list-impl-PassList-List-draw_indexed-invariant_of-self-goal,
+    pass_list-impl-PassList-List-draw_indexed_indirect_count-invariant_of-self-goal,
+    pass_list-impl-PassList-List-dispatch-invariant_of-self-goal,
+    pass_list-impl-PassList-List-dispatch_indirect-invariant_of-self-goal,
+    pass_list-impl-PassList-List-copy_buffer-invariant_of-self-goal,
+    pass_list-impl-PassList-List-copy_buffer_to_texture-invariant_of-self-goal,
+    pass_list-impl-PassList-List-copy_texture_to_buffer-invariant_of-self-goal,
+    pass_list-impl-PassList-List-new-invariant_of-result-goal
+from Rattle.rhi_framegraph.specs use Works, idle, more
+from std.Path use subst, sym, ◌≡◌
+
+abbrev pub Worked : {L : Type 0} → Adding L → (start now : L) → Type 0
+Worked Adds start now = (uses : List Use) × Works Adds start uses now
+
+touching : {L : Type 0} {Adds : Adding L} {start now after : L} → Worked Adds start now → Touches Adds now after
+    → Worked Adds start after
+touching (done, works) (uses, adds) = (_, more works adds)
+
+copying : {L : Type 0} {Adds : Adding L} {start now after : L} {source destination : Use} → Worked Adds start now
+    → Adds now (copies source destination) after → Worked Adds start after
+copying {source = source} {destination = destination} works adds = touching works ([ source, destination ], adds)
+
+pub pass_list-impl-PassList-List-new-invariant_of-result {𝓁}
+    : pass_list-impl-PassList-List-new-invariant_of-result-goal {𝓁}
+pass_list-impl-PassList-List-new-invariant_of-result generics known = record {
+  only_touches = ([], subst (λ start. Works generics.List-CommandList.Adds start [] known.args.list)
+    (sym known.of-start.ensures.value) idle);
+}
+
+pub pass_list-impl-PassList-List-declare-invariant_of-self {𝓁}
+    : pass_list-impl-PassList-List-declare-invariant_of-self-goal {𝓁}
+pass_list-impl-PassList-List-declare-invariant_of-self generics known =
+    record { only_touches = touching known.ranges.self-invariant.only_touches known.declare_shader_access.ensures.value }
+
+pub pass_list-impl-PassList-List-begin_rendering-invariant_of-self {𝓁}
+    : pass_list-impl-PassList-List-begin_rendering-invariant_of-self-goal {𝓁}
+pass_list-impl-PassList-List-begin_rendering-invariant_of-self generics known =
+    record { only_touches = touching known.ranges.self-invariant.only_touches known.begin_rendering.ensures.value }
+
+pub pass_list-impl-PassList-List-end_rendering-invariant_of-self {𝓁}
+    : pass_list-impl-PassList-List-end_rendering-invariant_of-self-goal {𝓁}
+pass_list-impl-PassList-List-end_rendering-invariant_of-self generics known =
+    record { only_touches = touching known.ranges.self-invariant.only_touches known.end_rendering.ensures.value }
+
+pub pass_list-impl-PassList-List-set_viewport-invariant_of-self {𝓁}
+    : pass_list-impl-PassList-List-set_viewport-invariant_of-self-goal {𝓁}
+pass_list-impl-PassList-List-set_viewport-invariant_of-self generics known =
+    record { only_touches = touching known.ranges.self-invariant.only_touches known.set_viewport.ensures.value }
+
+pub pass_list-impl-PassList-List-set_scissor-invariant_of-self {𝓁}
+    : pass_list-impl-PassList-List-set_scissor-invariant_of-self-goal {𝓁}
+pass_list-impl-PassList-List-set_scissor-invariant_of-self generics known =
+    record { only_touches = touching known.ranges.self-invariant.only_touches known.set_scissor.ensures.value }
+
+pub pass_list-impl-PassList-List-set_graphics_pipeline-invariant_of-self {𝓁}
+    : pass_list-impl-PassList-List-set_graphics_pipeline-invariant_of-self-goal {𝓁}
+pass_list-impl-PassList-List-set_graphics_pipeline-invariant_of-self generics known =
+    record { only_touches = touching known.ranges.self-invariant.only_touches known.set_graphics_pipeline.ensures.value }
+
+pub pass_list-impl-PassList-List-set_compute_pipeline-invariant_of-self {𝓁}
+    : pass_list-impl-PassList-List-set_compute_pipeline-invariant_of-self-goal {𝓁}
+pass_list-impl-PassList-List-set_compute_pipeline-invariant_of-self generics known =
+    record { only_touches = touching known.ranges.self-invariant.only_touches known.set_compute_pipeline.ensures.value }
+
+pub pass_list-impl-PassList-List-set_index_buffer-invariant_of-self {𝓁}
+    : pass_list-impl-PassList-List-set_index_buffer-invariant_of-self-goal {𝓁}
+pass_list-impl-PassList-List-set_index_buffer-invariant_of-self generics known =
+    record { only_touches = touching known.ranges.self-invariant.only_touches known.set_index_buffer.ensures.value }
+
+pub pass_list-impl-PassList-List-push_constants-invariant_of-self {𝓁}
+    : pass_list-impl-PassList-List-push_constants-invariant_of-self-goal {𝓁}
+pass_list-impl-PassList-List-push_constants-invariant_of-self generics known =
+    record { only_touches = touching known.ranges.self-invariant.only_touches known.push_constants.ensures.value }
+
+pub pass_list-impl-PassList-List-draw-invariant_of-self {𝓁}
+    : pass_list-impl-PassList-List-draw-invariant_of-self-goal {𝓁}
+pass_list-impl-PassList-List-draw-invariant_of-self generics known =
+    record { only_touches = touching known.ranges.self-invariant.only_touches known.draw.ensures.value }
+
+pub pass_list-impl-PassList-List-draw_indexed-invariant_of-self {𝓁}
+    : pass_list-impl-PassList-List-draw_indexed-invariant_of-self-goal {𝓁}
+pass_list-impl-PassList-List-draw_indexed-invariant_of-self generics known =
+    record { only_touches = touching known.ranges.self-invariant.only_touches known.draw_indexed.ensures.value }
+
+pub pass_list-impl-PassList-List-draw_indexed_indirect_count-invariant_of-self {𝓁}
+    : pass_list-impl-PassList-List-draw_indexed_indirect_count-invariant_of-self-goal {𝓁}
+pass_list-impl-PassList-List-draw_indexed_indirect_count-invariant_of-self generics known =
+    record { only_touches = touching known.ranges.self-invariant.only_touches known.draw_indexed_indirect_count.ensures.value }
+
+pub pass_list-impl-PassList-List-dispatch-invariant_of-self {𝓁}
+    : pass_list-impl-PassList-List-dispatch-invariant_of-self-goal {𝓁}
+pass_list-impl-PassList-List-dispatch-invariant_of-self generics known =
+    record { only_touches = touching known.ranges.self-invariant.only_touches known.dispatch.ensures.value }
+
+pub pass_list-impl-PassList-List-dispatch_indirect-invariant_of-self {𝓁}
+    : pass_list-impl-PassList-List-dispatch_indirect-invariant_of-self-goal {𝓁}
+pass_list-impl-PassList-List-dispatch_indirect-invariant_of-self generics known =
+    record { only_touches = touching known.ranges.self-invariant.only_touches known.dispatch_indirect.ensures.value }
+
+pub pass_list-impl-PassList-List-copy_buffer-invariant_of-self {𝓁}
+    : pass_list-impl-PassList-List-copy_buffer-invariant_of-self-goal {𝓁}
+pass_list-impl-PassList-List-copy_buffer-invariant_of-self generics known =
+    record { only_touches = copying known.ranges.self-invariant.only_touches known.copy_buffer.ensures.value }
+
+pub pass_list-impl-PassList-List-copy_buffer_to_texture-invariant_of-self {𝓁}
+    : pass_list-impl-PassList-List-copy_buffer_to_texture-invariant_of-self-goal {𝓁}
+pass_list-impl-PassList-List-copy_buffer_to_texture-invariant_of-self generics known =
+    record { only_touches = copying known.ranges.self-invariant.only_touches known.copy_buffer_to_texture.ensures.value }
+
+pub pass_list-impl-PassList-List-copy_texture_to_buffer-invariant_of-self {𝓁}
+    : pass_list-impl-PassList-List-copy_texture_to_buffer-invariant_of-self-goal {𝓁}
+pass_list-impl-PassList-List-copy_texture_to_buffer-invariant_of-self generics known =
+    record { only_touches = copying known.ranges.self-invariant.only_touches known.copy_texture_to_buffer.ensures.value }

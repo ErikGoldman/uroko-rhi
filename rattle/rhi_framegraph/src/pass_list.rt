@@ -1,0 +1,142 @@
+//! What a pass records into.
+
+use std::cell::Seen;
+use std::ops::Range;
+
+use rhi::command::{CommandList, IndexFormat, RenderingDesc, Scissor, TextureRegion, Use, Viewport};
+use rhi::resource::{BufferRange, ComputePipeline, GraphicsPipeline, Handle};
+
+/// The command list of one pass. It is a `CommandList` without barriers, since those are the planner's.
+#[derive(Drop)]
+#[keyed_by(CommandList)]
+pub struct PassList<List: CommandList> {
+    list: List,
+    /// The list as the pass got it.
+    start: Seen<List>,
+    ghost only_touches: { (uses : _) × specs.Works List-CommandList.Adds start.1 uses list },
+}
+
+impl<List: CommandList> PassList<List> {
+    pub(crate) fn new(list: List) -> PassList<List>
+        ensures { result.start.1 ≡ list }
+    {
+        let start = Seen::of(&list);
+        PassList { list, start }
+    }
+
+    pub(crate) fn into_list(self) -> List
+        ensures { (uses : _) × specs.Works List-CommandList.Adds self.start.1 uses result }
+    {
+        let PassList { list, start: _ } = self;
+        list
+    }
+
+    /// Says what the pass touches that its commands don't show, for the model to check. `Group::record` already does so
+    /// for what the shaders use.
+    pub fn declare(&mut self, uses: &[Use])
+        ensures { self.new.start ≡ self.old.start }
+    {
+        self.list.declare_shader_access(uses);
+    }
+
+    /// The viewport and the scissor are the whole area until they are set.
+    pub fn begin_rendering(&mut self, desc: &RenderingDesc)
+        ensures { self.new.start ≡ self.old.start }
+    {
+        self.list.begin_rendering(desc);
+    }
+
+    pub fn end_rendering(&mut self)
+        ensures { self.new.start ≡ self.old.start }
+    {
+        self.list.end_rendering();
+    }
+
+    pub fn set_viewport(&mut self, viewport: &Viewport)
+        ensures { self.new.start ≡ self.old.start }
+    {
+        self.list.set_viewport(viewport);
+    }
+
+    pub fn set_scissor(&mut self, scissor: &Scissor)
+        ensures { self.new.start ≡ self.old.start }
+    {
+        self.list.set_scissor(scissor);
+    }
+
+    pub fn set_graphics_pipeline(&mut self, pipeline: Handle<GraphicsPipeline>)
+        ensures { self.new.start ≡ self.old.start }
+    {
+        self.list.set_graphics_pipeline(pipeline);
+    }
+
+    pub fn set_compute_pipeline(&mut self, pipeline: Handle<ComputePipeline>)
+        ensures { self.new.start ≡ self.old.start }
+    {
+        self.list.set_compute_pipeline(pipeline);
+    }
+
+    pub fn set_index_buffer(&mut self, indices: BufferRange, format: IndexFormat)
+        ensures { self.new.start ≡ self.old.start }
+    {
+        self.list.set_index_buffer(indices, format);
+    }
+
+    /// At most `PUSH_CONSTANT_BYTES`.
+    pub fn push_constants(&mut self, bytes: &[u8])
+        requires { length bytes.now ≤ 128 }
+        ensures { self.new.start ≡ self.old.start }
+    {
+        self.list.push_constants(bytes);
+    }
+
+    pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>)
+        ensures { self.new.start ≡ self.old.start }
+    {
+        self.list.draw(vertices, instances);
+    }
+
+    /// `base` is added to each index.
+    pub fn draw_indexed(&mut self, indices: Range<u32>, base: i32, instances: Range<u32>)
+        ensures { self.new.start ≡ self.old.start }
+    {
+        self.list.draw_indexed(indices, base, instances);
+    }
+
+    pub fn draw_indexed_indirect_count(&mut self, args: BufferRange, count: BufferRange, max: u32)
+        ensures { self.new.start ≡ self.old.start }
+    {
+        self.list.draw_indexed_indirect_count(args, count, max);
+    }
+
+    pub fn dispatch(&mut self, groups: [u32; 3])
+        ensures { self.new.start ≡ self.old.start }
+    {
+        self.list.dispatch(groups);
+    }
+
+    pub fn dispatch_indirect(&mut self, args: BufferRange)
+        ensures { self.new.start ≡ self.old.start }
+    {
+        self.list.dispatch_indirect(args);
+    }
+
+    pub fn copy_buffer(&mut self, source: BufferRange, destination: BufferRange)
+        ensures { self.new.start ≡ self.old.start }
+    {
+        self.list.copy_buffer(source, destination);
+    }
+
+    /// The buffer has `Format::copy_bytes` bytes for the region.
+    pub fn copy_buffer_to_texture(&mut self, source: BufferRange, destination: &TextureRegion)
+        ensures { self.new.start ≡ self.old.start }
+    {
+        self.list.copy_buffer_to_texture(source, destination);
+    }
+
+    pub fn copy_texture_to_buffer(&mut self, source: &TextureRegion, destination: BufferRange)
+        ensures { self.new.start ≡ self.old.start }
+    {
+        self.list.copy_texture_to_buffer(source, destination);
+    }
+}

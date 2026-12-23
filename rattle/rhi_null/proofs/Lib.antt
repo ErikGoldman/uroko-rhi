@@ -1,2 +1,65 @@
-mod proofs {𝓁} where
-pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from RattleGenerated.Prelude use [], inl, inr, ◌∷◌
+from std.List use append-nil, append_assoc
+
+pub mod Listing
+
+from Rattle.rhi.specs use Touches
+from Rattle.rhi_null.crate.needs use
+    list-impl-CommandList-for-NullList-begin_rendering-loop-color-preserved-goal,
+    list-impl-CommandList-for-NullList-begin_rendering-returns-goal,
+    list-impl-CommandList-for-NullList-declare_shader_access-loop-used-preserved-goal,
+    list-impl-CommandList-for-NullList-draw_indexed_indirect_count-returns-goal,
+    list-impl-NullList-read_in_each-returns-goal, list-impl-NullList-touch-returns-clause-some-goal
+from Rattle.rhi_null.crate.proofs.Listing use stays, to, touches_more, touches_nothing
+from Rattle.rhi_null.specs use Adds
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc, touches_nothing)
+
+pub list-impl-NullList-touch-returns-clause-some {𝓁} : list-impl-NullList-touch-returns-clause-some-goal {𝓁}
+list-impl-NullList-touch-returns-clause-some known =
+    ([ record { resource = known.args.resource; access = known.args.use_as } ], record { queue_kept = grind; commands_are = grind })
+
+pub list-impl-NullList-read_in_each-returns {𝓁} : list-impl-NullList-read_in_each-returns-goal {𝓁}
+list-impl-NullList-read_in_each-returns known =
+    let vertex : Touches Adds known.args.self.old known.if-vertex.self =
+      elim known.if-vertex.branch [ inl way ↦ to way.self-is way.touch.ensures.some | inr way ↦ stays way.self-is ] in
+    let fragment : Touches Adds known.if-vertex.self known.if-fragment.self =
+      elim known.if-fragment.branch
+        [ inl way ↦ to way.self-is way.touch-then-fragment.ensures.some | inr way ↦ stays way.self-is ] in
+    let compute : Touches Adds known.if-fragment.self known.args.self.new =
+      elim known.if-compute.branch
+        [ inl way ↦ way.touch-then-compute.ensures.some | inr way ↦ stays way.end-self ] in
+    touches_more (touches_more vertex fragment) compute
+
+pub list-impl-CommandList-for-NullList-begin_rendering-loop-color-preserved {𝓁}
+    : list-impl-CommandList-for-NullList-begin_rendering-loop-color-preserved-goal {𝓁}
+list-impl-CommandList-for-NullList-begin_rendering-loop-color-preserved known =
+    let resolve : Touches Adds known.borrow-touch.new known.after-match-resolve.self =
+      elim known.after-match-resolve.branch
+        [ inl way ↦ to way.self-is way.touch-in-Some.ensures.some | inr way ↦ stays way.self-is ] in
+    touches_more (touches_more known.loop-color.invariant known.touch.ensures.some) resolve
+
+pub list-impl-CommandList-for-NullList-begin_rendering-returns {𝓁}
+    : list-impl-CommandList-for-NullList-begin_rendering-returns-goal {𝓁}
+list-impl-CommandList-for-NullList-begin_rendering-returns known =
+    elim known.after-match-depth.branch [
+        inl way ↦ touches_more known.loop-color.invariant way.touch-in-Some-2.ensures.some
+      | inr way ↦ to way.end-self known.loop-color.invariant
+    ]
+
+pub list-impl-CommandList-for-NullList-draw_indexed_indirect_count-returns {𝓁}
+    : list-impl-CommandList-for-NullList-draw_indexed_indirect_count-returns-goal {𝓁}
+list-impl-CommandList-for-NullList-draw_indexed_indirect_count-returns known =
+    touches_more (touches_more known.read_indices.ensures.value known.touch.ensures.some) known.touch-2.ensures.some
+
+pub list-impl-CommandList-for-NullList-declare_shader_access-loop-used-preserved {𝓁}
+    : list-impl-CommandList-for-NullList-declare_shader_access-loop-used-preserved-goal {𝓁}
+list-impl-CommandList-for-NullList-declare_shader_access-loop-used-preserved known =
+    touches_more known.loop-used.invariant (elim known.match-access.branch [
+        inl way ↦ to way.self-is way.read_in_each.ensures.value
+      | inr way ↦ to way.self-is way.touch.ensures.some
+    ])

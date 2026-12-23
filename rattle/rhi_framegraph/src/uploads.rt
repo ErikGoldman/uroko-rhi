@@ -10,6 +10,8 @@ use rhi::command::{Access, CommandList, TextureRegion, Use};
 use rhi::resource::{Buffer, BufferDesc, BufferRange, Handle, ResourceRange, Texture, TextureRange};
 use rhi::ring::Ring;
 
+ghost { from Rattle.rhi.types use Transfer };
+
 use crate::gpu::Gpu;
 use crate::planner::{timeline_of, Pass};
 
@@ -89,7 +91,9 @@ pub(crate) struct Upload {
 }
 
 impl Upload {
-    pub(crate) fn pass(&self) -> Pass {
+    pub(crate) fn pass(&self) -> Pass
+        ensures { (result.queue ≡ Transfer) × (result.uses ≡ specs.upload_uses self.now) }
+    {
         let to = match self.to {
             Destination::Buffer(range) => ResourceRange::Buffer(range.buffer),
             Destination::Texture(region) => ResourceRange::Texture(TextureRange {
@@ -106,7 +110,9 @@ impl Upload {
         Pass { queue: QueueKind::Transfer, uses }
     }
 
-    pub(crate) fn record<L: CommandList>(&self, list: &mut L) {
+    pub(crate) fn record<L: CommandList>(&self, list: &mut L)
+        ensures { L-CommandList.Adds list.old (specs.steps_of_upload self.now) list.new }
+    {
         match self.to {
             Destination::Buffer(range) => list.copy_buffer(self.from, range),
             Destination::Texture(region) => list.copy_buffer_to_texture(self.from, &region),

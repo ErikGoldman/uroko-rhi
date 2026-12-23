@@ -1,62 +1,100 @@
 //! A frame that is planned, on its way to the queues. Its passes are in groups, which threads may record at once.
 
-use std::vec::Vec;
+use std::vec::{IntoIter, Vec};
 
 use rhi::backend::{Device, DeviceError, QueueKind, Submission};
 use rhi::command::{Access, CommandList, Use};
 
+use crate::pass_list::PassList;
 use crate::planner::{Batch, Pass, Plan, PlannedPass};
 use crate::uploads::Upload;
 
 /// Records what each pass does. The barriers are already recorded.
-pub trait Recorder<List> {
-    fn record(&mut self, pass: usize, list: &mut List);
+pub trait Recorder<List: CommandList> {
+    /// It has to go on with the list that it is given, and not put another in its place.
+    fn record(&mut self, pass: usize, list: &mut PassList<List>)
+        ensures { list.new.start ≡ list.old.start };
+}
+
+#[derive(Drop)]
+struct GroupPass {
+    planned: PlannedPass,
+    /// What its shaders touch.
+    shader_uses: Vec<Use>,
 }
 
 /// Some passes of one submission that follow each other, to record into a list of their own.
 #[derive(Drop)]
+#[keyed_by(Device)]
 pub struct Group<D: Device> {
     /// Its place among the frame's groups.
     index: usize,
     queue: QueueKind,
     pool: D::Pool,
     list: D::List,
-    passes: Vec<PlannedPass>,
-    /// What the shaders of each of the passes touch.
-    uses: Vec<Vec<Use>>,
+    passes: Vec<GroupPass>,
+    /// How many of the frame's passes are uploads, which come before the caller's.
+    uploads: usize,
+    ghost is_fresh: { D-List-CommandList.Fresh list },
 }
 
 /// A group whose commands are recorded.
 #[derive(Drop)]
+#[keyed_by(Device)]
 pub struct Recorded<D: Device> {
     index: usize,
     queue: QueueKind,
     pool: D::Pool,
     list: D::List,
+    passes: Vec<GroupPass>,
+    ghost held: { specs.Held D-List-CommandList.Fresh D-List-CommandList.Adds (specs.planned_in passes) list },
 }
 
 impl<D: Device + Drop> Group<D> {
     /// Records the passes, on any thread. The recorder is asked for them in order, by their places among those that were
     /// given to `Frames::begin`.
-    pub fn record<R: Recorder<D::List>>(self, recorder: &mut R) -> Recorded<D> {
-        let Group { index, queue, pool, mut list, passes, uses } = self;
-        for (planned, used) in passes.iter().zip(uses.iter()) {
-            list.barrier(&planned.barriers);
-            list.declare_shader_access(used);
-            recorder.record(planned.pass, &mut list);
+    pub fn record<R: Recorder<D::List>>(self, recorder: &mut R) -> Recorded<D>
+        ensures { (result.index ≡ self.index) × (result.passes ≡ self.passes) }
+    {
+        let Group { index, queue, pool, mut list, passes, uploads } = self;
+        for pass in &passes {
+            list = record_pass(list, pass, uploads, recorder);
         }
-        Recorded { index, queue, pool, list }
+        Recorded { index, queue, pool, list, passes }
     }
+}
+
+fn record_pass<List: CommandList + Drop, R: Recorder<List>>(
+    list: List,
+    pass: &GroupPass,
+    uploads: usize,
+    recorder: &mut R,
+) -> List
+    ensures { (uses : _) × specs.PassAdded List-CommandList.Adds list pass.now.planned uses result }
+{
+    let mut list = list;
+    list.barrier(&pass.planned.barriers);
+    let mut own = PassList::new(list);
+    own.declare(&pass.shader_uses);
+    recorder.record(pass.planned.pass.saturating_sub(uploads), &mut own);
+    own.into_list()
 }
 
 /// What a planned frame still needs, once its groups are recorded. The timelines count on it, so it has to be given to
 /// `Frames::submit`, and can't be dropped.
 pub struct Outline<D: Device> {
-    /// The uploads, which are already recorded. They come first in the first submission.
-    uploads: Option<D::List>,
-    batches: Vec<Batch>,
-    /// How many groups each of them has.
-    groups: Vec<usize>,
+    orders: Vec<Order<D::List>>,
+}
+
+/// A submission whose passes are recorded elsewhere.
+#[derive(Drop)]
+struct Order<List> {
+    /// The frame's uploads, which are already recorded. They come before the groups.
+    uploads: Option<List>,
+    /// Its passes are taken out.
+    batch: Batch,
+    /// How many groups it has. They follow those of the orders before it.
+    groups: usize,
 }
 
 /// The command memory of a frame, for each queue by `timeline_of`. Each pool serves one group at a time.
@@ -101,29 +139,33 @@ pub(crate) fn split<D: Device + Drop>(
     plan: Plan,
     uploads: Vec<Upload>,
     most: usize,
-) -> Result<(Vec<Group<D>>, Outline<D>), DeviceError> {
+) -> Result<(Vec<Group<D>>, Outline<D>), DeviceError>
+    ensures {
+        (split : _) → result ≡ Ok split → (chunks : _)
+          × specs.Fits (specs.Held D-List-CommandList.Fresh D-List-CommandList.Adds) split.1.orders chunks plan.batches
+          × specs.All (λ group. specs.IsAt chunks group.index group.passes) split.0
+    }
+{
     let mut groups = Vec::new();
-    let mut batches = Vec::new();
-    let mut counts = Vec::new();
-    let mut upload_list = None;
+    let mut orders = Vec::new();
     for batch in plan.batches {
         let mut batch = batch;
         let queue = batch.queue;
         let mut planned = std::mem::replace(&mut batch.passes, Vec::new());
-        if batches.is_empty() && !uploads.is_empty() {
+        let mut recorded = None;
+        if orders.is_empty() && !uploads.is_empty() {
             let own = planned.split_off(uploads.len().min(planned.len()));
-            upload_list = Some(record_uploads(device, pools, &uploads, &planned)?);
+            recorded = Some(record_uploads(device, pools, &uploads, &planned)?);
             planned = own;
         }
         let chunks = chunks(planned, most);
-        counts.push(chunks.len());
+        orders.push(Order { uploads: recorded, batch, groups: chunks.len() });
         for some in chunks {
             let pool = pools.take(device, queue)?;
             groups.push(new_group(device, groups.len(), queue, pool, passes, uploads.len(), some)?);
         }
-        batches.push(batch);
     }
-    Ok((groups, Outline { uploads: upload_list, batches, groups: counts }))
+    Ok((groups, Outline { orders }))
 }
 
 fn record_uploads<D: Device>(
@@ -131,14 +173,20 @@ fn record_uploads<D: Device>(
     pools: &mut Pools<D::Pool>,
     uploads: &Vec<Upload>,
     planned: &Vec<PlannedPass>,
-) -> Result<D::List, DeviceError> {
+) -> Result<D::List, DeviceError>
+    ensures {
+        (list : _) → result ≡ Ok list → specs.Held D-List-CommandList.Fresh D-List-CommandList.Adds planned.now list
+    }
+{
     let mut pool = pools.take(device, QueueKind::Transfer)?;
     let list = device.begin_list(&mut pool);
     pools.give_back(QueueKind::Transfer, pool);
     let mut list = list?;
-    for (upload, pass) in uploads.iter().zip(planned.iter()) {
+    for pass in planned {
         list.barrier(&pass.barriers);
-        upload.record(&mut list);
+        if let Some(upload) = uploads.get(pass.pass) {
+            upload.record(&mut list);
+        }
     }
     Ok(list)
 }
@@ -167,20 +215,22 @@ fn new_group<D: Device + Drop>(
     passes: &[Pass],
     uploads: usize,
     planned: Vec<PlannedPass>,
-) -> Result<Group<D>, DeviceError> {
+) -> Result<Group<D>, DeviceError>
+    ensures {
+        (group : _) → result ≡ Ok group → (group.index ≡ index) × (specs.planned_in group.passes ≡ planned)
+    }
+{
     let mut pool = pool;
     let list = device.begin_list(&mut pool)?;
     let mut own = Vec::new();
-    let mut uses = Vec::new();
-    for it in planned {
-        uses.push(match passes.get(it.pass) {
+    for planned in planned {
+        let shader_uses = match passes.get(planned.pass) {
             Some(pass) => shader_uses(pass),
             None => Vec::new(),
-        });
-        // The caller doesn't count the uploads.
-        own.push(PlannedPass { pass: it.pass.saturating_sub(uploads), barriers: it.barriers });
+        };
+        own.push(GroupPass { planned, shader_uses });
     }
-    Ok(Group { index, queue, pool, list, passes: own, uses })
+    Ok(Group { index, queue, pool, list, passes: own, uploads })
 }
 
 /// Submits the frame. The groups may be in any order, but have to be all of the frame's.
@@ -190,43 +240,75 @@ pub(crate) fn submit<D: Device + Drop>(
     outline: Outline<D>,
     recorded: Vec<Recorded<D>>,
 ) -> Result<(), DeviceError> {
-    let Outline { uploads, batches, groups } = outline;
-    let mut uploads = uploads;
-    let mut lists = in_order(pools, recorded).into_iter();
-    for (batch, count) in batches.into_iter().zip(groups.into_iter()) {
-        let mut own = Vec::new();
-        if let Some(list) = uploads.take() {
-            own.push(list);
-        }
-        for _group in 0..count {
-            match lists.next() {
-                Some(Some(list)) => own.push(list),
-                _ => panic!("a group of the frame wasn't recorded"),
-            }
-        }
-        let Batch { queue, waits, signal, acquired, presented, .. } = batch;
-        let mut signals = Vec::new();
-        signals.push(signal);
-        device.submit(queue, Submission { lists: own, waits, signals, acquired, presented })?;
+    for (queue, submission) in submissions(pools, outline, recorded) {
+        device.submit(queue, submission)?;
     }
     Ok(())
 }
 
+/// What `submit` gives to the device, in order. It is the plan, if the groups are those of the outline's frame.
+fn submissions<D: Device + Drop>(
+    pools: &mut Pools<D::Pool>,
+    outline: Outline<D>,
+    recorded: Vec<Recorded<D>>,
+) -> Vec<(QueueKind, Submission<D::List>)>
+    ensures {
+        (chunks batches : _)
+          → specs.Fits (specs.Held D-List-CommandList.Fresh D-List-CommandList.Adds) outline.orders chunks batches
+          → specs.All (λ group. specs.IsAt chunks group.index group.passes) recorded
+          → specs.Submits (specs.Held D-List-CommandList.Fresh D-List-CommandList.Adds) result batches
+    }
+{
+    let mut lists = in_order(pools, recorded).into_iter();
+    let mut submissions = Vec::new();
+    for order in outline.orders {
+        let Order { uploads, batch, groups } = order;
+        let mut own = Vec::new();
+        if let Some(list) = uploads {
+            own.push(list);
+        }
+        take_lists(&mut lists, groups, &mut own);
+        let Batch { queue, waits, signal, acquired, presented, .. } = batch;
+        submissions.push((queue, Submission { lists: own, waits, signals: vec![signal], acquired, presented }));
+    }
+    submissions
+}
+
 /// The lists by their groups' places, with the pools given back.
-fn in_order<D: Device + Drop>(pools: &mut Pools<D::Pool>, recorded: Vec<Recorded<D>>) -> Vec<Option<D::List>> {
+fn in_order<D: Device + Drop>(pools: &mut Pools<D::Pool>, recorded: Vec<Recorded<D>>) -> Vec<Option<D::List>>
+    ensures {
+        (chunks : _) → specs.All (λ group. specs.IsAt chunks group.index group.passes) recorded
+          → specs.InPlace (specs.Held D-List-CommandList.Fresh D-List-CommandList.Adds) result chunks
+    }
+{
     let mut lists = Vec::new();
     for _group in 0..recorded.len() {
         lists.push(None);
     }
     for group in recorded {
-        let Recorded { index, queue, pool, list } = group;
+        let Recorded { index, queue, pool, list, passes: _ } = group;
         pools.give_back(queue, pool);
-        match lists.get_mut(index) {
-            Some(place) => *place = Some(list),
-            None => panic!("a group of the frame wasn't recorded"),
+        if index >= lists.len() {
+            panic!("a group of the frame wasn't recorded");
         }
+        lists[index] = Some(list);
     }
     lists
+}
+
+/// Moves the next lists over.
+fn take_lists<List: Drop>(lists: &mut IntoIter<Option<List>>, count: usize, to: &mut Vec<List>)
+    ensures {
+        (taken : _) × (to.new ≡ to.old ++ taken) × (length taken ≡ count)
+          × (specs.each_some taken ++ lists.new ≡ lists.old)
+    }
+{
+    for _group in 0..count {
+        match lists.next() {
+            Some(Some(list)) => to.push(list),
+            _ => panic!("a group of the frame wasn't recorded"),
+        }
+    }
 }
 
 fn queue_index(queue: QueueKind) -> usize

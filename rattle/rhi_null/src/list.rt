@@ -10,6 +10,9 @@ use rhi::command::{
 use rhi::resource::{BufferRange, ComputePipeline, GraphicsPipeline, Handle, ResourceRange, TextureRange};
 use rhi_model::{Command, Queue};
 
+ghost { from Rattle.rhi.specs use Touches, buffer_use, touched, view_use };
+ghost { from Rattle.rhi.types use CopySrc };
+
 #[derive(Drop)]
 pub struct NullList {
     queue: Queue,
@@ -18,7 +21,9 @@ pub struct NullList {
 }
 
 impl NullList {
-    pub(crate) fn new(queue: Queue) -> NullList {
+    pub(crate) fn new(queue: Queue) -> NullList
+        ensures { result.commands ≡ [] }
+    {
         NullList { queue, commands: Vec::new(), indices: None }
     }
 
@@ -26,12 +31,10 @@ impl NullList {
         &self.commands
     }
 
-    /// Records an access without a command that makes it, for tests.
-    pub fn declare(&mut self, used: &Use) {
-        self.touch(used.resource, used.access);
-    }
-
-    fn touch(&mut self, resource: ResourceRange, use_as: Access) {
+    fn touch(&mut self, resource: ResourceRange, use_as: Access)
+        ensures one { specs.Adds self.old (touched [ record { resource = resource; access = use_as } ]) self.new }
+        ensures some { Touches specs.Adds self.old self.new }
+    {
         let meaning = rhi_semantics::meaning(use_as);
         self.commands.push(Command::Access(rhi_model::Access {
             queue: self.queue,
@@ -42,14 +45,18 @@ impl NullList {
         }));
     }
 
-    fn read_indices(&mut self) {
+    fn read_indices(&mut self)
+        ensures { Touches specs.Adds self.old self.new }
+    {
         if let Some(indices) = self.indices {
             self.touch(whole_buffer(indices), Access::IndexRead);
         }
     }
 
     /// Shader stages don't wait for each other, so each reads by itself.
-    fn read_in_each(&mut self, resource: ResourceRange, stages: Stages) {
+    fn read_in_each(&mut self, resource: ResourceRange, stages: Stages)
+        ensures { Touches specs.Adds self.old self.new }
+    {
         if stages.vertex {
             self.touch(resource, Access::ShaderRead(Stages::VERTEX));
         }
@@ -62,7 +69,9 @@ impl NullList {
     }
 }
 
-fn whole_view(view: TextureView) -> ResourceRange {
+fn whole_view(view: TextureView) -> ResourceRange
+    ensures { result ≡ (view_use view CopySrc).resource }
+{
     ResourceRange::Texture(TextureRange {
         texture: view.texture,
         first_mip: view.mip,
@@ -72,11 +81,16 @@ fn whole_view(view: TextureView) -> ResourceRange {
     })
 }
 
-fn whole_buffer(range: BufferRange) -> ResourceRange {
+fn whole_buffer(range: BufferRange) -> ResourceRange
+    ensures { result ≡ (buffer_use range CopySrc).resource }
+{
     ResourceRange::Buffer(range.buffer)
 }
 
 impl CommandList for NullList {
+    ghost Fresh = { λ list. list.commands ≡ [] };
+    ghost Adds = { specs.Adds };
+
     fn begin_rendering(&mut self, desc: &RenderingDesc) {
         for color in &desc.colors {
             self.touch(whole_view(color.view), Access::RenderTarget(color.load));

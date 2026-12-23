@@ -117,6 +117,9 @@ fn length_of(range: &Range<u32>) -> u32 {
 }
 
 impl CommandList for VulkanList {
+    ghost Fresh = { λ _. ⊤ };
+    ghost Adds = { λ _ _ _. ⊤ };
+
     fn begin_rendering(&mut self, desc: &RenderingDesc) {
         let mut colors = Vec::new();
         for color in &desc.colors {

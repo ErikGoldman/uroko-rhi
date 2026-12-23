@@ -1,10 +1,13 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from RattleGenerated.Prelude use List, length, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌≡◌
+from RattleGenerated.Prelude use List, length, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
+from Rattle.alloc.contracts use vec-into_iter-IntoIter-read-Hidden
 from Rattle.rhi.types use backend-Wait as Wait, command-Barrier as Barrier, command-Use as Use
 from Rattle.rhi_framegraph.crate.given use
-    frames-delete_after-given, recording-chunks-given,
+    frames-delete_after-given, frames-impl-Frames-D-begin-given, frames-impl-Frames-D-run-given, recording-chunks-given, recording-impl-Group-D-record-given,
+    recording-in_order-given, recording-new_group-given, recording-record_uploads-given, recording-split-given,
+    recording-submissions-given, recording-take_lists-given,
     planner-any_overlap-given, planner-impl-Planner-track-given, planner-overlaps_any-given, planner-plan_pass-given,
     planner-plan_passes-given, planner-restore-given, planner-with_later_readers-given, tracked-await_row-given,
     tracked-impl-Tracked-after-given, tracked-impl-Tracked-all_have-given, tracked-impl-Tracked-await_parts-given,
@@ -12,10 +15,14 @@ from Rattle.rhi_framegraph.crate.given use
     tracked-new_parts-given, tracked-new_row-given, tracked-refusing_in-given, tracked-row_after-given,
     tracked-row_barriers-given, tracked-row_has-given
 from Rattle.rhi_framegraph.specs use
-    LayersHave, Planned, RowHas, Uses, any_overlap, covers_stages, each_until, has_stages, is_waited_for, joined, layer_barriers, layer_waits,
-    layers_after, new_parts, new_row, no_layer_refuses, no_part_refuses, overlaps_any, padding, place_of, restored,
-    row_after, row_barriers, row_waits, values_of, within
-from Rattle.rhi_framegraph.types use planner-Pass as Pass
+    All, Fits, Held, InPlace, IsAt, IsUpload, LayersHave, Planned, Plans, RowHas, Submits, Uses, any_overlap,
+    covers_stages, each_some, each_until, has_stages, is_waited_for, joined, layer_barriers, layer_waits,
+    layers_after, new_parts, new_row, no_layer_refuses, no_part_refuses, overlaps_any, padding, place_of,
+    planned_in, restored, row_after, row_barriers, row_waits, values_of, within
+from Rattle.rhi_framegraph.types use
+    planner-Batch as Batch, planner-Pass as Pass, planner-Plan as Plan, planner-PlannedPass as PlannedPass,
+    planner-Planner as Planner, recording-GroupPass as GroupPass
+from Rattle.std.contracts use collections-vec_deque-VecDeque-read-Hidden
 
 -- ---- One resource
 
@@ -159,4 +166,78 @@ frames-delete_after = record {
 abbrev pub recording-chunks {𝓁} : recording-chunks-given {𝓁, _}
 recording-chunks = record {
   loop-pass = λ now. (joined now.done ++ now.last) ++ now.pass-iterator ≡ now.args.passes;
+}
+
+-- ---- Recording
+
+abbrev pub recording-impl-Group-D-record {𝓁} : (g : _) → recording-impl-Group-D-record-given {𝓁, _} g
+recording-impl-Group-D-record g = record {
+  loop-pass = λ now. (done : List GroupPass) × (now.passes ≡ done ++ now.pass-iterator)
+    × Held g.D-List-CommandList.Fresh g.D-List-CommandList.Adds (planned_in done) now.list;
+}
+
+abbrev pub recording-record_uploads {𝓁} : (g : _) → recording-record_uploads-given {𝓁, _} g
+recording-record_uploads g = record {
+  loop-pass = λ now. (done : List PlannedPass) × (now.planned.now ≡ done ++ now.pass-iterator)
+    × Held g.D-List-CommandList.Fresh g.D-List-CommandList.Adds done now.list;
+}
+
+abbrev pub recording-new_group {𝓁} : (g : _) → recording-new_group-given {𝓁, _} g
+recording-new_group g = record {
+  loop-planned = λ now. planned_in now.own ++ now.planned-iterator ≡ now.args.planned;
+}
+
+abbrev pub recording-split {𝓁} : (g : _) → recording-split-given {𝓁, _} g
+recording-split g = record {
+  loop-batch = λ now. (chunks : List (List PlannedPass)) × (done : List Batch)
+    × (now.args.plan.batches ≡ done ++ now.batch-iterator)
+    × Fits (Held g.D-List-CommandList.Fresh g.D-List-CommandList.Adds) now.orders chunks done
+    × All (λ group. IsAt chunks group.index group.passes) now.groups × (length now.groups ≡ length chunks);
+  loop-some = λ now. (chunks placed : List (List PlannedPass)) × (done : List Batch)
+    × (now.args.plan.batches ≡ done ++ now.batch-iterator)
+    × Fits (Held g.D-List-CommandList.Fresh g.D-List-CommandList.Adds) now.orders chunks done
+    × (chunks ≡ placed ++ now.some-iterator)
+    × All (λ group. IsAt placed group.index group.passes) now.groups × (length now.groups ≡ length placed);
+}
+
+abbrev pub recording-in_order {𝓁} : (g : _) → recording-in_order-given {𝓁, _} g
+recording-in_order g = record {
+  loop-_group = λ now. (chunks : List (List PlannedPass))
+    → InPlace (Held g.D-List-CommandList.Fresh g.D-List-CommandList.Adds) now.lists chunks;
+  loop-group = λ now. (chunks : List (List PlannedPass))
+    → All (λ group. IsAt chunks group.index group.passes) now.args.recorded
+    → All (λ group. IsAt chunks group.index group.passes) now.group-iterator
+      × InPlace (Held g.D-List-CommandList.Fresh g.D-List-CommandList.Adds) now.lists chunks;
+}
+
+abbrev pub recording-take_lists {𝓁} : ⦃the-vec-into_iter-IntoIter-read : vec-into_iter-IntoIter-read-Hidden {𝓁}⦄ → (g : _)
+    → recording-take_lists-given {𝓁, _} g
+recording-take_lists g = record {
+  loop-_group = λ now. (taken : List _) × (now.to.old ≡ now.args.to.old ++ taken) × (length taken ≡ now._group)
+    × (now._group ≤ now.count) × (each_some taken ++ now.lists.old ≡ now.args.lists.old);
+}
+
+abbrev pub recording-submissions {𝓁} : (g : _) → recording-submissions-given {𝓁, _} g
+recording-submissions g = record {
+  loop-order = λ now. (chunks : List (List PlannedPass)) (batches : List Batch)
+    → Fits (Held g.D-List-CommandList.Fresh g.D-List-CommandList.Adds) now.args.outline.orders chunks batches
+    → All (λ group. IsAt chunks group.index group.passes) now.args.recorded
+    → (done left : List Batch) × (rest : List (List PlannedPass)) × (batches ≡ done ++ left)
+      × Submits (Held g.D-List-CommandList.Fresh g.D-List-CommandList.Adds) now.submissions done
+      × Fits (Held g.D-List-CommandList.Fresh g.D-List-CommandList.Adds) now.order-iterator rest left
+      × InPlace (Held g.D-List-CommandList.Fresh g.D-List-CommandList.Adds) now.lists rest;
+}
+
+abbrev pub frames-impl-Frames-D-begin {𝓁} : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → (g : _)
+    → frames-impl-Frames-D-begin-given {𝓁, _} g
+frames-impl-Frames-D-begin g = record { loop-upload = λ now. All IsUpload now.all }
+
+abbrev pub frames-impl-Frames-D-run {𝓁} : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → (g : _)
+    → frames-impl-Frames-D-run-given {𝓁, _} g
+frames-impl-Frames-D-run g = record {
+  loop-group = λ now. (before : Planner) × (uploads : List Pass) × (plan : Plan) × (chunks : List (List PlannedPass))
+    × Plans before (uploads ++ now.passes.now) plan now.self.old.planner
+    × Fits (Held g.D-List-CommandList.Fresh g.D-List-CommandList.Adds) now.outline.orders chunks plan.batches
+    × All (λ group. IsAt chunks group.index group.passes) now.group-iterator
+    × All (λ group. IsAt chunks group.index group.passes) now.recorded;
 }

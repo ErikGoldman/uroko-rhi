@@ -9,6 +9,8 @@ from native.List use get_elem?
 
 pub mod Ring
 pub from Ring use *
+pub mod Recording
+pub from Recording use *
 pub mod Lemmas
 
 abbrev pub phase_of : Option Slot → Option Phase

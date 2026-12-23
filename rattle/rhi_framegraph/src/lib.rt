@@ -5,6 +5,7 @@
 mod frames;
 mod gpu;
 mod part;
+mod pass_list;
 mod planner;
 mod precache;
 mod recording;
@@ -15,6 +16,7 @@ mod uploads;
 pub use frames::{FrameError, Frames};
 pub use gpu::{Alive, Gpu, Object};
 pub use part::Place;
+pub use pass_list::PassList;
 pub use planner::{Batch, Pass, Plan, PlanError, PlannedPass, Planner, Signalled, timeline_of};
 pub use precache::UsedPipelines;
 pub use recording::{Group, Outline, Recorded, Recorder};

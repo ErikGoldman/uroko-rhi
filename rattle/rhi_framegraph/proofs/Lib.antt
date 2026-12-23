@@ -6,6 +6,13 @@ from std.List use append-nil, append_assoc
 
 pub mod Listing
 pub mod Planning
+pub mod PassLists
+pub mod Recording
+pub mod Recorded
+pub from Recorded use *
+pub mod Begun
+pub from Begun use *
+pub from PassLists use *
 
 from Rattle.rhi_framegraph.crate.proofs.Listing use joined_pushed
 

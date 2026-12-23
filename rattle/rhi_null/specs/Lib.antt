@@ -1,0 +1,10 @@
+-- What the null list holds, which the checker reads.
+
+from RattleGenerated.Prelude use List, ◌++◌, ◌≡◌
+from Rattle.rhi.specs use Step
+from Rattle.rhi_null.types use list-NullList as NullList
+from Rattle.rhi_semantics.specs use events
+
+pub record Adds (before : NullList) (steps : List Step) (after : NullList) : Type 0 where
+  pub queue_kept : after.queue ≡ before.queue
+  pub commands_are : after.commands ≡ before.commands ++ events before.queue steps

@@ -1,0 +1,48 @@
+-- What a command list has recorded. A backend's list may be a handle to memory that no proof can see, so the backend
+-- says what each call adds, by relations of its own.
+
+from RattleGenerated.Prelude use List, [], ℕ, ◌++◌, ◌∷◌
+from Rattle.rhi.types use
+    Buffer, CopyDst, CopySrc, Texture, command-Access as Access, command-Barrier as Barrier,
+    command-TextureView as TextureView, command-Use as Use, resource-BufferRange as BufferRange
+
+pub data Step : Type 0 where
+  Synced : Barrier → Step
+  -- A command touches a resource.
+  Touched : Use → Step
+
+abbrev pub synced : List Barrier → List Step
+synced [] = []
+synced (first ∷ rest) = Synced first ∷ synced rest
+
+abbrev pub touched : List Use → List Step
+touched [] = []
+touched (first ∷ rest) = Touched first ∷ touched rest
+
+-- `Adds before steps after` says that a list went from one state to the other by recording the steps.
+abbrev pub Adding : Type 0 → Type 1
+Adding L = L → List Step → L → Type 0
+
+-- Some work, but no barrier.
+abbrev pub Touches : {L : Type 0} → Adding L → (before after : L) → Type 0
+Touches Adds before after = (uses : List Use) × Adds before (touched uses) after
+
+-- Any number of calls.
+pub data Records {L : Type 0} (Adds : Adding L) (start : L) : List Step → L → Type 0 where
+  nothing : Records Adds start [] start
+  more : {done steps : List Step} {now after : L} → Records Adds start done now → Adds now steps after
+      → Records Adds start (done ++ steps) after
+
+abbrev pub buffer_use : BufferRange → Access → Use
+buffer_use it access = record { resource = Buffer it.buffer; access = access }
+
+abbrev pub view_use : TextureView → Access → Use
+view_use view access = record {
+  resource = Texture (record {
+    texture = view.texture; first_mip = view.mip; mips = 1; first_layer = view.layer; layers = 1;
+  });
+  access = access;
+}
+
+abbrev pub copies : (from to : Use) → List Step
+copies from to = [ Touched from, Touched to ]

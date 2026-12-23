@@ -9,3 +9,4 @@ pub mod Passes
 pub mod Frames
 pub mod Safety
 pub mod Timing
+pub mod Recording

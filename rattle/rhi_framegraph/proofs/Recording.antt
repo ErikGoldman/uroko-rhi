@@ -1,0 +1,173 @@
+-- Lemmas on lists that hold passes, which cite no goal.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], length, refl, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≢◌, ◌∷◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_front, at_set
+from Rattle.rhi.specs use Adding, Step, synced, touched
+from Rattle.rhi.types use backend-QueueKind as QueueKind, backend-Signal as Signal, backend-Submission as Submission, command-Use as Use
+from Rattle.rhi_framegraph.specs use
+    All, AllHold, Fits, Held, HeldBy, Holds, InPlace, IsAt, IsSubmission, OrderOf, PassAdded, Submits, Works, each_some,
+    joined, more, planned_in
+use Rattle.rhi_framegraph.specs as specs
+from Rattle.rhi_framegraph.types use
+    planner-Batch as Batch, planner-PlannedPass as PlannedPass, recording-GroupPass as GroupPass, recording-Order as Order
+from native.List use get_elem?, length-append, set
+from std.List use append-nil, append_assoc
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What a list may hold, in the lemmas that don't look inside.
+abbrev pub Holding : Type 0 → Type 1
+Holding L = List PlannedPass → L → Type 0
+
+pub all_pushed : {A : Type 0} (P : A → Type 0) (list : List A) (last : A) → All P list → P last → All P (list ++ [ last ])
+all_pushed _ [] _ _ it = (it, tt)
+all_pushed P (_ ∷ rest) last (first, others) it = (first, all_pushed P rest last others it)
+
+pub all_mapped : {A : Type 0} {P Q : A → Type 0} (list : List A) → ((it : A) → P it → Q it) → All P list → All Q list
+all_mapped [] _ _ = tt
+all_mapped (first ∷ rest) f (it, others) = (f first it, all_mapped rest f others)
+
+pub same_pushed : {A B : Type 0} (some : List A) (others : List B) {one : A} {other : B} → length some ≡ length others
+    → length (some ++ [ one ]) ≡ length (others ++ [ other ])
+same_pushed some others {one} {other} same =
+    length-append some [ one ] ∙ ap (λ n. n + 1) same ∙ sym (length-append others [ other ])
+
+pub planned_pushed : (list : List GroupPass) (last : GroupPass)
+    → planned_in (list ++ [ last ]) ≡ planned_in list ++ [ last.planned ]
+planned_pushed [] _ = refl
+planned_pushed (first ∷ rest) last = ap (λ l. first.planned ∷ l) (planned_pushed rest last)
+
+pub one_more : {L : Type 0} {Fresh : L → Type 0} {Adds : Adding L} {passes : List PlannedPass} {now after : L}
+    (planned : PlannedPass) → Held Fresh Adds passes now → (uses : List Use) × PassAdded Adds now planned uses after
+    → Held Fresh Adds (passes ++ [ planned ]) after
+one_more planned (_, held) (uses, added) = (_, specs.another planned uses held added)
+
+-- ---- Groups and their places
+
+-- A place stays the same as more chunks follow.
+pub stays_at : (chunks : List (List PlannedPass)) (more_ : List (List PlannedPass)) (index : ℕ) (passes : List GroupPass)
+    → IsAt chunks index passes → IsAt (chunks ++ more_) index passes
+stays_at chunks more_ index passes is = at_front chunks more_ index (at_bound chunks index is) ∙ is
+
+pub placed : (chunks : List (List PlannedPass)) (index : ℕ) (passes : List GroupPass) → index ≡ length chunks
+    → IsAt (chunks ++ [ planned_in passes ]) index passes
+placed chunks index passes is =
+    ap (get_elem? (chunks ++ [ planned_in passes ])) is ∙ at_end chunks (planned_in passes)
+
+pushed_none : {A : Type 0} (list : List (Option A)) (index : ℕ) {x : A} → get_elem? (list ++ [ None ]) index ≡ Some (Some x)
+    → get_elem? list index ≡ Some (Some x)
+pushed_none [] zero is = absurd (grind only is)
+pushed_none [] (suc _) is = absurd (grind only is)
+pushed_none (_ ∷ _) zero is = is
+pushed_none (_ ∷ rest) (suc index) is = pushed_none rest index is
+
+pub nothing_pushed : {L : Type 0} (H : Holding L) (lists : List (Option L)) (chunks : List (List PlannedPass))
+    → InPlace H lists chunks → InPlace H (lists ++ [ None ]) chunks
+nothing_pushed H lists chunks right index list found = right index list (pushed_none lists index found)
+
+pub put_in_place : {L : Type 0} (H : Holding L) (lists : List (Option L)) (chunks : List (List PlannedPass)) (at : ℕ)
+    (list : L) (passes : List PlannedPass) → get_elem? chunks at ≡ Some passes → H passes list
+    → InPlace H lists chunks → InPlace H (set lists at (Some list)) chunks
+put_in_place H lists chunks at list passes there held right index other found =
+    elim (at_set lists at index (Some list) found) [
+        inl here ↦ (passes, ap (get_elem? chunks) here.0 ∙ there,
+          subst (H passes) (sym (let same : Some other ≡ Some list = here.1 in grind only same)) held)
+      | inr elsewhere ↦ right index other elsewhere.1
+    ]
+
+-- ---- Orders
+
+pub order_pushed : {L : Type 0} {H : Holding L} {orders : List (Order L)} {chunks : List (List PlannedPass)}
+    {batches : List Batch} (order : Order L) (own : List (List PlannedPass)) (batch : Batch) → Fits H orders chunks batches
+    → OrderOf H order own batch → Fits H (orders ++ [ order ]) (chunks ++ own) (batches ++ [ batch ])
+order_pushed {H} order own batch specs.none it =
+    subst (λ c. Fits H [ order ] c [ batch ]) (append-nil own) (specs.some order own batch it specs.none)
+order_pushed {H} order own batch (specs.some {orders} {chunks} {batches} first its first_batch right rest) it =
+    subst (λ c. Fits H (first ∷ (orders ++ [ order ])) c (first_batch ∷ (batches ++ [ batch ])))
+      (sym (append_assoc its chunks own))
+      (specs.some first its first_batch right (order_pushed order own batch rest it))
+
+pub fits_nothing : {L : Type 0} {H : Holding L} {orders : List (Order L)} {chunks : List (List PlannedPass)}
+    {batches : List Batch} → orders ≡ [] → Fits H orders chunks batches → batches ≡ []
+fits_nothing _ specs.none = refl
+fits_nothing is (specs.some _ _ _ _ _) = absurd (grind only is)
+
+pub record FitsFirst {L : Type 0} (H : Holding L) (order : Order L) (orders : List (Order L))
+    (chunks : List (List PlannedPass)) (batches : List Batch) : Type 0 where
+  pub own : List (List PlannedPass)
+  pub others : List (List PlannedPass)
+  pub batch : Batch
+  pub later : List Batch
+  pub chunks_are : chunks ≡ own ++ others
+  pub batches_are : batches ≡ batch ∷ later
+  pub right : OrderOf H order own batch
+  pub rest : Fits H orders others later
+
+pub fits_first : {L : Type 0} {H : Holding L} (order : Order L) (orders : List (Order L)) {all : List (Order L)}
+    {chunks : List (List PlannedPass)} {batches : List Batch} → all ≡ order ∷ orders → Fits H all chunks batches
+    → FitsFirst H order orders chunks batches
+fits_first _ _ is specs.none = absurd (grind only is)
+fits_first {H} order orders is (specs.some {orders = others} {chunks} {batches} first own batch right rest) = record {
+  own = own;
+  others = chunks;
+  batch = batch;
+  later = batches;
+  chunks_are = refl;
+  batches_are = refl;
+  right = subst (λ o. OrderOf H o own batch) (grind only is) right;
+  rest = subst (λ o. Fits H o chunks batches) (grind only is) rest;
+}
+
+-- ---- Submissions
+
+pub each_some_pushed : {A : Type 0} (list : List A) (last : A) → each_some (list ++ [ last ]) ≡ each_some list ++ [ Some last ]
+each_some_pushed [] _ = refl
+each_some_pushed (first ∷ rest) last = ap (λ l. Some first ∷ l) (each_some_pushed rest last)
+
+-- The lists that are next in line hold the chunks that are next.
+pub taken_hold : {L : Type 0} (H : Holding L) (taken : List L) (rest : List (Option L)) (own later : List (List PlannedPass))
+    → length taken ≡ length own → InPlace H (each_some taken ++ rest) (own ++ later)
+    → AllHold H taken own × InPlace H rest later
+taken_hold _ [] _ [] _ _ right = (refl, right)
+taken_hold _ [] _ (_ ∷ _) _ same _ = absurd (omega only same)
+taken_hold _ (_ ∷ _) _ [] _ same _ = absurd (omega only same)
+taken_hold H (first ∷ taken) rest (chunk ∷ own) later same right =
+    let (passes, there, held) = right 0 first refl in
+    let (others, after) = taken_hold H taken rest own later (omega only same) (λ index. right (suc index)) in
+    ((chunk, own, refl, subst (λ p. H p first) (let is : Some chunk ≡ Some passes = there in grind only is) held, others),
+      after)
+
+pub order_submitted : {L : Type 0} (H : Holding L) (order : Order L) (own : List (List PlannedPass)) (batch : Batch)
+    (first taken : List L) {lists : List L} {signals : List Signal} → lists ≡ first ++ taken
+    → signals ≡ [ order.batch.signal ] → OrderOf H order own batch
+    → ((order.uploads ≡ None) × (first ≡ [])) ⊎ ((list : L) × (order.uploads ≡ Some list) × (first ≡ [ list ]))
+    → AllHold H taken own
+    → IsSubmission H (order.batch.queue, record {
+        lists = lists; waits = order.batch.waits; signals = signals;
+        acquired = order.batch.acquired; presented = order.batch.presented;
+      }) batch
+order_submitted H order own batch first taken {lists} lists_are signals_are it uploads hold =
+    let (chunks, lists_hold, passes_are) = held in
+    record {
+      chunks = chunks;
+      lists_hold = subst (λ l. AllHold H l chunks) (sym lists_are) lists_hold;
+      passes_are = passes_are;
+      queue_is = ap (λ b. b.queue) it.batch_is;
+      waits_are = ap (λ b. b.waits) it.batch_is;
+      signals_are = signals_are ∙ ap (λ b. [ b.signal ]) it.batch_is;
+      acquired_are = ap (λ b. b.acquired) it.batch_is;
+      presented_are = ap (λ b. b.presented) it.batch_is;
+    }
+  where
+    held : (chunks : List (List PlannedPass)) × AllHold H (first ++ taken) chunks × (batch.passes ≡ joined chunks)
+    held = elim uploads [
+        inl none ↦ (own, subst (λ f. AllHold H (f ++ taken) own) (sym none.1) hold,
+          it.passes_are ∙ ap (λ u. u ++ joined own)
+            (subst (HeldBy H it.uploaded) none.0 it.uploads_held))
+      | inr some ↦ (it.uploaded ∷ own,
+          subst (λ f. AllHold H (f ++ taken) (it.uploaded ∷ own)) (sym some.2)
+            (it.uploaded, own, refl, subst (HeldBy H it.uploaded) some.1 it.uploads_held, hold),
+          it.passes_are)
+      ]

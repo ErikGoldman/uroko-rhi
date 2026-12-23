@@ -1,0 +1,52 @@
+-- What the null list's calls add up to.
+
+from RattleGenerated.Prelude use List, [], refl, ◌++◌, ◌≡◌, ◌∷◌
+from Rattle.rhi.specs use Records, Step, Touched, Touches, touched
+from Rattle.rhi.specs.Recording use more as and_more, nothing
+from Rattle.rhi.types use command-Barrier as Barrier, command-Use as Use
+from Rattle.rhi_model.types use stream-Command as Command, stream-Queue as Queue
+use Rattle.rhi_model.types as model
+from Rattle.rhi_null.specs use Adds
+from Rattle.rhi_null.types use list-NullList as NullList
+from Rattle.rhi_semantics.specs use event, events
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub events_joined : (on : Queue) (some more : List Step) → events on (some ++ more) ≡ events on some ++ events on more
+events_joined _ [] _ = refl
+events_joined on (first ∷ rest) more = ap (λ l. event on first ∷ l) (events_joined on rest more)
+
+pub touched_joined : (some more : List Use) → touched (some ++ more) ≡ touched some ++ touched more
+touched_joined [] _ = refl
+touched_joined (first ∷ rest) more = ap (λ l. Touched first ∷ l) (touched_joined rest more)
+
+pub touches_nothing : (before after : NullList) → after.queue ≡ before.queue → after.commands ≡ before.commands
+    → Touches Adds before after
+touches_nothing before _ queue_is same = ([], record { queue_kept = queue_is; commands_are = same ∙ sym (append-nil before.commands) })
+
+pub touches_more : {before now after : NullList} → Touches Adds before now → Touches Adds now after
+    → Touches Adds before after
+touches_more {before} {now} {after} (some, adds) (more, adds_more) =
+    (some ++ more, record {
+      queue_kept = adds_more.queue_kept ∙ adds.queue_kept;
+      commands_are = grind only (adds.commands_are, adds_more.commands_are, adds.queue_kept, touched_joined some more,
+        events_joined before.queue (touched some) (touched more),
+        append_assoc before.commands (events before.queue (touched some)) (events before.queue (touched more)));
+    })
+
+-- The lists that a branch leaves are equal to those that it touched or didn't.
+pub to : {before now after : NullList} → after ≡ now → Touches Adds before now → Touches Adds before after
+to {before} is = subst (Touches Adds before) (sym is)
+
+pub stays : {before after : NullList} → after ≡ before → Touches Adds before after
+stays {before} {after} is = touches_nothing before after (ap (λ l. l.queue) is) (ap (λ l. l.commands) is)
+
+-- The checker reads just what the list's calls recorded.
+pub commands_recorded : {start list : NullList} {steps : List Step} → start.commands ≡ [] → Records Adds start steps list
+    → (list.queue ≡ start.queue) × (list.commands ≡ events start.queue steps)
+commands_recorded {start} fresh nothing = (refl, fresh)
+commands_recorded {start} {list} fresh (and_more {done} {steps} {now} records adds) =
+    let (queue_kept, commands_are) = commands_recorded fresh records in
+    (adds.queue_kept ∙ queue_kept,
+      adds.commands_are ∙ ap (λ on. now.commands ++ events on steps) queue_kept
+        ∙ ap (λ l. l ++ events start.queue steps) commands_are ∙ sym (events_joined start.queue done steps))

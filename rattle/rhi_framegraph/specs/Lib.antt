@@ -7,7 +7,10 @@ pub mod Resources
 pub from Resources use *
 pub mod Planning
 pub from Planning use *
+pub mod Recording
+pub from Recording use *
 pub mod Streams
+pub mod Submitted
 pub mod Lives
 pub mod Runs
 pub mod Lemmas

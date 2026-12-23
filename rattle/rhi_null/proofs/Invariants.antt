@@ -1,0 +1,29 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use ◌++◌, ◌≡◌
+from Rattle.rhi.specs use Touches, synced
+from Rattle.rhi_null.crate.given use
+    list-impl-CommandList-for-NullList-barrier-given, list-impl-CommandList-for-NullList-begin_rendering-given,
+    list-impl-CommandList-for-NullList-declare_shader_access-given
+from Rattle.rhi_null.specs use Adds
+from Rattle.rhi_semantics.specs use events
+
+abbrev pub list-impl-CommandList-for-NullList-barrier {𝓁} : list-impl-CommandList-for-NullList-barrier-given {𝓁, _}
+list-impl-CommandList-for-NullList-barrier = record {
+  loop-barrier = λ now. (now.self.old.queue ≡ now.args.self.old.queue)
+    × (now.self.old.commands ++ events now.args.self.old.queue (synced now.barrier-iterator)
+      ≡ now.args.self.old.commands ++ events now.args.self.old.queue (synced now.barriers.now));
+}
+
+abbrev pub list-impl-CommandList-for-NullList-declare_shader_access {𝓁}
+    : list-impl-CommandList-for-NullList-declare_shader_access-given {𝓁, _}
+list-impl-CommandList-for-NullList-declare_shader_access = record {
+  loop-used = λ now. Touches Adds now.args.self.old now.self.old;
+}
+
+abbrev pub list-impl-CommandList-for-NullList-begin_rendering {𝓁}
+    : list-impl-CommandList-for-NullList-begin_rendering-given {𝓁, _}
+list-impl-CommandList-for-NullList-begin_rendering = record {
+  loop-color = λ now. Touches Adds now.args.self.old now.self.old;
+}

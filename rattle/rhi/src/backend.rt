@@ -159,7 +159,8 @@ pub trait Device {
     fn create_pool(&self, queue: QueueKind) -> Result<Self::Pool, DeviceError>;
     /// Takes back the memory of all of the pool's lists. Call this only once the GPU is done with them.
     fn reset_pool(&self, pool: &mut Self::Pool) -> Result<(), DeviceError>;
-    fn begin_list(&self, pool: &mut Self::Pool) -> Result<Self::List, DeviceError>;
+    fn begin_list(&self, pool: &mut Self::Pool) -> Result<Self::List, DeviceError>
+        ensures { (list : _) → result ≡ Ok list → Self-List-CommandList.Fresh list };
     fn submit(&self, queue: QueueKind, submission: Submission<Self::List>) -> Result<(), DeviceError>;
 
     fn create_surface(&self, window: NativeWindow, width: u32, height: u32) -> Result<Self::Surface, SurfaceError>;

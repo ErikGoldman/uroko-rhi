@@ -20,7 +20,7 @@ use rhi::resource::{
     AddressMode, Buffer, BufferDesc, BufferRange, Compare, ComputePipeline, Filter, Format, GraphicsPipeline, Handle,
     ResourceRange, Sampler, SamplerDesc, StorageImage, Texture, TextureDesc, TextureKind, TextureRange,
 };
-use rhi_framegraph::{Frames, Gpu, Pass, Recorder};
+use rhi_framegraph::{Frames, Gpu, Pass, PassList, Recorder};
 use rhi_null::Null;
 use rhi_vulkan::Vulkan;
 
@@ -255,18 +255,27 @@ fn quad(color: [f32; 4], sides: [f32; 4], depth: f32) -> Vec<u8> {
     [&color[..], &sides[..], &[depth][..]].concat().iter().flat_map(|number| number.to_le_bytes()).collect()
 }
 
-fn send<L: CommandList>(list: &mut L, bytes: &[u8]) {
+fn send<L: CommandList>(list: &mut PassList<L>, bytes: &[u8])
+    ensures { list.new.start ≡ list.old.start }
+{
     assert!(bytes.len() <= PUSH_CONSTANT_BYTES);
     list.push_constants(bytes);
 }
 
+fn draw_quad<L: CommandList>(list: &mut PassList<L>, constants: &[u8])
+    ensures { list.new.start ≡ list.old.start }
+{
+    send(list, constants);
+    list.draw(0..4, 0..1);
+}
+
 impl Scene {
-    fn draw_quads<L: CommandList>(&self, list: &mut L) {
+    fn draw_quads<L: CommandList>(&self, list: &mut PassList<L>)
+        ensures { list.new.start ≡ list.old.start }
+    {
         // The far one's right edge halves a column of texels, and the near one covers a half of what is behind it.
-        for quad in [quad([0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 10.5 / 16.0, 0.75], 0.5), quad([1.0, 0.0, 0.0, 0.4], [0.25, 0.25, 0.5, 0.5], 0.25)] {
-            send(list, &quad);
-            list.draw(0..4, 0..1);
-        }
+        draw_quad(list, &quad([0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 10.5 / 16.0, 0.75], 0.5));
+        draw_quad(list, &quad([1.0, 0.0, 0.0, 0.4], [0.25, 0.25, 0.5, 0.5], 0.25));
     }
 
     fn attachment(&self, texture: Handle<Texture>, clear: [f32; 4], resolve: Option<Handle<Texture>>) -> Attachment {
@@ -291,7 +300,7 @@ impl Scene {
 }
 
 impl<L: CommandList> Recorder<L> for Scene {
-    fn record(&mut self, pass: usize, list: &mut L) {
+    fn record(&mut self, pass: usize, list: &mut PassList<L>) {
         let whole = |buffer: Handle<Buffer>| BufferRange { buffer, offset: 0, size: RESULT_BYTES };
         let far = [1.0, 0.0, 0.0, 0.0];
         match pass {
