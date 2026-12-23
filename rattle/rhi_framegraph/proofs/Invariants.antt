@@ -10,16 +10,16 @@ from Rattle.rhi_framegraph.crate.given use
     recording-record_uploads-given, recording-split-given, recording-submissions-given, recording-submit-given,
     recording-take_lists-given, overlaps-any_overlap-given, planner-impl-Planner-track-given,
     overlaps-overlaps_any-given, planner-plan_pass-given, planner-plan_passes-given, planner-restore-given,
-    readers-next_reads-given, tracked-await_row-given, tracked-impl-Tracked-after-given,
-    tracked-impl-Tracked-all_have-given, tracked-impl-Tracked-await_parts-given, tracked-impl-Tracked-barriers-given,
-    tracked-impl-Tracked-refusing-given, tracked-is_waited_for-given, tracked-new_parts-given, tracked-new_row-given,
-    tracked-refusing_in-given, tracked-row_after-given, tracked-row_barriers-given, tracked-row_has-given
+    readers-next_reads-given, grid-await_row-given, grid-rows_after-given, grid-all_have-given, grid-await_rows-given,
+    grid-barriers_between-given, grid-is_same_row-given, grid-refusing-given, grid-sameness-given,
+    grid-is_waited_for-given, grid-same_rows-given, grid-same_row-given, grid-refusing_in-given, grid-row_after-given,
+    grid-row_barriers-given, grid-row_has-given
 from Rattle.rhi_framegraph.crate.proofs.Recording use Remaining
 from Rattle.rhi_framegraph.specs use
-    All, AreCallers, Fits, Held, InPlace, LayersHave, Logged, Marks, Planned, RowHas, Submits, Uses, any_overlap,
-    each_some, each_until, is_waited_for, joined, layer_barriers, layer_waits, layers_after, new_parts, new_row,
-    no_layer_refuses, no_part_refuses, overlaps_any, padding, planned_in, planned_of, upload_passes, restored,
-    row_after, row_barriers, row_waits, values_of
+    All, AreCallers, Fits, Held, InPlace, LayersHave, Logged, MarksAll, Planned, RowHas, Submits, Uses, any_overlap,
+    each_some, each_until, is_waited_for, joined, layer_barriers, layer_waits, layers_after, no_layer_refuses,
+    no_part_refuses, overlaps_any, padding, planned_in, planned_of, upload_passes, restored, row_after, row_barriers,
+    row_waits, same_row, same_rows, values_of
 from Rattle.rhi_framegraph.types use
     planner-Batch as Batch, planner-Pass as Pass, planner-PlannedPass as PlannedPass, recording-Chunk as Chunk,
     recording-GroupPass as GroupPass
@@ -28,85 +28,97 @@ from Rattle.std.contracts use collections-vec_deque-VecDeque-read-Hidden
 
 -- ---- One resource
 
-abbrev pub tracked-new_parts {𝓁} : tracked-new_parts-given {𝓁, _}
-tracked-new_parts = record { loop-_layer = λ now. now.parts ≡ new_parts now._layer now.args.mips }
+abbrev pub grid-same_rows {𝓁} : grid-same_rows-given {𝓁, _}
+grid-same_rows = record { loop-_layer = λ now. now.rows ≡ same_rows now._layer now.args.mips now.part.now }
 
-abbrev pub tracked-new_row {𝓁} : tracked-new_row-given {𝓁, _}
-tracked-new_row = record { loop-_mip = λ now. now.row ≡ new_row now._mip }
+abbrev pub grid-same_row {𝓁} : grid-same_row-given {𝓁, _}
+grid-same_row = record { loop-_mip = λ now. now.row ≡ same_row now._mip now.part.now }
 
-abbrev pub tracked-impl-Tracked-refusing {𝓁} : tracked-impl-Tracked-refusing-given {𝓁, _}
-tracked-impl-Tracked-refusing = record {
-  loop-row = λ now. (now.layer + length now.row-iterator ≡ length now.self.now.layers)
+abbrev pub grid-refusing {𝓁} : grid-refusing-given {𝓁, _}
+grid-refusing = record {
+  loop-row = λ now. (now.layer + length now.row-iterator ≡ length now.rows.now)
     × (no_layer_refuses now.window now.access now.layer now.row-iterator ≡ true
-      → no_layer_refuses now.window now.access 0 now.self.now.layers ≡ true);
+      → no_layer_refuses now.window now.access 0 now.rows.now ≡ true);
 }
 
-abbrev pub tracked-impl-Tracked-await_parts {𝓁} : tracked-impl-Tracked-await_parts-given {𝓁, _}
-tracked-impl-Tracked-await_parts = record {
-  loop-row = λ now. (now.layer + length now.row-iterator ≡ length now.self.now.layers)
+abbrev pub grid-await_rows {𝓁} : grid-await_rows-given {𝓁, _}
+grid-await_rows = record {
+  loop-row = λ now. (now.layer + length now.row-iterator ≡ length now.rows.now)
     × (layer_waits now.window now.queue now.layer now.row-iterator now.waits.old
-      ≡ layer_waits now.window now.queue 0 now.self.now.layers now.args.waits.old);
+      ≡ layer_waits now.window now.queue 0 now.rows.now now.args.waits.old);
 }
 
-abbrev pub tracked-impl-Tracked-barriers {𝓁} : tracked-impl-Tracked-barriers-given {𝓁, _}
-tracked-impl-Tracked-barriers = record {
-  loop-row = λ now. (now.layer + length now.row-iterator ≡ length now.self.now.layers)
+abbrev pub grid-barriers_between {𝓁} : grid-barriers_between-given {𝓁, _}
+grid-barriers_between = record {
+  loop-row = λ now. (now.layer + length now.row-iterator ≡ length now.rows.now)
     × (now.barriers ++ layer_barriers now.resource now.window now.step.now now.layer now.row-iterator
-      ≡ layer_barriers now.resource now.window now.step.now 0 now.self.now.layers);
+      ≡ layer_barriers now.resource now.window now.step.now 0 now.rows.now);
 }
 
-abbrev pub tracked-impl-Tracked-all_have {𝓁} : tracked-impl-Tracked-all_have-given {𝓁, _}
-tracked-impl-Tracked-all_have = record {
-  loop-row = λ now. (now.layer + length now.row-iterator ≡ length now.self.now.layers)
+abbrev pub grid-all_have {𝓁} : grid-all_have-given {𝓁, _}
+grid-all_have = record {
+  loop-row = λ now. (now.layer + length now.row-iterator ≡ length now.rows.now)
     × (LayersHave now.window now.step.now now.source now.layer now.row-iterator
-      → LayersHave now.window now.step.now now.source 0 now.self.now.layers);
+      → LayersHave now.window now.step.now now.source 0 now.rows.now);
 }
 
-abbrev pub tracked-impl-Tracked-after {𝓁} : tracked-impl-Tracked-after-given {𝓁, _}
-tracked-impl-Tracked-after = record {
-  loop-row = λ now. (now.layer + length now.row-iterator ≡ length now.self.now.layers)
-    × (now.layers ++ layers_after now.window now.step.now now.layer now.row-iterator
-      ≡ layers_after now.window now.step.now 0 now.self.now.layers);
+abbrev pub grid-rows_after {𝓁} : grid-rows_after-given {𝓁, _}
+grid-rows_after = record {
+  loop-row = λ now. (now.layer + length now.row-iterator ≡ length now.rows.now)
+    × (now.after ++ layers_after now.window now.step.now now.layer now.row-iterator
+      ≡ layers_after now.window now.step.now 0 now.rows.now);
 }
 
-abbrev pub tracked-refusing_in {𝓁} : tracked-refusing_in-given {𝓁, _}
-tracked-refusing_in = record {
+abbrev pub grid-refusing_in {𝓁} : grid-refusing_in-given {𝓁, _}
+grid-refusing_in = record {
   loop-part = λ now. (now.mip + length now.part-iterator ≡ length now.row.now)
     × (no_part_refuses now.window now.access now.mip now.part-iterator ≡ true
       → no_part_refuses now.window now.access 0 now.row.now ≡ true);
 }
 
-abbrev pub tracked-await_row {𝓁} : tracked-await_row-given {𝓁, _}
-tracked-await_row = record {
+abbrev pub grid-await_row {𝓁} : grid-await_row-given {𝓁, _}
+grid-await_row = record {
   loop-part = λ now. (now.mip + length now.part-iterator ≡ length now.row.now)
     × (row_waits now.window now.queue now.mip now.part-iterator now.waits.old
       ≡ row_waits now.window now.queue 0 now.row.now now.args.waits.old);
 }
 
-abbrev pub tracked-is_waited_for {𝓁} : tracked-is_waited_for-given {𝓁, _}
-tracked-is_waited_for = record {
+abbrev pub grid-is_waited_for {𝓁} : grid-is_waited_for-given {𝓁, _}
+grid-is_waited_for = record {
   loop-wait = λ now. is_waited_for now.wait-iterator now.needed ≡ is_waited_for now.waits.now now.needed;
 }
 
-abbrev pub tracked-row_barriers {𝓁} : tracked-row_barriers-given {𝓁, _}
-tracked-row_barriers = record {
+abbrev pub grid-row_barriers {𝓁} : grid-row_barriers-given {𝓁, _}
+grid-row_barriers = record {
   loop-part = λ now. (now.mip + length now.part-iterator ≡ length now.row.now)
     × (now.barriers.old ++ row_barriers now.resource now.window now.step.now now.layer now.mip now.part-iterator
       ≡ now.args.barriers.old ++ row_barriers now.resource now.window now.step.now now.layer 0 now.row.now);
 }
 
-abbrev pub tracked-row_has {𝓁} : tracked-row_has-given {𝓁, _}
-tracked-row_has = record {
+abbrev pub grid-row_has {𝓁} : grid-row_has-given {𝓁, _}
+grid-row_has = record {
   loop-part = λ now. (now.mip + length now.part-iterator ≡ length now.row.now)
     × (RowHas now.window now.step.now now.source now.mip now.part-iterator
       → RowHas now.window now.step.now now.source 0 now.row.now);
 }
 
-abbrev pub tracked-row_after {𝓁} : tracked-row_after-given {𝓁, _}
-tracked-row_after = record {
+abbrev pub grid-row_after {𝓁} : grid-row_after-given {𝓁, _}
+grid-row_after = record {
   loop-part = λ now. (now.mip + length now.part-iterator ≡ length now.row.now)
     × (now.after ++ row_after now.is_used now.window now.step.now now.mip now.part-iterator
       ≡ row_after now.is_used now.window now.step.now 0 now.row.now);
+}
+
+abbrev pub grid-sameness {𝓁} : grid-sameness-given {𝓁, _}
+grid-sameness = record {
+  loop-row = λ now. (now.layers + length now.row-iterator ≡ length now.rows.now)
+    × (now.rows.now ≡ same_rows now.layers now.mips now.part ++ now.row-iterator);
+}
+
+abbrev pub grid-is_same_row {𝓁} : grid-is_same_row-given {𝓁, _}
+grid-is_same_row = record {
+  loop-other = λ now. (now.count + length now.other-iterator ≡ length now.row.now)
+    × (now.row.now ≡ same_row now.count now.part ++ now.other-iterator);
 }
 
 -- ---- The planner
@@ -126,7 +138,7 @@ planner-restore = record {
 abbrev pub overlaps-any_overlap {𝓁} : overlaps-any_overlap-given {𝓁, _}
 overlaps-any_overlap = record {
   loop-at = λ now. (now.at ≤ length now.uses.now) × (any_overlap (drop now.at now.uses.now) ≡ false)
-    × Marks now.seen (drop now.at now.uses.now);
+    × MarksAll now.marks.old (drop now.at now.uses.now);
 }
 
 abbrev pub overlaps-overlaps_any {𝓁} : overlaps-overlaps_any-given {𝓁, _}

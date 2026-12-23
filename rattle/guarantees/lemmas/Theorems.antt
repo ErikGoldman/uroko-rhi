@@ -2,8 +2,10 @@
 --
 -- The first two are about the histories of `Lives.antt`. The last is about whatever comes of a frame's submissions, as the
 -- contracts of the framegraph and of the Vulkan backend describe them, and so shows that those histories leave nothing out.
--- Of the caller's work they ask only that each pass keeps to its declaration (`CallersKeep`).
+-- Of the caller's work they ask only that each pass keeps to its declaration (`CallersKeep`), to which `reading` adds reads
+-- of what was settled if the pass is on the graphics queue.
 
+from Rattle.rhi_framegraph.specs.States use Planner
 from RattleGenerated.Prelude use List, ◌++◌, ◌≡◌
 from Rattle.guarantees.specs.Frames use AllDid, CallersKeep, Did, SubmissionsRun, batches_did, onto
 from Rattle.guarantees.specs.Lemmas.Following use followed
@@ -20,8 +22,8 @@ from Rattle.rhi_framegraph.specs.Lemmas.Timing use never_deadlocks
 from Rattle.rhi_framegraph.specs.Lives use is_odd
 from Rattle.rhi_framegraph.specs.Planning use Plans
 from Rattle.rhi_framegraph.specs.Recording use Held, Submits, upload_passes
-from Rattle.rhi_framegraph.types use
-    planner-Pass as Pass, planner-Plan as Plan, planner-Planner as Planner, uploads-Upload as Upload
+from Rattle.rhi_framegraph.specs.Settling use reading
+from Rattle.rhi_framegraph.types use planner-Pass as Pass, planner-Plan as Plan, uploads-Upload as Upload
 from Rattle.rhi_model.specs.Lemmas.Own use safe_alone
 from Rattle.rhi_model.specs.Lemmas.Safety use safe_is_accepted, safe_is_hazard_free
 from Rattle.rhi_vulkan.specs.Commands use ListAdds, ListFresh
@@ -72,7 +74,8 @@ pub every_frame_is_sound : {at : Memory} {before after : Planner} {history : His
     → Plans before (upload_passes uploads ++ passes) plan after
     → Submits (Held ListFresh ListAdds uploads) submissions plan.batches
     → SubmissionsRun submissions all
-    → ((did : Did) → AllDid uploads passes did → all ≡ batches_did did plan.batches → CallersKeep at uploads passes did)
+    → ((did : Did) → AllDid uploads passes did → all ≡ batches_did did plan.batches
+      → CallersKeep at uploads (reading (subresource at).resource before passes) did)
     → FrameIsSound at after (onto all history)
 every_frame_is_sound {at} {after = after} {history = told} {all = all} lives plans submits ran keep =
     let it = covered plans submits ran in

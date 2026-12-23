@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# How long the planner takes for frames like an engine's.
+#
+#   bazel run -c opt //planner_bench
+rattle_binary(
+    name = "planner_bench",
+    deps = [
+        "//rhi",
+        "//rhi_framegraph",
+        "@rattle//library/std",
+    ],
+)

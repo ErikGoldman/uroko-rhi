@@ -46,13 +46,17 @@ frames.next()?;
   ([bindless.slang](rattle/shaders/bindless.slang)). Buffers are reached by `Gpu::buffer_address`.
 - **Memory that the CPU maps** is written and read through `Frames::write_buffer` and `read_buffer`, which refuse while
   the GPU may use it. `upload_buffer` and `upload_texture` fill everything else, and give an `UploadTicket`.
+- **What is loaded once and then only read**, like most textures and meshes, needn't be listed by every pass that reads
+  it. List it once, whole, as `Access::ShaderRead(Stages::ALL)`, and then call `Frames::settle`. From then on every
+  graphics pass may read it in shaders, and it takes no time in any frame. `Frames::unsettle` undoes that, before
+  something writes it again. The theorems hold as if each of those passes had listed it.
 - **Pipelines** have a handle at once, and compile on whichever thread calls `compile_graphics` or `compile_compute`.
   `graphics_or` gives a fallback until then. `UsedPipelines` lists what to compile before a level starts.
 - **What a device can do** beyond the hardware floor is in `Capabilities`. `Backend::adapters` lists the GPUs.
 
 - **Windows** come from the `window` crate, which gives keys, text, the mouse and focus as `Event`s.
 
-`example/` is a small engine: streamed textures, a shadow map, depth, a compute pass, a thread for each pass, a window to
+`example/` is a small engine: streamed textures, a shadow map, depth, a compute pass, a window to
 fly around in, and a check of the picture without one. `features/` uses each kind of texture and pipeline once, and
 `gpu_driven/` draws what the GPU chooses.
 

@@ -1,0 +1,125 @@
+-- Resources that every pass on the graphics queue may read without naming them. It is as if each of those passes named them:
+-- `reading` adds the reads, and `seen` is what the planner would then remember. `Lemmas.Settled` shows that the plan is the
+-- same.
+
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, false, length, true, ℕ, ◌++◌, ◌<◌, ◌≡◌, ◌∷◌
+from Rattle.rhi.types use
+    Graphics, ShaderRead, command-Access as Access, command-Use as Use, resource-ResourceRange as ResourceRange
+from Rattle.rhi_framegraph.specs.Parts use same_queue
+from Rattle.rhi_framegraph.specs.Planning use Table, key_of
+from Rattle.rhi_framegraph.specs.Resources use IsAll, IsWindow, same_rows
+from Rattle.rhi_framegraph.specs.States use Planner, Tracked
+from Rattle.rhi_framegraph.types use
+    grid-Window as Window, part-Part as Part, part-Place as Place, planner-Pass as Pass, tracked-Settled as Settled
+from Rattle.rhi_semantics.specs use range
+from native.List use get_elem?, set
+
+abbrev pub READ_BY_ALL : Access
+READ_BY_ALL = ShaderRead (record { vertex = true; fragment = true; compute = true })
+
+abbrev pub on_graphics : (value : ℕ) → Place
+on_graphics value = record { queue = Graphics; value = value }
+
+pub record IsReadByAll (part : Part) : Type 0 where
+  pub access_is : part.access ≡ READ_BY_ALL
+  pub value : ℕ
+  pub place_is : part.place ≡ Some (on_graphics value)
+  pub filled : part.is_filled ≡ true
+
+-- `last` is the graphics queue's last value.
+pub record Settles (resource : ResourceRange) (last : ℕ) (before after : Tracked) : Type 0 where
+  pub key_is : before.key ≡ key_of resource
+  pub not_settled : before.settled ≡ None
+  pub not_acquired : before.is_acquired ≡ false
+  pub window : Window
+  pub window_is : IsWindow resource window
+  pub layers : ℕ
+  pub mips : ℕ
+  pub all : IsAll window layers mips
+  pub part : Part
+  pub layers_are : before.layers ≡ same_rows layers mips part
+  pub read : IsReadByAll part
+  pub after_is : after ≡ record before {
+        settled = Some (record { resource = resource; part = part; since = last });
+      }
+
+-- The resource, had each pass on the graphics queue named it.
+abbrev pub as_read : (last : ℕ) → Tracked → Settled → Tracked
+as_read last tracked it = record tracked {
+  settled = None;
+  layers = cond (eqb it.since last) tracked.layers
+    (same_rows (range it.resource).layers (range it.resource).mips
+      (record it.part { place = Some (on_graphics last) }));
+}
+
+pub record Unsettles (last : ℕ) (before after : Tracked) : Type 0 where
+  pub it : Settled
+  pub settled_is : before.settled ≡ Some it
+  pub after_is : after ≡ as_read last before it
+
+-- What is there has the resource's key.
+pub record IsAt (planner : Planner) (resource : ResourceRange) (id : ℕ) : Type 0 where
+  pub number : id ≡ (range resource).resource
+  pub below : id < length planner.resources
+  pub is_its : (tracked : Tracked) → get_elem? planner.resources id ≡ Some (Some tracked)
+      → tracked.key ≡ key_of resource
+
+pub record SettleStep (before : Planner) (resource : ResourceRange) (after : Planner) : Type 0 where
+  pub tracked : Tracked
+  pub next : Tracked
+  pub found : get_elem? before.resources (range resource).resource ≡ Some (Some tracked)
+  pub settles : Settles resource before.signalled.graphics tracked next
+  pub after_is : after ≡ record before { resources = set before.resources (range resource).resource (Some next) }
+
+pub record UnsettleStep (before : Planner) (resource : ResourceRange) (after : Planner) : Type 0 where
+  pub tracked : Tracked
+  pub next : Tracked
+  pub found : get_elem? before.resources (range resource).resource ≡ Some (Some tracked)
+  pub unsettles : Unsettles before.signalled.graphics tracked next
+  pub after_is : after ≡ record before { resources = set before.resources (range resource).resource (Some next) }
+
+-- ---- As if every pass named it
+
+pub record Unnamed : Type 0 where
+  pub tracked : Tracked
+  pub it : Settled
+
+abbrev pub if_settled : Tracked → Option Settled → Option Unnamed
+if_settled _ None = None
+if_settled tracked (Some it) = Some (record { tracked = tracked; it = it })
+
+abbrev pub if_tracked : Option (Option Tracked) → Option Unnamed
+if_tracked (Some (Some tracked)) = if_settled tracked tracked.settled
+if_tracked _ = None
+
+-- The resource at the number, if it is settled.
+abbrev pub unnamed_at : Table → (id : ℕ) → Option Unnamed
+unnamed_at table id = if_tracked (get_elem? table id)
+
+abbrev pub seen_with : Table → (id last : ℕ) → Option Unnamed → Table
+seen_with table _ _ None = table
+seen_with table id last (Some unnamed) = set table id (Some (as_read last unnamed.tracked unnamed.it))
+
+abbrev pub seen : (id : ℕ) → Planner → Planner
+seen id planner = record planner {
+  resources = seen_with planner.resources id planner.signalled.graphics (unnamed_at planner.resources id);
+}
+
+abbrev pub read_of : Settled → Use
+read_of it = record { resource = it.resource; access = READ_BY_ALL }
+
+abbrev pub also_reading : Settled → Pass → Pass
+also_reading it pass =
+    cond (same_queue pass.queue Graphics) (record pass { uses = pass.uses ++ [ read_of it ] }) pass
+
+abbrev pub all_reading : Settled → List Pass → List Pass
+all_reading _ [] = []
+all_reading it (first ∷ rest) = also_reading it first ∷ all_reading it rest
+
+abbrev pub reading_with : Option Unnamed → List Pass → List Pass
+reading_with None passes = passes
+reading_with (Some unnamed) passes = all_reading unnamed.it passes
+
+-- The passes with the reads that they needn't name of the resource at the number.
+abbrev pub reading : (id : ℕ) → Planner → List Pass → List Pass
+reading id planner passes = reading_with (unnamed_at planner.resources id) passes

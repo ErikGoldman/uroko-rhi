@@ -7,10 +7,11 @@ use rhi::command::{Access, Barrier, Stages, Use};
 use rhi::resource::{Buffer, BufferDesc, Handle, ResourceRange, Texture, TextureDesc};
 use rhi::slots::Key;
 
-use crate::overlaps::any_overlap;
-use crate::part::{has_stages, is_supported, same_queue, union, Place, Step};
-use crate::readers::{next_reads, NextReads};
-use crate::tracked::{new_parts, window_of, HostAccess, HostError, Role, Tracked};
+use crate::grid::{window_of, Grid};
+use crate::overlaps::{any_overlap, Marks};
+use crate::part::{has_stages, is_supported, same_queue, union, Part, Place, Step};
+use crate::readers::{next_reads, NextReads, NextUses};
+use crate::tracked::{HostAccess, HostError, Role, SettleError, Tracked};
 
 /// What one pass touches, in any order. Two uses in a pass mustn't overlap.
 ///
@@ -35,6 +36,8 @@ pub enum PlanError {
     ReadsUndefined { pass: usize },
     /// The pass uses a surface's texture after `Access::Present`, which nothing can be ordered after.
     Presented { pass: usize },
+    /// The pass names a resource that any pass on the graphics queue may read now. `Frames::unsettle` changes that.
+    Settled { pass: usize },
 }
 
 impl PlanError {
@@ -45,7 +48,8 @@ impl PlanError {
             | PlanError::Unsupported { pass }
             | PlanError::UsedTwice { pass }
             | PlanError::ReadsUndefined { pass }
-            | PlanError::Presented { pass } => pass,
+            | PlanError::Presented { pass }
+            | PlanError::Settled { pass } => pass,
         }
     }
 
@@ -58,6 +62,7 @@ impl PlanError {
             PlanError::UsedTwice { .. } => PlanError::UsedTwice { pass },
             PlanError::ReadsUndefined { .. } => PlanError::ReadsUndefined { pass },
             PlanError::Presented { .. } => PlanError::Presented { pass },
+            PlanError::Settled { .. } => PlanError::Settled { pass },
         }
     }
 }
@@ -102,6 +107,19 @@ pub struct Planner {
     /// The values that the CPU has waited for.
     waited: Signalled,
     ghost behind: { specs.IsBehind waited signalled },
+}
+
+/// Memory that planning works in. What it holds between calls changes no plan.
+#[derive(Drop)]
+pub struct Workspace {
+    marks: Marks,
+    next_uses: NextUses,
+}
+
+impl Workspace {
+    pub fn new() -> Workspace {
+        Workspace { marks: Marks::new(), next_uses: NextUses::new() }
+    }
 }
 
 /// The last value that each queue's timeline is to signal.
@@ -167,7 +185,8 @@ impl Planner {
             role: Role::BUFFER,
             is_acquired: false,
             mips: 1,
-            layers: new_parts(1, 1),
+            layers: Grid::same(Part::new(), 1, 1),
+            settled: None,
         });
     }
 
@@ -184,7 +203,8 @@ impl Planner {
             role: Role::of(desc),
             is_acquired: false,
             mips: desc.mips,
-            layers: new_parts(desc.layers, desc.mips),
+            layers: Grid::same(Part::new(), desc.layers as usize, desc.mips as usize),
+            settled: None,
         });
     }
 
@@ -202,7 +222,8 @@ impl Planner {
             role: Role::SURFACE,
             is_acquired: true,
             mips: 1,
-            layers: new_parts(1, 1),
+            layers: Grid::same(Part::new(), 1, 1),
+            settled: None,
         });
     }
 
@@ -265,6 +286,37 @@ impl Planner {
         Ok(())
     }
 
+    /// Lets all passes on the graphics queue read the resource from the next `plan` on, without naming it. They can't name
+    /// it any more. The last use has to be such a read of all of it.
+    pub fn settle(&mut self, resource: ResourceRange) -> Result<(), SettleError>
+        ensures refused { (error : _) → result ≡ Err error → self.new ≡ self.old }
+        ensures settled { result ≡ Ok tt → specs.SettleStep self.old resource self.new }
+    {
+        let Some(id) = self.place_of(resource) else { return Err(SettleError::Unknown) };
+        let last = self.signalled.graphics;
+        let Some(tracked) = &mut self.resources[id] else { return Err(SettleError::Unknown) };
+        tracked.settle(resource, last)
+    }
+
+    /// Has passes name the resource again.
+    pub fn unsettle(&mut self, resource: ResourceRange) -> Result<(), SettleError>
+        ensures refused { (error : _) → result ≡ Err error → self.new ≡ self.old }
+        ensures unsettled { result ≡ Ok tt → specs.UnsettleStep self.old resource self.new }
+    {
+        let Some(id) = self.place_of(resource) else { return Err(SettleError::Unknown) };
+        let last = self.signalled.graphics;
+        let Some(tracked) = &mut self.resources[id] else { return Err(SettleError::Unknown) };
+        tracked.unsettle(last)
+    }
+
+    /// Where the resource is, unless it was destroyed.
+    fn place_of(&self, resource: ResourceRange) -> Option<usize>
+        ensures { (id : _) → result ≡ Some id → specs.IsAt self.now resource id }
+    {
+        let id = rhi_semantics::range(resource).resource as usize;
+        if id < self.resources.len() && is_named(&self.resources[id], key_of(resource)) { Some(id) } else { None }
+    }
+
     /// What is destroyed now has to wait for these.
     pub fn assigned(&self) -> Signalled
         ensures { result ≡ self.now.signalled }
@@ -273,13 +325,13 @@ impl Planner {
     }
 
     /// Plans the passes in the order given, which each queue keeps. After an error, the planner is as it was.
-    pub fn plan(&mut self, passes: &[Pass]) -> Result<Plan, PlanError>
+    pub fn plan(&mut self, passes: &[Pass], workspace: &mut Workspace) -> Result<Plan, PlanError>
         ensures refused { (error : _) → result ≡ Err error → self.new ≡ self.old }
         ensures planned { (plan : _) → result ≡ Ok plan → specs.Plans self.old passes.now plan self.new }
     {
         let mut undo = Vec::new();
         let mut signalled = self.signalled;
-        match plan_passes(&mut self.resources, &mut undo, &mut signalled, passes) {
+        match plan_passes(&mut self.resources, &mut undo, &mut signalled, passes, workspace) {
             Ok(batches) => {
                 self.signalled = signalled;
                 Ok(Plan { batches })
@@ -308,7 +360,9 @@ fn latest(one: Signalled, other: Signalled) -> Signalled
     }
 }
 
-fn is_named(tracked: &Option<Tracked>, key: Key) -> bool {
+fn is_named(tracked: &Option<Tracked>, key: Key) -> bool
+    ensures { result ≡ true → (it : _) → tracked.now ≡ Some it → it.key ≡ key }
+{
     match tracked {
         Some(tracked) => tracked.key == key,
         None => false,
@@ -332,6 +386,7 @@ fn plan_passes(
     undo: &mut Vec<Undo>,
     signalled: &mut Signalled,
     passes: &[Pass],
+    workspace: &mut Workspace,
 ) -> Result<Vec<Batch>, PlanError>
     ensures undone { specs.restored resources.new undo.new ≡ specs.restored resources.old undo.old }
     ensures planned {
@@ -340,12 +395,12 @@ fn plan_passes(
     }
 {
     let mut batches: Vec<Batch> = Vec::new();
-    let mut next_reads = next_reads(passes, resources.len());
+    let mut next_reads = next_reads(&mut workspace.next_uses, passes, resources.len());
     let mut index = 0;
     let mut rest = passes;
     while let Some((pass, later)) = rest.split_first() {
         let mut batch = batch_on(&mut batches, signalled, pass.queue);
-        plan_pass(resources, undo, &mut batch, pass, &mut next_reads, index)?;
+        plan_pass(resources, undo, &mut batch, pass, &mut next_reads, &mut workspace.marks, index)?;
         batches.push(batch);
         index += 1;
         rest = later;
@@ -374,39 +429,40 @@ fn plan_pass(
     batch: &mut Batch,
     pass: &Pass,
     next_reads: &mut NextReads,
+    marks: &mut Marks,
     index: usize,
 ) -> Result<(), PlanError>
     requires { batch.old.queue ≡ pass.now.queue }
     ensures undone { specs.restored resources.new undo.new ≡ specs.restored resources.old undo.old }
     ensures joins { result ≡ Ok tt → specs.Joins pass.now index resources.old batch.old resources.new batch.new }
 {
-    if any_overlap(&pass.uses, resources.len()) {
+    if any_overlap(marks, &pass.uses, resources.len()) {
         return Err(PlanError::UsedTwice { pass: index });
     }
     let place = Place { queue: batch.queue, value: batch.signal.value };
     let mut barriers = Vec::new();
     for used in &pass.uses {
         let step = Step { place, access: used.access, after: widened(pass.queue, used.access, next_reads.pop()) };
-        let mut needed = plan_use(resources, undo, batch, used.resource, &step, index)?;
-        barriers.append(&mut needed);
+        plan_use(resources, undo, batch, &mut barriers, used.resource, &step, index)?;
     }
     batch.passes.push(PlannedPass { pass: index, barriers });
     Ok(())
 }
 
-/// Gives the barriers before the use.
+/// Adds the barriers before the use.
 fn plan_use(
     resources: &mut Vec<Option<Tracked>>,
     undo: &mut Vec<Undo>,
     batch: &mut Batch,
+    barriers: &mut Vec<Barrier>,
     resource: ResourceRange,
     step: &Step,
     index: usize,
-) -> Result<Vec<Barrier>, PlanError>
+) -> Result<(), PlanError>
     ensures undone { specs.restored resources.new undo.new ≡ specs.restored resources.old undo.old }
     ensures step {
-        (barriers : _) → result ≡ Ok barriers
-          → specs.UseStep step.now resource resources.old batch.old.waits resources.new batch.new.waits barriers
+        result ≡ Ok tt → (more : List _) × (barriers.new ≡ barriers.old ++ more)
+          × specs.UseStep step.now resource resources.old batch.old.waits resources.new batch.new.waits more
     }
     ensures kept {
         (batch.new.queue ≡ batch.old.queue) × (batch.new.signal ≡ batch.old.signal)
@@ -418,23 +474,24 @@ fn plan_use(
         return Err(PlanError::Unknown { pass: index });
     }
     let before = std::mem::replace(&mut resources[id], None);
-    let planned = use_tracked(&before, batch, resource, step, index);
+    let planned = use_tracked(&before, batch, barriers, resource, step, index);
     undo.push(Undo { id, before });
-    let (after, barriers) = planned?;
-    resources[id] = Some(after);
-    Ok(barriers)
+    resources[id] = Some(planned?);
+    Ok(())
 }
 
 fn use_tracked(
     tracked: &Option<Tracked>,
     batch: &mut Batch,
+    barriers: &mut Vec<Barrier>,
     resource: ResourceRange,
     step: &Step,
     index: usize,
-) -> Result<(Tracked, Vec<Barrier>), PlanError>
+) -> Result<Tracked, PlanError>
     ensures used {
-        (planned : _) → result ≡ Ok planned → (it : types.tracked-Tracked) × (tracked.now ≡ Some it)
-          × specs.UseOf step.now resource it batch.old.waits planned.0 batch.new.waits planned.1
+        (after : _) → result ≡ Ok after → (it : specs.Tracked) × (more : List _)
+          × (tracked.now ≡ Some it) × (barriers.new ≡ barriers.old ++ more)
+          × specs.UseOf step.now resource it batch.old.waits after batch.new.waits more
     }
     ensures kept {
         (batch.new.queue ≡ batch.old.queue) × (batch.new.signal ≡ batch.old.signal)
@@ -445,25 +502,36 @@ fn use_tracked(
     if tracked.key != key_of(resource) {
         return Err(PlanError::Unknown { pass: index });
     }
+    if tracked.settled.is_some() {
+        return Err(PlanError::Settled { pass: index });
+    }
     let is_supported = is_supported(step.place.queue, tracked.is_image, tracked.host_visible, step.access);
     if !is_supported || !tracked.role.allows(step.access) {
         return Err(PlanError::Unsupported { pass: index });
     }
     let Some(window) = window_of(resource) else { return Err(PlanError::OutOfRange { pass: index }) };
-    if window.end_mip > tracked.mips || window.end_layer as usize > tracked.layers.len() {
+    if window.end_mip > tracked.mips || window.end_layer as usize > tracked.layers.layers() {
         return Err(PlanError::OutOfRange { pass: index });
     }
-    if let Some(part) = tracked.refusing(window, step.access) {
-        let was_presented = part.access == Access::Present;
-        return Err(if was_presented {
-            PlanError::Presented { pass: index }
-        } else {
-            PlanError::ReadsUndefined { pass: index }
-        });
+    match tracked.layers.plan(resource, window, step, &mut batch.waits, barriers) {
+        Ok(layers) => {
+            note_surface(tracked, batch, step.access);
+            Ok(Tracked {
+                key: tracked.key,
+                is_image: tracked.is_image,
+                host_visible: tracked.host_visible,
+                role: tracked.role,
+                is_acquired: false,
+                mips: tracked.mips,
+                layers,
+                settled: None,
+            })
+        }
+        Err(refusing) => Err(match refusing.access {
+            Access::Present => PlanError::Presented { pass: index },
+            _ => PlanError::ReadsUndefined { pass: index },
+        }),
     }
-    note_surface(tracked, batch, step.access);
-    tracked.await_parts(&mut batch.waits, window, step.place.queue);
-    Ok((tracked.after(window, step), tracked.barriers(resource, window, step)))
 }
 
 fn note_surface(tracked: &Tracked, batch: &mut Batch, access: Access)

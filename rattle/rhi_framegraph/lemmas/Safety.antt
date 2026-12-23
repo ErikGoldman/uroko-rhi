@@ -2,6 +2,7 @@
 -- layout, or reads what nothing wrote. That is B1 and B2 of SPEC.md, over any number of frames, and with the CPU's
 -- own accesses.
 
+from Rattle.rhi_framegraph.specs.States use Planner, Tracked
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Some, [], false, inl, inr, leb, length, max, not, refl, true, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌
@@ -20,8 +21,7 @@ from Rattle.rhi_framegraph.specs.Planning use IsBehind, latest, padding, trackin
 from Rattle.rhi_framegraph.specs.Resources use new_parts, new_row
 from Rattle.rhi_framegraph.specs.Streams use batches_of, onto
 from Rattle.rhi_framegraph.types use
-    Read, Write, part-Part as Part, planner-Planner as Planner, planner-Signalled as Signalled,
-    tracked-HostAccess as HostAccess, tracked-Tracked as Tracked
+    Read, Write, part-Part as Part, planner-Signalled as Signalled, tracked-HostAccess as HostAccess
 from Rattle.rhi_model.specs.Lemmas.Masks use both
 use Rattle.rhi_model.specs.Lemmas.Safety as rules
 from Rattle.rhi_model.specs.Ordering use HazardFree, History, runs_all
@@ -49,7 +49,7 @@ padding_length : (more : ℕ) → length (padding more) ≡ more
 padding_length zero = refl
 padding_length (suc more) = ap suc (padding_length more)
 
-tracked_there : (before : Planner) (id : ℕ) (tracked : Tracked)
+pub tracked_there : (before : Planner) (id : ℕ) (tracked : Tracked)
     → get_elem? (tracking before id tracked).resources id ≡ Some (Some tracked)
 tracked_there before id tracked =
     let long : id < length (before.resources ++ padding (id + 1 - length before.resources)) =

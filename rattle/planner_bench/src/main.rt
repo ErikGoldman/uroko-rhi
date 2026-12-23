@@ -1,0 +1,115 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! Times the planner on frames like an engine's: many passes that each write a target that later ones read, and
+//! textures that were loaded once and are only sampled.
+
+use std::time::Instant;
+use std::vec::Vec;
+
+use rhi::backend::QueueKind;
+use rhi::command::{Access, LoadOp, Stages, Use};
+use rhi::resource::{Format, Handle, ResourceRange, Texture, TextureDesc, TextureRange};
+use rhi::slots::Key;
+use rhi_framegraph::{Pass, Planner, Workspace};
+
+const FRAMES: u32 = 300;
+const MIPS: u32 = 10;
+
+struct Scene {
+    passes: u32,
+    /// How many of the passes' targets there are.
+    targets: u32,
+    /// How many earlier targets each pass reads.
+    reads: u32,
+    textures: u32,
+    /// How many passes list all of the textures.
+    listing: u32,
+    /// Whether the textures are settled, so that no pass has to list them.
+    is_settled: bool,
+}
+
+fn texture(index: u32) -> Handle<Texture> {
+    Handle::new(Key { index, generation: 0 })
+}
+
+fn whole(index: u32, mips: u32, access: Access) -> Use {
+    let range = TextureRange { texture: texture(index), first_mip: 0, mips, first_layer: 0, layers: 1 };
+    Use { resource: ResourceRange::Texture(range), access }
+}
+
+fn on(queue: QueueKind, uses: Vec<Use>) -> Pass {
+    Pass { queue, uses }
+}
+
+const SAMPLED: Access = Access::ShaderRead(Stages::FRAGMENT);
+
+fn frame(scene: &Scene) -> Vec<Pass> {
+    let mut passes = Vec::new();
+    for pass in 0..scene.passes {
+        let mut uses = Vec::new();
+        uses.push(whole(pass % scene.targets, 1, Access::RenderTarget(LoadOp::Clear)));
+        for read in 1..=scene.reads {
+            uses.push(whole((pass + scene.targets - read) % scene.targets, 1, SAMPLED));
+        }
+        if pass < scene.listing {
+            for index in 0..scene.textures {
+                uses.push(whole(scene.targets + index, MIPS, SAMPLED));
+            }
+        }
+        passes.push(on(QueueKind::Graphics, uses));
+    }
+    passes
+}
+
+fn settle(planner: &mut Planner, workspace: &mut Workspace, scene: &Scene) {
+    let mut uses = Vec::new();
+    for index in 0..scene.textures {
+        uses.push(whole(scene.targets + index, MIPS, Access::ShaderRead(Stages::ALL)));
+    }
+    let settling = uses.clone();
+    planner.plan(&[on(QueueKind::Graphics, uses)], workspace).expect("the frame is valid");
+    for used in &settling {
+        planner.settle(used.resource).expect("every stage may read it");
+    }
+}
+
+#[unconfined]
+fn measure(name: &str, scene: &Scene) {
+    let mut planner = Planner::new();
+    let mut workspace = Workspace::new();
+    let mut filling = Vec::new();
+    for index in 0..scene.targets {
+        planner.track_texture(texture(index), &TextureDesc::flat(64, 64, Format::Rgba8Unorm));
+        filling.push(on(QueueKind::Graphics, [whole(index, 1, Access::RenderTarget(LoadOp::Clear))].to_vec()));
+    }
+    let desc = TextureDesc { mips: MIPS, ..TextureDesc::flat(1024, 1024, Format::Rgba8Unorm) };
+    for index in 0..scene.textures {
+        planner.track_texture(texture(scene.targets + index), &desc);
+        filling.push(on(QueueKind::Transfer, [whole(scene.targets + index, MIPS, Access::CopyDst)].to_vec()));
+    }
+    planner.plan(&filling, &mut workspace).expect("the frame is valid");
+    if scene.is_settled {
+        settle(&mut planner, &mut workspace, scene);
+    }
+    let passes = frame(scene);
+    let mut times = Vec::new();
+    let mut barriers = 0;
+    for _frame in 0..FRAMES {
+        let start = Instant::now();
+        let plan = planner.plan(&passes, &mut workspace).expect("the frame is valid");
+        times.push(start.elapsed().as_nanos() as u64);
+        barriers = plan.batches.iter().flat_map(|batch| batch.passes.iter()).map(|pass| pass.barriers.len()).sum();
+    }
+    times.sort();
+    println!("{name}: {:.1} us a frame, with {barriers} barriers", times[times.len() / 2] as f64 / 1000.0);
+}
+
+#[unconfined]
+fn main() {
+    let frame = Scene { passes: 100, targets: 60, reads: 6, textures: 0, listing: 0, is_settled: false };
+    measure("100 passes, 700 uses, no textures", &frame);
+    measure("the same, with 16,000 textures that no pass lists", &Scene { textures: 16_000, ..frame });
+    measure("the same, with 2,000 textures that 10 passes list", &Scene { textures: 2_000, listing: 10, ..frame });
+    measure("the same, with 16,000 settled textures", &Scene { textures: 16_000, is_settled: true, ..frame });
+}

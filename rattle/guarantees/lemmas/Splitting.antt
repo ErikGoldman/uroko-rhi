@@ -1,6 +1,7 @@
 -- That whatever Vulkan does with a frame's submissions, by what it is told, its passes did it one after the other. So the
 -- frames of `Lives.antt` leave nothing out.
 
+from Rattle.rhi_framegraph.specs.States use Planner
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     List, Some, [], drop, inl, inr, length, refl, take, ℕ, ⊤, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌⊎◌
@@ -22,7 +23,7 @@ from Rattle.rhi_framegraph.specs.Recording use
 use Rattle.rhi_framegraph.specs.Recording as recording
 from Rattle.rhi_framegraph.types use
     planner-Batch as Batch, planner-Pass as Pass, planner-Plan as Plan, planner-PlannedPass as PlannedPass,
-    planner-Planner as Planner, uploads-Upload as Upload
+    uploads-Upload as Upload
 from Rattle.rhi_vulkan.specs use queue_index
 from Rattle.rhi_vulkan.specs.Commands use
     Begin, Command, CopyBuffer, CopyBufferToImage, CopyImageToBuffer, IsWork, ListAdds, ListFresh, PipelineBarrier,

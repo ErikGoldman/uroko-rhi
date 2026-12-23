@@ -28,7 +28,7 @@ pub struct Output {
     pub destination: Destination,
 }
 
-/// All that recording takes. Each thread has a copy.
+/// All that recording takes.
 #[derive(Clone, Copy)]
 pub struct Drawing {
     pub pipelines: Pipelines,
@@ -49,7 +49,8 @@ const DELIVER: usize = 4;
 
 const BOTH: Stages = Stages { vertex: true, fragment: true, compute: false };
 
-pub fn passes(drawing: &Drawing, textures: &[Handle<Texture>]) -> Vec<Pass> {
+/// `arrived` are the textures that aren't settled yet.
+pub fn passes(drawing: &Drawing, arrived: &[Handle<Texture>]) -> Vec<Pass> {
     let Drawing { buffers, targets, output, .. } = *drawing;
     let seen_by = |stages: Stages| buffer(drawing.frame_buffer, Access::ShaderRead(stages));
     let on_graphics = |uses: &[Use]| Pass { queue: QueueKind::Graphics, uses: uses.to_vec() };
@@ -63,8 +64,8 @@ pub fn passes(drawing: &Drawing, textures: &[Handle<Texture>]) -> Vec<Pass> {
         texture(targets.bright, 1, Access::RenderTarget(LoadOp::Clear)),
         texture(targets.depth, 1, Access::DepthWrite(LoadOp::Clear)),
     ]);
-    for one in textures {
-        shade.uses.push(texture(*one, TEXTURE_MIPS, Access::ShaderRead(Stages::FRAGMENT)));
+    for one in arrived {
+        shade.uses.push(Use { resource: whole_texture(*one), access: Access::ShaderRead(Stages::ALL) });
     }
 
     let mut passes = Vec::new();
@@ -93,6 +94,10 @@ pub fn passes(drawing: &Drawing, textures: &[Handle<Texture>]) -> Vec<Pass> {
         }
     }
     passes
+}
+
+pub fn whole_texture(texture: Handle<Texture>) -> ResourceRange {
+    ResourceRange::Texture(TextureRange { texture, first_mip: 0, mips: TEXTURE_MIPS, first_layer: 0, layers: 1 })
 }
 
 fn buffer(buffer: Handle<Buffer>, access: Access) -> Use {

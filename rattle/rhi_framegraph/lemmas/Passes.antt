@@ -1,8 +1,9 @@
 -- What a whole pass does to one part.
 
-from Prim.Native.Nat use suc, zero
+from Rattle.rhi_framegraph.specs.States use Tracked
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, ltb, not, refl, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌, ◌||◌
+    Bool, List, Some, [], cond, eqb, false, inl, inr, not, refl, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌≡◌, ◌≢◌, ◌∷◌,
+    ◌⊎◌, ◌||◌
 from Rattle.rhi.types use
     backend-QueueKind as QueueKind, backend-Wait as Wait, command-Access as Access, command-Barrier as Barrier,
     command-Use as Use, resource-ResourceRange as ResourceRange
@@ -12,23 +13,21 @@ from Rattle.rhi_framegraph.specs.Lemmas.Quiet use
     Quiet, accesses_quiet, barriers_append, onto_append, passes_by, quiet_append
 from Rattle.rhi_framegraph.specs.Lemmas.Serving use
     barriers_quiet, barriers_serve, serves_after, serves_before, window_covers
-from Rattle.rhi_framegraph.specs.Lemmas.Steps use
-    Awaits, Between, Busy, Serves, Usable, stays, step_is_safe
+from Rattle.rhi_framegraph.specs.Lemmas.Steps use Awaits, Between, Busy, Serves, Usable, stays, step_is_safe
 from Rattle.rhi_framegraph.specs.Lemmas.Windows use
-    Extends, accepts_part, awaits_part, extends_itself, extends_twice, extends_waited, in_window, layers_extend, part_after_at,
-    part_at
+    Extends, accepts_part, awaits_part, extends_itself, extends_twice, extends_waited, in_window, layers_extend,
+    part_after_at, part_at
 from Rattle.rhi_framegraph.specs.Lives use is_odd
 from Rattle.rhi_framegraph.specs.Parts use
-    Widens, awaited, awaited_at, is_present, is_supported, is_waited_for_at, part_after, reads, refuses, same_queue, source_of
+    Widens, awaited, is_present, is_supported, is_waited_for_at, part_after, reads, refuses, same_queue, source_of
 from Rattle.rhi_framegraph.specs.Planning use
-    Table, UseOf, UseStep, Uses, another, any_overlap, meet, none, overlap, overlaps_any
+    Table, UseStep, Uses, another, any_overlap, meet, none, overlap, overlaps_any
 from Rattle.rhi_framegraph.specs.Resources use is_waited_for, wait_for
 from Rattle.rhi_framegraph.specs.Streams use
     EachFollows, Follows, Performs, accesses_of, barriers_of, covers_any, onto, use_of
 from Rattle.rhi_framegraph.types use
-    part-Part as Part, part-Place as Place, part-Step as Step, planner-Pass as Pass, planner-Signalled as Signalled,
-    tracked-Tracked as Tracked
-from Rattle.rhi_model.specs.Lemmas.Masks use both, either
+    part-Part as Part, part-Place as Place, part-Step as Step, planner-Pass as Pass, planner-Signalled as Signalled
+from Rattle.rhi_model.specs.Lemmas.Masks use both
 from Rattle.rhi_model.specs.Ordering use History
 from Rattle.rhi_model.specs.Planning use Safe, lent, ready
 from Rattle.rhi_model.specs.State use covers
@@ -58,7 +57,8 @@ overlap_if_shared one other at here there =
     let same : eqb (range one).resource (range other).resource ≡ true = grind only (id, id') in
     grind only (same,
       meets_in (range one).first_mip (range one).mips (range other).first_mip (range other).mips at.mip mips_ mips',
-      meets_in (range one).first_layer (range one).layers (range other).first_layer (range other).layers at.layer layers_ layers')
+      meets_in (range one).first_layer (range one).layers (range other).first_layer
+          (range other).layers at.layer layers_ layers')
 
 abbrev pub IsIn : Use → List Use → Type 0
 IsIn _ [] = ⊥
@@ -105,13 +105,15 @@ covers_more [] more at = go (covers (range more.resource) at)
     go false = refl
 covers_more (first ∷ rest) more at = go (covers (range first.resource) at) (covers_more rest more at)
   where
-    go : (b : Bool) → covers_any (rest ++ [ more ]) at ≡ cond (covers_any rest at) true (covers (range more.resource) at)
+    go : (b : Bool) → covers_any (rest ++ [ more ]) at ≡ cond (covers_any rest at) true
+        (covers (range more.resource) at)
         → cond b true (covers_any (rest ++ [ more ]) at)
           ≡ cond (cond b true (covers_any rest at)) true (covers (range more.resource) at)
     go true _ = refl
     go false is = is
 
-follows_of : (at : model.stream-Subresource) (on : QueueKind) (it : Use) (uses : List Use) (made : List model.stream-Access)
+follows_of : (at : model.stream-Subresource) (on : QueueKind) (it : Use) (uses : List Use)
+    (made : List model.stream-Access)
     → IsIn it uses → covers (range it.resource) at ≡ true → EachFollows at on uses made → Follows at on it made
 follows_of _ _ _ [] _ never _ _ = elim never [ ]
 follows_of at on it (first ∷ _) made (inl here) covered (this, _) =
@@ -190,7 +192,8 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) (odd : is_odd at.res
               mapped_is = ap (λ t. t.host_visible) used_.use_.after_is ∙ ap (λ t. t.host_visible) it ∙ tracks.mapped_is;
             }
       ],
-      barriers_quiet at image mapped place.queue resource used_.use_.window step used_.use_.window_is used_.tracked.layers _
+      barriers_quiet at image mapped place.queue resource used_.use_.window step used_.use_.window_is
+          used_.tracked.layers _
         used_.use_.barriers_are outside)
 
   -- The use of this part.
@@ -222,13 +225,15 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) (odd : is_odd at.res
         image_is = image_;
         supported = ap (λ q. is_supported q image mapped used.access) (sym (ap (λ p. p.queue) at_place))
           ∙ ap (is_supported step.place.queue image mapped) (sym access_is)
-          ∙ ap (λ b. is_supported step.place.queue b mapped step.access) (sym (ap (λ t. t.is_image) it ∙ tracks.image_is))
+          ∙ ap (λ b. is_supported step.place.queue b mapped step.access)
+              (sym (ap (λ t. t.is_image) it ∙ tracks.image_is))
           ∙ ap (λ b. is_supported step.place.queue used_.tracked.is_image b step.access)
               (sym (ap (λ t. t.host_visible) it ∙ tracks.mapped_is))
           ∙ used_.use_.supported;
         widens = widens;
         accepted = ap (refuses part) (sym access_is)
-          ∙ accepts_part used_.use_.window step.access used_.tracked.layers at.layer at.mip used_.use_.accepted is_part_ here;
+          ∙ accepts_part used_.use_.window step.access used_.tracked.layers at.layer at.mip used_.use_.accepted
+              is_part_ here;
         tracks = record {
           tracked = used_.next;
           found = ap (λ t. get_elem? t at.resource) used_.after_is
@@ -243,14 +248,16 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) (odd : is_odd at.res
           mapped_is = ap (λ t. t.host_visible) used_.use_.after_is ∙ ap (λ t. t.host_visible) it ∙ tracks.mapped_is;
         };
         awaits = λ other wanted. ap (λ l. is_waited_for l (wait_for other)) used_.use_.waits_are
-          ∙ awaits_part used_.use_.window step.place.queue used_.tracked.layers waits at.layer at.mip other is_part_ here
+          ∙ awaits_part used_.use_.window step.place.queue used_.tracked.layers waits at.layer at.mip other is_part_
+              here
               (ap (λ p. awaited part p.queue) at_place ∙ wanted);
         serves = subst (Serves at image mapped place.queue
             (source_of part (record { place = place; access = used.access; after = step.after })) step.after)
           (sym (barriers_append place.queue barriers more))
           (subst (λ s. Serves at image mapped place.queue (source_of part s) step.after
               (barriers_of place.queue barriers ++ barriers_of place.queue more)) step_is
-            (serves_after at image mapped place.queue (source_of part step) step.after (barriers_of place.queue barriers)
+            (serves_after at image mapped place.queue (source_of part step) step.after
+                (barriers_of place.queue barriers)
               (barriers_of place.queue more) quiet
               (barriers_serve at image mapped place.queue used.resource used_.use_.window step used_.use_.window_is
                 used_.tracked.layers more used_.use_.barriers_are is_part_ image_ same here)));
@@ -273,10 +280,12 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) (odd : is_odd at.res
           (subst (Extends _) (sym used_.use_.waits_are)
             (layers_extend used_.use_.window step.place.queue 0 used_.tracked.layers _)) (touched.awaits other wanted);
         serves = subst (Serves at image mapped place.queue
-            (source_of part (record { place = place; access = touched.used.access; after = touched.after })) touched.after)
+            (source_of part (record { place = place; access = touched.used.access; after = touched.after }))
+                touched.after)
           (sym (barriers_append place.queue barriers more))
           (serves_before at image mapped place.queue
-            (source_of part (record { place = place; access = touched.used.access; after = touched.after })) touched.after
+            (source_of part (record { place = place; access = touched.used.access; after = touched.after }))
+                touched.after
             (barriers_of place.queue barriers) (barriers_of place.queue more) quiet touched.serves);
       }
     where
@@ -285,11 +294,14 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) (odd : is_odd at.res
       go true is = absurd (grind only (overlap_if_shared touched.used.resource used.resource at touched.covered is,
         apart touched.used done used touched.in_pass no_overlap))
 
-  pub uses_do : {part : Part} {before : Table} {waits : List Wait} {now : Table} {waits_now : List Wait} {done : List Use} {barriers : List Barrier}
-      → Tracks at image mapped before part → any_overlap done ≡ false → Uses place before waits done now waits_now barriers
+  pub uses_do : {part : Part} {before : Table} {waits : List Wait} {now : Table} {waits_now : List Wait}
+      {done : List Use} {barriers : List Barrier}
+      → Tracks at image mapped before part → any_overlap done ≡ false
+          → Uses place before waits done now waits_now barriers
       → SoFar part done now waits_now barriers × Extends waits waits_now
   uses_do {waits = waits} tracks _ none = (inl (refl, tracks, tt), extends_itself waits)
-  uses_do {part} tracks no_overlap (another {done = done} {now = middle} {after = final} {waits_now = first_waits} {waits_after = last_waits}
+  uses_do {part} tracks no_overlap (another {done = done} {now = middle} {after = final} {waits_now =
+      first_waits} {waits_after = last_waits}
       {barriers = barriers} {more = more} used step at_place access_is widens uses used_) =
       let (so_far, extends) = uses_do tracks (before_any done used no_overlap) uses in
       (go (covers (range used.resource) at) refl so_far,
@@ -303,7 +315,8 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) (odd : is_odd at.res
         inr (touches done used step barriers at_place access_is widens inside quiet tracked_ used_)
       go false outside (inl (nothing, tracked_, quiet)) =
         let (after_, quiet') = passes_over step used.resource outside tracked_ used_ in
-        inl (covers_more done used at ∙ ap (λ b. cond b true (covers (range used.resource) at)) nothing ∙ outside, after_,
+        inl (covers_more done used at ∙ ap (λ b. cond b true (covers (range used.resource) at)) nothing
+            ∙ outside, after_,
           subst (Quiet at) (sym (barriers_append place.queue barriers more))
             (quiet_append at (barriers_of place.queue barriers) _ quiet quiet'))
 
@@ -332,14 +345,16 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) (odd : is_odd at.res
         ap (λ p. is_waited_for_at p place.queue) busy.at_place ∙ ap not (same_queue_refl place.queue) in
       let (some_, safe) = not_present_state shown busy in
       record {
-        same = λ _. subst (λ b. Safe at image (ready (queue place.queue) (use_of part.access) b) history) (sym busy.filled) safe;
+        same = λ _. subst (λ b. Safe at image (ready (queue place.queue) (use_of part.access) b) history)
+            (sym busy.filled) safe;
         waited_ = λ never. absurd (grind only (here, never));
         lent_ = λ mapped_ only. subst (λ b. Safe at image (lent b) history) (sym busy.filled) (busy.lent_ mapped_ only);
         some = λ _. some_;
         kept = busy.kept;
       }
 
-  usable_now : {waited : Signalled} {part : Part} {history : History} (waits : List Wait) → is_present part.access ≡ false
+  usable_now : {waited : Signalled} {part : Part} {history : History} (waits : List Wait)
+      → is_present part.access ≡ false
       → Awaits at image mapped waits part place.queue → InBatch waited waits part history
       → Usable at image mapped place.queue part history
   usable_now _ shown awaits (inl (_, usable)) = usable shown awaits
@@ -389,7 +404,8 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) (odd : is_odd at.res
       → Extends waits_now final → InBatch waited final part history
       → (part' : Part) × Tracks at image mapped now part'
         × InBatch waited final part' (onto (barriers_of place.queue barriers ++ accesses_of made) history)
-  pass_is_safe {waited} {part} {now = now} {waits_now = waits_now} {barriers} {history} pass made final on_it no_overlap performs tracks uses
+  pass_is_safe {waited} {part} {now = now} {waits_now =
+      waits_now} {barriers} {history} pass made final on_it no_overlap performs tracks uses
       extends state =
       elim (uses_do tracks no_overlap uses).0 [
         | inl (nothing, tracks', quiet) ↦ (part, tracks',
@@ -399,7 +415,8 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) (odd : is_odd at.res
         | inr touched ↦
             let usable = usable_now final (not_shown part touched.used.access touched.accepted)
               (λ other wanted. extends_waited (wait_for other) extends (touched.awaits other wanted)) state in
-            (part_after part (record { place = place; access = touched.used.access; after = touched.after }), touched.tracks,
+            (part_after part (record { place = place; access = touched.used.access; after = touched.after }),
+                touched.tracks,
              inr (subst (Busy at image mapped place
                  (part_after part (record { place = place; access = touched.used.access; after = touched.after })))
                (sym (onto_append (barriers_of place.queue barriers) (accesses_of made) history))

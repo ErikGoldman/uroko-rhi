@@ -1,25 +1,39 @@
 -- `src/tracked.rt` over values. Each function here goes through a list with the index of its first element.
 
+from Rattle.rhi_framegraph.specs.States use Tracked
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, not, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌+◌, ◌≡◌, ◌≤◌, ◌<◌, ◌||◌, ◌∷◌, ◌⊎◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, not, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌+◌, ◌≡◌, ◌<◌, ◌||◌,
+    ◌∷◌, ◌⊎◌
 from Rattle.rhi.types use
     Copies, Everything, Shaders, backend-QueueKind as QueueKind, backend-Wait as Wait, backend-WaitScope as WaitScope,
-    command-Access as Access, command-Barrier as Barrier, resource-ResourceRange as ResourceRange, slots-Key as Key
+    command-Access as Access, command-Barrier as Barrier, resource-ResourceRange as ResourceRange
 use Rattle.rhi.types as rhi
 from Rattle.rhi_framegraph.specs.Parts use awaited, new_part, part_after, refuses, source_of, timeline_of
 from Rattle.rhi_framegraph.types use
-    part-Part as Part, part-Place as Place, part-Source as Source, part-Step as Step, tracked-Tracked as Tracked,
-    tracked-Window as Window
+    grid-Cells as Cells, part-Part as Part, part-Place as Place, part-Source as Source, part-Step as Step,
+    grid-Window as Window
+from Rattle.rhi_framegraph.types.grid-Cells use Each, Same
 from Rattle.rhi_semantics.specs use range
 
+abbrev pub same_row : (mips : ℕ) → Part → List Part
+same_row zero _ = []
+same_row (suc mips) part = part ∷ same_row mips part
+
+abbrev pub same_rows : (layers mips : ℕ) → Part → List (List Part)
+same_rows zero _ _ = []
+same_rows (suc layers) mips part = same_row mips part ∷ same_rows layers mips part
+
+-- The parts that a grid stands for.
+abbrev pub rows : Cells → List (List Part)
+rows (Same part layers mips) = same_rows layers mips part
+rows (Each each) = each
+
 abbrev pub new_row : ℕ → List Part
-new_row zero = []
-new_row (suc mips) = new_part ∷ new_row mips
+new_row mips = same_row mips new_part
 
 abbrev pub new_parts : (layers mips : ℕ) → List (List Part)
-new_parts zero _ = []
-new_parts (suc layers) mips = new_row mips ∷ new_parts layers mips
+new_parts layers mips = same_rows layers mips new_part
 
 pub record IsWindow (of : ResourceRange) (window : Window) : Type 0 where
   pub first_mip : window.first_mip ≡ (range of).first_mip
@@ -140,3 +154,34 @@ layers_after window step layer (row ∷ rest) =
 abbrev pub tracked_after : Window → Step → Tracked → Tracked
 tracked_after window step tracked =
     record tracked { is_acquired = false; layers = layers_after window step 0 tracked.layers }
+
+-- ---- A whole use
+
+pub record PartsUsed (resource : ResourceRange) (window : Window) (step : Step) (layers : List (List Part))
+    (waits : List Wait) (barriers : List Barrier) (after : List (List Part)) (waits' : List Wait)
+    (barriers' : List Barrier)
+    : Type 0 where
+  pub accepted : no_layer_refuses window step.access 0 layers ≡ true
+  pub after_is : after ≡ layers_after window step 0 layers
+  pub waits_are : waits' ≡ layer_waits window step.place.queue 0 layers waits
+  pub more : List Barrier
+  pub added : barriers' ≡ barriers ++ more
+  pub barriers_are : Barriers resource window step layers more
+
+-- The same for a resource whose parts are all this one, if it is used as a whole.
+pub record PartUsed (resource : ResourceRange) (step : Step) (part : Part) (waits : List Wait) (barriers : List Barrier)
+    (after : Part) (waits' : List Wait) (barriers' : List Barrier)
+    : Type 0 where
+  pub accepted : refuses part step.access ≡ false
+  pub after_is : after ≡ part_after part step
+  pub waits_are : waits' ≡ waits_with (awaited part step.place.queue) waits
+  pub barriers_are : barriers' ≡ barriers ++ barrier_if resource (source_of part step) step.after
+
+-- The window has all of the parts, and there are some.
+pub record IsAll (window : Window) (layers mips : ℕ) : Type 0 where
+  pub first_layer : window.first_layer ≡ 0
+  pub end_layer : window.end_layer ≡ layers
+  pub some_layer : 0 < layers
+  pub first_mip : window.first_mip ≡ 0
+  pub end_mip : window.end_mip ≡ mips
+  pub some_mip : 0 < mips

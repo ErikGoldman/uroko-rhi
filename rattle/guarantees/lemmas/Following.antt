@@ -1,8 +1,10 @@
 -- That each life of a piece of memory on Vulkan mirrors one of the planner's.
 
+from Rattle.rhi_framegraph.specs.States use Planner
 from RattleGenerated.Prelude use
-    List, None, Option, Some, [], eqb, false, inl, inr, refl, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≢◌, ◌∷◌
-from Rattle.guarantees.specs.Frames use Did, barriers_did, batch_did, batches_did, onto, passes_did, wait_at
+    List, None, Option, Some, [], eqb, false, inl, inr, refl, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌⊎◌
+from Rattle.guarantees.specs.Frames use
+    AllDid, Did, PassDid, barriers_did, batch_did, batches_did, onto, passes_did, wait_at
 from Rattle.guarantees.specs.Lemmas.Copies use all_keep
 from Rattle.guarantees.specs.Lemmas.Keeping use Keeps, nothing_kept, then_
 from Rattle.guarantees.specs.Lemmas.Mirrors use
@@ -10,22 +12,28 @@ from Rattle.guarantees.specs.Lemmas.Mirrors use
 from Rattle.guarantees.specs.Lemmas.Names use only_bit
 from Rattle.guarantees.specs.Lemmas.Passes use Mirrored, Performed, is_true, own_effects, performed
 from Rattle.guarantees.specs.Lemmas.Syncs use barriers_mirrored, waits_mirrored
-from Rattle.guarantees.specs.Lives use Lives, begins, frame, host_access, host_flag, others, touches, waits
+from Rattle.guarantees.specs.Lives use
+    Lives, begins, frame, host_access, host_flag, others, settles, touches, unsettles, waits
 from Rattle.guarantees.specs.Passes use subresource
 from Rattle.rhi.types use backend-QueueKind as QueueKind
 from Rattle.rhi_framegraph.specs.Lemmas.Places use AllPlaced, IsPlaced, all_placed, all_supported
 from Rattle.rhi_framegraph.specs.Lemmas.Recording use apart_at, planned_apart
-from Rattle.rhi_framegraph.specs.Lemmas.Safety use known
+from Rattle.rhi_framegraph.specs.Lemmas.Safety use known, tracked_there
+from Rattle.rhi_framegraph.specs.Lemmas.Settled use
+    Hidden, Unmoved, WellSettled, named_is, others_seen, plan_seen, reading_after_uploads, seen_if_named, settle_seen,
+    touch_seen, unread, unsettle_seen, well_if_named
 from Rattle.rhi_framegraph.specs.Lemmas.Single use OneInEach, OneInPass, one_in_each
 use Rattle.rhi_framegraph.specs.Lives as planned
 from Rattle.rhi_framegraph.specs.Parts use timeline_of, value_on
+from Rattle.rhi_framegraph.specs.Planning use Plans, tracking
 from Rattle.rhi_framegraph.specs.Recording use All, upload_passes
+from Rattle.rhi_framegraph.specs.Settling use reading, seen
 from Rattle.rhi_framegraph.specs.Streams use
     Made, Performs, accesses_of, barriers_of, batch_of, batches_of, passes_of, waits_of
 use Rattle.rhi_framegraph.specs.Streams as streams
 from Rattle.rhi_framegraph.types use
     Read, Write, planner-Batch as Batch, planner-Pass as Pass, planner-PlannedPass as PlannedPass,
-    planner-Planner as Planner, tracked-HostAccess as HostAccess
+    tracked-HostAccess as HostAccess, uploads-Upload as Upload
 use Rattle.rhi_model.specs.Ordering as model
 from Rattle.rhi_model.specs.Planning use IsPartOf, host_use
 use Rattle.rhi_model.specs.State as state
@@ -184,27 +192,75 @@ mod _ (at : Memory) where
 
   -- ---- A life
 
+  abbrev Number : ℕ
+  Number = (subresource at).resource
+
+  -- The planner's life is one in which the passes named all that they read.
   pub record Followed (planner : Planner) (told : History) : Type 0 where
     pub history : model.History
-    pub lives : planned.Lives (subresource at) planner history
+    pub lives : planned.Lives (subresource at) (seen Number planner) history
     pub mirrors : Mirrors at history told
+    pub well : WellSettled Number planner
+
+  followed_on : {before after : Planner} {told : History} (so : Followed before told)
+      → Unmoved Number before after ⊎ Hidden Number before after → Followed after told
+  followed_on so (inl it) = record {
+    history = so.history;
+    lives = planned.Lives.others it.keeps it.signalled_kept it.waited_kept so.lives;
+    mirrors = so.mirrors;
+    well = it.well;
+  }
+  followed_on so (inr it) = record {
+    history = so.history;
+    lives = subst (λ p. planned.Lives (subresource at) p so.history) (sym it.same) so.lives;
+    mirrors = so.mirrors;
+    well = it.well;
+  }
+
+  all_did_reading : (planner : Planner) (uploads : List Upload) (passes : List Pass) (did : Did)
+      → AllDid uploads passes did → AllDid uploads (reading Number planner passes) did
+  all_did_reading planner uploads passes did all_did index pass found =
+      let it = unread Number planner (upload_passes uploads ++ passes) index pass
+        (ap (λ l. get_elem? l index) (reading_after_uploads Number planner uploads passes) ∙ found) in
+      subst (λ q. PassDid (queue_index q) uploads index (did index)) (sym it.same_queue_)
+        (all_did index it.own it.found)
 
   pub followed : {planner : Planner} {told : History} → Lives at planner told → Followed planner told
-  followed (begins tracked new behind) =
-      record { history = []; lives = planned.Lives.begins tracked new behind; mirrors = start }
-  followed (others keeps signalled waited lives) =
+  followed (begins {before = before} tracked new behind) =
+      let after = tracking before Number tracked in
+      let named = named_is after.resources Number (tracked_there before Number tracked) new.not_settled in
+      record {
+        history = [];
+        lives = subst (λ p. planned.Lives (subresource at) p []) (sym (seen_if_named Number after named))
+          (planned.Lives.begins tracked new behind);
+        mirrors = start;
+        well = well_if_named Number after named;
+      }
+  followed (others {before = before} {after = after} keeps signalled waited lives) =
       let so = followed lives in
-      record { history = so.history; lives = planned.Lives.others keeps signalled waited so.lives; mirrors =
-          so.mirrors }
-  followed (frame {uploads = uploads} {passes} {plan} did (is_planned, waited) all_did keep lives) =
+      let there = (known so.lives).tracks in
+      followed_on so (inl (others_seen Number before after there.tracked there.found so.well keeps signalled waited))
+  followed (settles {before = before} {after = after} resource step lives) =
       let so = followed lives in
-      let all = upload_passes uploads ++ passes in
+      let there = (known so.lives).tracks in
+      followed_on so (settle_seen Number before resource after there.tracked there.found so.well step)
+  followed (unsettles {before = before} {after = after} resource step lives) =
+      let so = followed lives in
+      let there = (known so.lives).tracks in
+      followed_on so (unsettle_seen Number before resource after there.tracked there.found so.well step)
+  followed (frame {before = before} {after = after} {uploads = uploads} {passes} {plan} did plans all_did keep lives) =
+      let so = followed lives in
+      let every = reading Number before passes in
+      let all = upload_passes uploads ++ every in
+      let it = plan_seen Number before (upload_passes uploads ++ passes) plan after so.well plans in
+      let (is_planned, waited) = subst (λ l. Plans (seen Number before) l plan (seen Number after))
+        (reading_after_uploads Number before uploads passes) it.plans in
       let each = chosen all did (λ index pass found.
-        let it = all_did index pass found in
+        let it = all_did_reading before uploads passes did all_did index pass found in
         let apart = apart_at all index pass (planned_apart is_planned) found in
         performed at pass (did index) apart (all_supported is_planned index pass found)
             (own_effects it.effects it.no_barrier)
-          (all_keep at uploads passes did keep index pass found apart it)) in
+          (all_keep at uploads every did keep index pass found apart it)) in
       let made : Made = λ index. (each index).made in
       let has = known so.lives in
       record {
@@ -216,22 +272,26 @@ mod _ (at : Memory) where
           (one_in_each (subresource at) (planned.is_odd
               (subresource at).resource) has.mapped refl has.buffer has.tracks is_planned)).after
           so.history _ so.mirrors;
+        well = it.well;
       }
-  followed (waits on until within none lives) =
+  followed (waits {before = before} on until within none lives) =
       let so = followed lives in
       record {
         history = rhi.HostWait (timeline_of on) (value_on until on) ∷ so.history;
         lives = planned.Lives.waits on until within none so.lives;
         mirrors = both (host_wait (timeline_of on) (value_on until on)) so.mirrors;
+        well = so.well;
       }
-  followed (touches slot kind step lives) =
+  followed (touches {before = before} {after = after} slot kind step lives) =
       let so = followed lives in
+      let it = touch_seen Number before slot kind after so.well step in
       record {
         history = rhi.Access (meant_by kind slot) ∷ so.history;
-        lives = planned.Lives.touches slot kind (meant_by kind slot) step (touching at kind slot) so.lives;
+        lives = planned.Lives.touches slot kind (meant_by kind slot) it.step (touching at kind slot) so.lives;
         mirrors = elim (is_true (vulkan.covers (vulkan.whole_buffer slot) at)) [
           | inl here ↦ both (access (meant at kind slot here)) so.mirrors
           | inr misses ↦ silent (not_made (meant_by kind slot))
               (idle (untouched (host_access kind slot) misses) so.mirrors)
         ];
+        well = it.well;
       }

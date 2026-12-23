@@ -1,15 +1,17 @@
 -- Everything that happens on all of the queues, from when the planner is made. `Lemmas.Timing` shows that it can't
 -- deadlock.
 
-from RattleGenerated.Prelude use Bool, List, [], ℕ, ◌*◌, ◌+◌, ◌≡◌, ◌≤◌, ◌∷◌
-from Rattle.rhi.types use backend-QueueKind as QueueKind, slots-Key as Key
+from Rattle.rhi_framegraph.specs.States use Planner
+from RattleGenerated.Prelude use Bool, List, [], ℕ, ◌≤◌, ◌∷◌
+from Rattle.rhi.types use backend-QueueKind as QueueKind, resource-ResourceRange as ResourceRange, slots-Key as Key
 from Rattle.rhi_framegraph.specs.Parts use timeline_of, value_on
 from Rattle.rhi_framegraph.specs.Planning use
     Forgets, HostStep, Plans, new_buffer, new_planner, new_texture, planner_waited, tracking
+from Rattle.rhi_framegraph.specs.Settling use SettleStep, UnsettleStep
 from Rattle.rhi_framegraph.specs.Streams use Made, batches_of, onto
 from Rattle.rhi_framegraph.types use
-    planner-Pass as Pass, planner-Plan as Plan, planner-Planner as Planner, planner-Signalled as Signalled,
-    tracked-HostAccess as HostAccess, tracked-Role as Role
+    planner-Pass as Pass, planner-Plan as Plan, planner-Signalled as Signalled, tracked-HostAccess as HostAccess,
+    tracked-Role as Role
 from Rattle.rhi_model.specs.Ordering use History
 use Rattle.rhi_model.types as model
 
@@ -17,7 +19,8 @@ pub data Runs : Planner → History → Type 0 where
   starts : Runs new_planner []
   tracks_buffer : {before : Planner} {history : History} (id : ℕ) (key : Key) (mapped : Bool) → Runs before history
       → Runs (tracking before id (new_buffer key mapped)) history
-  tracks_texture : {before : Planner} {history : History} (id : ℕ) (key : Key) (role : Role) (is_acquired : Bool) (mips layers : ℕ)
+  tracks_texture : {before : Planner} {history : History} (id : ℕ) (key : Key) (role : Role) (is_acquired : Bool)
+      (mips layers : ℕ)
       → Runs before history → Runs (tracking before id (new_texture key role is_acquired mips layers)) history
   forgets : {before after : Planner} {history : History} (id : ℕ) → Forgets before id after → Runs before history
       → Runs after history
@@ -27,5 +30,9 @@ pub data Runs : Planner → History → Type 0 where
   waits : {before : Planner} {history : History} (on : QueueKind) (until : Signalled)
       → value_on until on ≤ value_on before.signalled on → Runs before history
       → Runs (planner_waited before until) (model.HostWait (timeline_of on) (value_on until on) ∷ history)
+  settles : {before after : Planner} {history : History} (resource : ResourceRange) → SettleStep before resource after
+      → Runs before history → Runs after history
+  unsettles : {before after : Planner} {history : History} (resource : ResourceRange)
+      → UnsettleStep before resource after → Runs before history → Runs after history
   touches : {before after : Planner} {history : History} (slot : ℕ) (kind : HostAccess) (access : model.stream-Access)
       → HostStep before slot kind after → Runs before history → Runs after (model.Access access ∷ history)

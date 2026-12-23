@@ -1,5 +1,6 @@
 -- `src/planner.rt` over values. How far a barrier reaches ahead is left open, so these are relations.
 
+from Rattle.rhi_framegraph.specs.States use Planner, Tracked, Undo
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, eqb, false, length, leb, ltb, max, true, ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌,
@@ -14,10 +15,10 @@ from Rattle.rhi_framegraph.specs.Parts use Widens, is_hosts, is_supported, timel
 from Rattle.rhi_framegraph.specs.Resources use
     Barriers, IsWindow, layer_waits, new_parts, no_layer_refuses, tracked_after
 from Rattle.rhi_framegraph.types use
-    Read, frames-Passed as Passed, gpu-Object as Object, tracked-HostAccess as HostAccess, part-Part as Part,
-    part-Place as Place, part-Step as Step, planner-Batch as Batch, planner-Pass as Pass, planner-Plan as Plan,
-    planner-PlannedPass as PlannedPass, planner-Planner as Planner, planner-Signalled as Signalled,
-    planner-Undo as Undo, tracked-Role as Role, tracked-Tracked as Tracked, tracked-Window as Window
+    Read, frames-Passed as Passed, gpu-Object as Object, overlaps-Marks as Marks, tracked-HostAccess as HostAccess,
+    part-Part as Part, part-Place as Place, part-Step as Step, planner-Batch as Batch, planner-Pass as Pass,
+    planner-Plan as Plan, planner-PlannedPass as PlannedPass, planner-Signalled as Signalled, tracked-Role as Role,
+    grid-Window as Window
 from Rattle.rhi_semantics.specs use range
 from native.List use get_elem?, set
 
@@ -96,18 +97,21 @@ abbrev pub key_of : ResourceRange → Key
 key_of (rhi.Buffer buffer) = buffer.key
 key_of (rhi.Texture range_) = range_.texture.key
 
-abbrev pub MaybeSeen : List Bool → ResourceRange → Type 0
-MaybeSeen seen resource = get_elem? seen (range resource).resource ≢ Some false
+-- The resource has a mark, from another round.
+abbrev pub IsUnseenAt : Marks → (id : ℕ) → Type 0
+IsUnseenAt marks id = (round : ℕ) × (get_elem? marks.rounds id ≡ Some round) × (round ≢ marks.round)
 
--- A resource that isn't marked has none of the uses.
-abbrev pub Marks : List Bool → List Use → Type 0
-Marks seen uses = (resource : ResourceRange) → get_elem? seen (range resource).resource ≡ Some false
-    → overlaps_any resource uses ≡ false
+abbrev pub IsUnseen : Marks → ResourceRange → Type 0
+IsUnseen marks resource = IsUnseenAt marks (range resource).resource
+
+-- An unseen resource has none of the uses.
+abbrev pub MarksAll : Marks → List Use → Type 0
+MarksAll marks uses = (resource : ResourceRange) → IsUnseen marks resource → overlaps_any resource uses ≡ false
 
 -- The resource is marked, and wasn't before.
-pub record NowSeen (seen : List Bool) (resource : ResourceRange) (seen' : List Bool) : Type 0 where
-  pub was_not : get_elem? seen (range resource).resource ≡ Some false
-  pub is_now : seen' ≡ set seen (range resource).resource true
+pub record NowSeen (marks : Marks) (resource : ResourceRange) (marks' : Marks) : Type 0 where
+  pub was_not : IsUnseen marks resource
+  pub is_now : marks' ≡ record marks { rounds = set marks.rounds (range resource).resource marks.round }
 
 -- ---- Undoing
 
@@ -126,6 +130,7 @@ pub record UseOf (step : Step) (resource : ResourceRange) (tracked : Tracked) (w
     (after : Tracked) (waits' : List Wait) (barriers : List Barrier) : Type 0 where
   pub window : Window
   pub key_is : tracked.key ≡ key_of resource
+  pub not_settled : tracked.settled ≡ None
   pub supported : is_supported step.place.queue tracked.is_image tracked.host_visible step.access ≡ true
   pub window_is : IsWindow resource window
   pub accepted : no_layer_refuses window step.access 0 tracked.layers ≡ true
@@ -215,6 +220,7 @@ joined (first ∷ rest) = first ++ joined rest
 pub record HostUse (access : HostAccess) (waited : Signalled) (before after : Tracked) : Type 0 where
   pub part : Part
   pub mapped : before.host_visible ≡ true
+  pub not_settled : before.settled ≡ None
   pub layers_are : before.layers ≡ [ [ part ] ]
   pub hosts : is_hosts part waited ≡ true
   pub filled : access ≡ Read → part.is_filled ≡ true
@@ -244,13 +250,13 @@ buffer_role = record { color_target = false; depth_target = false; storage = tru
 abbrev pub new_buffer : Key → (mapped : Bool) → Tracked
 new_buffer key mapped = record {
   key = key; is_image = false; host_visible = mapped; role = buffer_role; is_acquired = false; mips = 1;
-  layers = new_parts 1 1;
+  layers = new_parts 1 1; settled = None;
 }
 
 abbrev pub new_texture : Key → Role → (is_acquired : Bool) → (mips layers : ℕ) → Tracked
 new_texture key role is_acquired mips layers = record {
   key = key; is_image = true; host_visible = false; role = role; is_acquired = is_acquired; mips = mips; layers =
-      new_parts layers mips;
+      new_parts layers mips; settled = None;
 }
 
 abbrev pub Forgets : Planner → (id : ℕ) → Planner → Type 0

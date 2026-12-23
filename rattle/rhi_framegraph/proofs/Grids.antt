@@ -1,0 +1,83 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Grids ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use List, [], ◌%◌, ◌+◌, ◌++◌, ◌≡◌, ◌∷◌
+from Rattle.rhi_framegraph.crate.needs use
+    grid-impl-Grid-plan-returns-then-is_all-goal, grid-is_same_row-loop-other-preserved-goal,
+    grid-same_row-loop-_mip-preserved-goal, grid-same_rows-loop-_layer-preserved-goal,
+    grid-sameness-loop-row-preserved-goal
+from Rattle.rhi_framegraph.specs use PartsUsed, rows, same_row, same_rows
+from Rattle.rhi_framegraph.specs.Lemmas.Uniform use same_row_pushed, same_rows_pushed, used_as_one
+from RattleLanguage.Target use address_space
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The first of the rest is one more of the same.
+one_more : {A : Type 0} (some more : List A) (it first : A) (rest : List A) → first ≡ it → some ++ [ it ] ≡ more
+    → some ++ (first ∷ rest) ≡ more ++ rest
+one_more some more it first rest same pushed =
+    ap (λ f. some ++ (f ∷ rest)) same ∙ sym (append_assoc some [ it ] rest) ∙ ap (λ l. l ++ rest) pushed
+
+pub grid-same_row-loop-_mip-preserved {𝓁} : grid-same_row-loop-_mip-preserved-goal {𝓁}
+grid-same_row-loop-_mip-preserved known =
+    let next : suc known.loop-_mip._mip ≡ (known.loop-_mip._mip + 1) % address_space known.target =
+      grind only (known.loop-_mip-test.is, known.ranges.mips) in
+    known.push.ensures.value ∙ ap (λ l. l ++ [ known.args.part.now ]) known.loop-_mip.invariant
+      ∙ same_row_pushed known.loop-_mip._mip known.args.part.now ∙ ap (λ n. same_row n known.args.part.now) next
+
+pub grid-same_rows-loop-_layer-preserved {𝓁} : grid-same_rows-loop-_layer-preserved-goal {𝓁}
+grid-same_rows-loop-_layer-preserved known =
+    let next : suc known.loop-_layer._layer ≡ (known.loop-_layer._layer + 1) % address_space known.target =
+      grind only (known.loop-_layer-test.is, known.ranges.layers) in
+    known.push.ensures.value
+      ∙ ap (λ l. l ++ [ known.same_row.result ]) known.loop-_layer.invariant
+      ∙ ap (λ r. same_rows known.loop-_layer._layer known.args.mips known.args.part.now ++ [ r ])
+          known.same_row.ensures.value
+      ∙ same_rows_pushed known.loop-_layer._layer known.args.mips known.args.part.now
+      ∙ ap (λ n. same_rows n known.args.mips known.args.part.now) next
+
+pub grid-sameness-loop-row-preserved {𝓁} : grid-sameness-loop-row-preserved-goal {𝓁}
+grid-sameness-loop-row-preserved known =
+    let (counted, are) = known.loop-row.invariant in
+    let taken : known.loop-row.row-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+      grind (known.next.ensures.value, known.in-Some.is) in
+    let part = known.in_ok-part.field-0.now in
+    let next : suc known.loop-row.layers ≡ known.layers.result = omega only known.layers.is in
+    (grind (counted, taken, known.layers.is),
+      are ∙ ap (λ l. same_rows known.loop-row.layers known.len-mips.result known.in_ok-part.field-0.now ++ l) taken
+        ∙ one_more (same_rows known.loop-row.layers known.len-mips.result known.in_ok-part.field-0.now)
+            (same_rows known.layers.result known.len-mips.result known.in_ok-part.field-0.now)
+            (same_row known.len-mips.result known.in_ok-part.field-0.now) known.in-Some.field-0.now
+                known.borrow-next.new
+            (known.is_same_row.ensures.value known.if-not-is_same_row.is)
+            (same_rows_pushed known.loop-row.layers known.len-mips.result known.in_ok-part.field-0.now
+              ∙ ap (λ n. same_rows n known.len-mips.result known.in_ok-part.field-0.now) next))
+
+pub grid-is_same_row-loop-other-preserved {𝓁} : grid-is_same_row-loop-other-preserved-goal {𝓁}
+grid-is_same_row-loop-other-preserved known =
+    let (counted, are) = known.loop-other.invariant in
+    let taken : known.loop-other.other-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+      grind (known.next.ensures.value, known.in-Some.is) in
+    let next : suc known.loop-other.count ≡ known.count.result = omega only known.count.is in
+    (grind (counted, taken, known.count.is),
+      are ∙ ap (λ l. same_row known.loop-other.count known.args.part ++ l) taken
+        ∙ one_more (same_row known.loop-other.count known.args.part) (same_row known.count.result known.args.part)
+            known.args.part known.in-Some.field-0.now known.borrow-next.new
+            (grind only (known.eq.ensures.value, known.if-not-eq.is))
+            (same_row_pushed known.loop-other.count known.args.part
+              ∙ ap (λ n. same_row n known.args.part) next))
+
+pub grid-impl-Grid-plan-returns-then-is_all {𝓁} : grid-impl-Grid-plan-returns-then-is_all-goal {𝓁}
+grid-impl-Grid-plan-returns-then-is_all known after is =
+    let used = used_as_one (known.is_all.ensures.value known.if-is_all.is)
+      (known.plan_same-after.ensures.value known.in_ok-after.field-0 known.in_ok-after.is) in
+    let self_is : known.args.self.now ≡ same_rows known.in-Same.layers known.in-Same.mips known.in-Same.part =
+      known.fields_of-self.is ∙ ap rows known.in-Same.is in
+    let after_is : same_rows known.in-Same.layers known.in-Same.mips known.in_ok-after.field-0 ≡ after =
+      sym known.same.ensures.value ∙ grind only is in
+    subst (λ now. PartsUsed known.args.resource known.args.window known.args.step.now now known.args.waits.old
+        known.args.barriers.old after known.args.waits.new known.args.barriers.new) (sym self_is)
+      (subst (λ then. PartsUsed known.args.resource known.args.window known.args.step.now
+          (same_rows known.in-Same.layers known.in-Same.mips known.in-Same.part) known.args.waits.old
+          known.args.barriers.old then known.args.waits.new known.args.barriers.new) after_is used)

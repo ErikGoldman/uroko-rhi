@@ -1,25 +1,17 @@
 -- Lemmas on lists, which cite no goal.
 
+from Rattle.rhi_framegraph.specs.States use Tracked, Undo
 from Prim.Native.Nat use suc, zero
-from RattleGenerated.Prelude use List, None, Option, Some, [], length, refl, take, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌≡◌, ◌≤◌, ◌<◌, ◌∷◌
+from RattleGenerated.Prelude use List, Option, Some, [], length, refl, take, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌≡◌, ◌≤◌, ◌∷◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use with_last
 from Rattle.rhi_framegraph.specs use
-    IsBehind, Planned, Table, joined, joins, new_part, new_parts, new_row, nothing, put_back, restored, starts, value_on,
-    with_value
+    IsBehind, Planned, Table, joined, joins, nothing, put_back, restored, starts, value_on, with_value
 from Rattle.rhi.types use AsyncCompute, Graphics, Transfer, backend-QueueKind as QueueKind
 from Rattle.rhi_framegraph.types use
-    planner-Batch as Batch, planner-Pass as Pass, planner-PlannedPass as PlannedPass, planner-Signalled as Signalled, planner-Undo as Undo, tracked-Tracked as Tracked
-from native.List use get_elem?, set, set-set
+    planner-Batch as Batch, planner-Pass as Pass, planner-PlannedPass as PlannedPass, planner-Signalled as Signalled
+from native.List use get_elem?, set
 from std.List use append-nil, append_assoc
-from std.Path use ap, subst, sym, ◌∙◌
-
-pub new_row_pushed : (mips : ℕ) → new_row mips ++ [ new_part ] ≡ new_row (suc mips)
-new_row_pushed zero = refl
-new_row_pushed (suc mips) = ap (λ l. new_part ∷ l) (new_row_pushed mips)
-
-pub new_parts_pushed : (layers mips : ℕ) → new_parts layers mips ++ [ new_row mips ] ≡ new_parts (suc layers) mips
-new_parts_pushed zero _ = refl
-new_parts_pushed (suc layers) mips = ap (λ l. new_row mips ∷ l) (new_parts_pushed layers mips)
+from std.Path use ap, sym, ◌∙◌
 
 pub popped : {A : Type 0} (list : List A) {last : A} → get_elem? list (length list - 1) ≡ Some last
     → list ≡ take (length list - 1) list ++ [ last ]

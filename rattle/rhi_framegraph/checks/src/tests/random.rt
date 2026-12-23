@@ -76,17 +76,41 @@ impl Random {
     }
 }
 
+/// All of one of the world's resources.
+fn whole(number: u64) -> ResourceRange {
+    let slot = (number % 2) as u32;
+    if number < 2 { ResourceRange::Buffer(buffer(slot)) } else { mips(texture(slot), 0, MIPS) }
+}
+
+fn all_of(part: ResourceRange) -> ResourceRange {
+    match part {
+        ResourceRange::Buffer(_) => part,
+        ResourceRange::Texture(range) => mips(range.texture, 0, MIPS),
+    }
+}
+
 #[test]
 #[unconfined]
 fn random_frames_have_no_hazards() {
-    let (mut planned, mut redundant) = (0u32, 0u64);
+    let (mut planned, mut settled, mut redundant) = (0u32, 0u32, 0u64);
     for seed in 1..140u64 {
         let mut random = Random { state: seed * 0x9E37_79B9 };
         let mut world = World::new();
         for _frame in 0..40 {
+            let settling = whole(random.below(4));
+            if random.below(4) == 0 {
+                if world.settled.contains(&settling) {
+                    world.unsettle(settling);
+                } else if world.settle(settling).is_ok() {
+                    settled = settled.saturating_add(1);
+                }
+            }
             let mut passes = Vec::new();
             for _pass in 0..1 + random.below(5) {
-                passes.push(random.pass());
+                let mut pass = random.pass();
+                // Passes that name what is settled are refused, and have a test of their own.
+                pass.uses.retain(|used| !world.settled.contains(&all_of(used.resource)));
+                passes.push(pass);
             }
             match world.run(&passes) {
                 Ok(()) => planned = planned.saturating_add(1),
@@ -101,4 +125,6 @@ fn random_frames_have_no_hazards() {
     // Most random frames use something twice or read what isn't written. Enough have to be left.
     eprintln!("{planned} of the random frames are valid");
     assert!(planned > 500);
+    eprintln!("{settled} times, a resource settled");
+    assert!(settled > 200);
 }

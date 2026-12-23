@@ -7,17 +7,42 @@ use std::vec::Vec;
 use rhi::command::Use;
 use rhi::resource::ResourceRange;
 
+/// Which resources were seen in the current round.
+///
+/// It is kept from pass to pass and from frame to frame, since clearing it would take as long as there are resources.
+/// An old mark that is taken for a current one costs a comparison, and changes no answer.
+#[derive(Drop)]
+pub struct Marks {
+    /// By the resource's number, the last round that saw it.
+    rounds: Vec<u32>,
+    round: u32,
+}
+
+impl Marks {
+    pub fn new() -> Marks {
+        Marks { rounds: Vec::new(), round: 0 }
+    }
+
+    /// Makes room for resources whose numbers are below `resources`.
+    fn start_round(&mut self, resources: usize) {
+        while self.rounds.len() < resources {
+            self.rounds.push(self.round);
+        }
+        self.round = self.round.wrapping_add(1);
+    }
+}
+
 /// Whether two of the uses overlap. The resources' numbers are below `resources`, or else are slower to compare.
-pub fn any_overlap(uses: &Vec<Use>, resources: usize) -> bool
+pub fn any_overlap(marks: &mut Marks, uses: &Vec<Use>, resources: usize) -> bool
     ensures { result ≡ false → specs.any_overlap uses.now ≡ false }
 {
-    let mut seen = vec![false; resources];
+    marks.start_round(resources);
     let mut at = uses.len();
     while at > 0 {
         let later = &uses[at..];
         at -= 1;
         let resource = uses[at].resource;
-        if was_seen(&mut seen, resource) && overlaps_any(resource, later) {
+        if was_seen(marks, resource) && overlaps_any(resource, later) {
             return true;
         }
     }
@@ -25,15 +50,15 @@ pub fn any_overlap(uses: &Vec<Use>, resources: usize) -> bool
 }
 
 /// Whether the resource may have been seen before. It is seen from now on.
-fn was_seen(seen: &mut Vec<bool>, resource: ResourceRange) -> bool
-    ensures marked { result ≡ false → specs.NowSeen seen.old resource seen.new }
-    ensures kept { result ≡ true → (seen.new ≡ seen.old) × specs.MaybeSeen seen.old resource }
+fn was_seen(marks: &mut Marks, resource: ResourceRange) -> bool
+    ensures marked { result ≡ false → specs.NowSeen marks.old resource marks.new }
+    ensures kept { result ≡ true → (marks.new ≡ marks.old) × (specs.IsUnseen marks.old resource → ⊥) }
 {
     let id = rhi_semantics::range(resource).resource as usize;
-    if id >= seen.len() || seen[id] {
+    if id >= marks.rounds.len() || marks.rounds[id] == marks.round {
         return true;
     }
-    seen[id] = true;
+    marks.rounds[id] = marks.round;
     false
 }
 

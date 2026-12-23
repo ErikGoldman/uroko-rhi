@@ -1,6 +1,7 @@
 -- That the queues get what was planned: if `recording.rt` keeps its contracts, the commands submitted are those that
 -- `Streams.antt` says a plan stands for. So the planner's theorem is about them.
 
+from Rattle.rhi_framegraph.specs.States use Planner
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use List, Some, [], false, length, refl, ℕ, ⊤, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌∷◌
 from Rattle.rhi.specs use Adding, Records, Step, synced, touched
@@ -22,7 +23,7 @@ from Rattle.rhi_framegraph.specs.Submitted use Recorded, Streamed, signals_of, s
 use Rattle.rhi_framegraph.specs.Submitted as submitted
 from Rattle.rhi_framegraph.types use
     planner-Batch as Batch, planner-Pass as Pass, planner-Plan as Plan, planner-PlannedPass as PlannedPass,
-    planner-Planner as Planner, planner-Signalled as Signalled, uploads-Upload as Upload
+    planner-Signalled as Signalled, uploads-Upload as Upload
 from Rattle.rhi_model.specs.Ordering use HazardFree, History, runs_all
 use Rattle.rhi_model.types as model
 from Rattle.rhi_semantics.specs use event, events, queue

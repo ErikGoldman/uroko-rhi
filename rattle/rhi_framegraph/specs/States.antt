@@ -1,0 +1,16 @@
+-- The planner's state. What it says of a resource's parts is a list, as `Grid`'s model has it.
+
+from RattleGenerated.Prelude use List
+use Rattle.rhi_framegraph.types as types
+
+abbrev pub Grid : Type 0
+Grid = List (List types.part-Part)
+
+abbrev pub Tracked : Type 0
+Tracked = types.tracked-Tracked Grid
+
+abbrev pub Undo : Type 0
+Undo = types.planner-Undo Grid
+
+abbrev pub Planner : Type 0
+Planner = types.planner-Planner Grid

@@ -4,10 +4,12 @@ pub mod Meanings
 pub mod Quiet
 pub mod Steps
 pub mod Windows
+pub mod Uniform
 pub mod Serving
 pub mod Passes
 pub mod Single
 pub mod Frames
+pub mod Settled
 pub mod Safety
 pub mod Timing
 pub mod Uploads

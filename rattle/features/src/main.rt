@@ -8,6 +8,7 @@ use std::fs;
 use std::process::ExitCode;
 use std::string::String;
 use std::sync::Arc;
+use std::thread;
 use std::vec::Vec;
 
 use rhi::backend::{Backend, Device, OpenOptions, QueueKind};
@@ -77,7 +78,7 @@ fn read_words(path: &str) -> Vec<u32> {
     bytes.chunks_exact(4).map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]])).collect()
 }
 
-fn run<B: Backend>(shaders: &Shaders, has_gpu: bool) -> bool {
+fn run<B: Backend + 'static>(shaders: &Shaders, has_gpu: bool) -> bool {
     for adapter in B::adapters().expect("the GPUs can be listed") {
         println!("{}: lacks {:?}", adapter.name, adapter.lacks);
     }
@@ -197,19 +198,35 @@ fn upload_all<D: Device + Drop>(frames: &mut Frames<D>, scene: &Scene) {
     upload(frames, scene.volume, 0, 0, [2, 2, 2], &[slices[0].repeat(4), slices[1].repeat(4)].concat());
 }
 
-fn render<D: Device + Drop>(gpu: &Arc<Gpu<D>>, shaders: &Shaders) -> Vec<u8> {
+fn render<D: Device + Drop + 'static>(gpu: &Arc<Gpu<D>>, shaders: &Shaders) -> Vec<u8> {
     let mut scene = new_scene(gpu, shaders);
     let mut frames = Frames::new(gpu.clone(), 2, 4096).expect("the device has memory");
     upload_all(&mut frames, &scene);
+    frames.run(&passes(&scene), &mut scene).expect("the frame is valid");
+    frames.next().expect("the device works");
     // The second frame finds everything as the first left it.
-    for _frame in 0..2 {
-        frames.run(&passes(&scene), &mut scene).expect("the frame is valid");
-        frames.next().expect("the device works");
-    }
+    run_on_threads(&mut frames, &scene);
+    frames.next().expect("the device works");
     frames.finish().expect("the device works");
     let mut results = vec![0u8; RESULT_BYTES as usize];
     frames.read_buffer(scene.readback, 0, &mut results).expect("the GPU is done with the buffer");
     results
+}
+
+/// Records each pass on a thread of its own.
+#[unconfined]
+fn run_on_threads<D: Device + Drop + 'static>(frames: &mut Frames<D>, scene: &Scene) {
+    let (groups, outline) = frames.begin(&passes(scene), 1).expect("the frame is valid");
+    let mut workers = Vec::new();
+    for group in groups {
+        let mut scene = *scene;
+        workers.push(thread::spawn(move || group.record(&mut scene)));
+    }
+    let mut recorded = Vec::new();
+    for worker in workers {
+        recorded.push(worker.join().expect("recording doesn't panic"));
+    }
+    frames.submit(outline, recorded).expect("the device works");
 }
 
 const PAINT: usize = 0;

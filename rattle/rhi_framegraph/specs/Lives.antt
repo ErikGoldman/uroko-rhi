@@ -1,15 +1,16 @@
 -- Everything that happens to a part of a resource, from when the planner is told of it, in terms of what the planner's
 -- functions promise. `Lemmas.Safety` shows that no such history has a hazard.
 
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], eqb, false, true, ℕ, ◌%◌, ◌*◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌
+from Rattle.rhi_framegraph.specs.States use Planner, Tracked
+from RattleGenerated.Prelude use Bool, List, None, Some, [], eqb, false, true, ℕ, ◌%◌, ◌*◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌
 from Rattle.rhi.types use backend-QueueKind as QueueKind
 from Rattle.rhi_framegraph.specs.Parts use timeline_of, value_on
 from Rattle.rhi_framegraph.specs.Planning use HostStep, IsBehind, Plans, planner_waited, tracking
 from Rattle.rhi_framegraph.specs.Resources use new_parts
 from Rattle.rhi_framegraph.specs.Streams use Made, PerformsAll, batches_of, onto
 from Rattle.rhi_framegraph.types use
-    Read, Write, planner-Pass as Pass, planner-Plan as Plan, planner-Planner as Planner, planner-Signalled as Signalled,
-    tracked-HostAccess as HostAccess, tracked-Tracked as Tracked
+    Read, Write, planner-Pass as Pass, planner-Plan as Plan, planner-Signalled as Signalled,
+    tracked-HostAccess as HostAccess
 from Rattle.rhi_model.specs.Ordering use History
 from Rattle.rhi_model.specs.Planning use IsPartOf, host_use
 from Rattle.rhi_model.specs.State use HOST_STAGE, READ_ACCESS, covers, meets, writes
@@ -28,6 +29,7 @@ pub record IsNew (at : model.stream-Subresource) (tracked : Tracked) : Type 0 wh
   pub image_is : tracked.is_image ≡ is_odd at.resource
   pub only_buffers : tracked.host_visible ≡ true → tracked.is_image ≡ false
   pub layers_are : tracked.layers ≡ new_parts layers mips
+  pub not_settled : tracked.settled ≡ None
 
 -- The CPU makes no other kind of access than it said, and only of this buffer.
 pub record Touches (at : model.stream-Subresource) (slot : ℕ) (kind : HostAccess) (access : model.stream-Access)

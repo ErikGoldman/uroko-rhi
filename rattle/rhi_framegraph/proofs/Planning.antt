@@ -1,42 +1,22 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Planning ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use suc
-from RattleGenerated.Prelude use Some, [], inl, inr, length, refl, ◌%◌, ◌+◌, ◌++◌, ◌-◌, ◌^◌, ◌≡◌, ◌∷◌
-from Rattle.core.specs.Lemmas.Auto use auto
+from RattleGenerated.Prelude use Some, [], inl, inr, length, refl, ◌+◌, ◌++◌, ◌-◌, ◌≡◌, ◌∷◌
 from Rattle.rhi_framegraph.crate.needs use
     planner-impl-Planner-plan-invariant_of-self-goal, planner-batch_on-returns-goal,
     planner-batch_on-returns-then-same_queue-goal, planner-plan_pass-loop-used-init-goal,
     planner-plan_pass-loop-used-preserved-goal, planner-plan_passes-loop-rest-init-goal,
     planner-plan_passes-loop-rest-preserved-goal, planner-plan_use-returns-clause-step-goal,
     planner-plan_use-returns-clause-undone-goal, planner-plan_use-returns-in_err-planned-clause-undone-goal,
-    planner-restore-loop-undo-preserved-goal, tracked-new_parts-loop-_layer-preserved-goal,
-    tracked-new_row-loop-_mip-preserved-goal
-from Rattle.rhi_framegraph.crate.proofs.Listing use
-    moved_over, new_parts_pushed, new_row_pushed, planned_grows, popped, restored_pushed, undone
+    planner-restore-loop-undo-preserved-goal
+from Rattle.rhi_framegraph.crate.proofs.Listing use moved_over, planned_grows, popped, restored_pushed, undone
 from Rattle.rhi_framegraph.specs.Lemmas.Frames use same_end
 from Rattle.rhi_framegraph.specs.Lemmas.Meanings use same_queue_is
 from Rattle.rhi_framegraph.specs.Lemmas.Passes use same_queue_refl
-from Rattle.rhi_framegraph.specs use
-    Joins, Planned, TurnsFrom, UseOf, Uses, Widens, place_of, new_row, put_back, restored
+from Rattle.rhi_framegraph.specs use Joins, Planned, TurnsFrom, Uses, Widens, place_of, put_back, restored
 use Rattle.rhi_semantics.specs as specs
 from native.List use get_elem?, length-append, set, set-set, set_of_length-le
 from std.Path use ap, subst, sym, ◌∙◌
-
-pub tracked-new_row-loop-_mip-preserved {𝓁} : tracked-new_row-loop-_mip-preserved-goal {𝓁}
-tracked-new_row-loop-_mip-preserved known =
-    let i = known.loop-_mip._mip in
-    let next : (known.loop-_mip._mip + 1) % 2 ^ 32 ≡ suc known.loop-_mip._mip =
-      omega (known.loop-_mip-test.is, known.ranges.mips) in
-    grind only (auto, known.push.ensures.value, known.new.ensures.value, known.loop-_mip.invariant,
-      new_row_pushed known.loop-_mip._mip, next)
-
-pub tracked-new_parts-loop-_layer-preserved {𝓁} : tracked-new_parts-loop-_layer-preserved-goal {𝓁}
-tracked-new_parts-loop-_layer-preserved known =
-    let next : (known.loop-_layer._layer + 1) % 2 ^ 32 ≡ suc known.loop-_layer._layer =
-      omega (known.loop-_layer-test.is, known.ranges.layers) in
-    grind only (auto, known.push.ensures.value, known.new_row.ensures.value, known.loop-_layer.invariant,
-      new_parts_pushed known.loop-_layer._layer known.args.mips, next)
 
 pub planner-restore-loop-undo-preserved {𝓁} : planner-restore-loop-undo-preserved-goal {𝓁}
 planner-restore-loop-undo-preserved known =
@@ -103,41 +83,40 @@ planner-plan_use-returns-in_err-planned-clause-undone known =
 
 pub planner-plan_use-returns-clause-undone {𝓁} : planner-plan_use-returns-clause-undone-goal {𝓁}
 planner-plan_use-returns-clause-undone known =
-    let next = known.in_ok-planned.field-0.0 in
+    let next = known.in_ok-planned.field-0 in
     let found : get_elem? known.args.resources.old known.id.result ≡ Some known.replace-before.result =
       grind only (known.element-value.is, known.deref_mut.ensures.before, known.replace-before.ensures.value) in
     let changed : known.args.resources.new
-        ≡ set known.args.resources.old known.id.result (Some known.in_ok-planned.field-0.0) =
+        ≡ set known.args.resources.old known.id.result (Some known.in_ok-planned.field-0) =
       grind only (known.end-value-2, known.end-value, known.deref_mut.ensures.before, known.deref_mut.ensures.after,
         known.deref_mut-2.ensures.before, known.deref_mut-2.ensures.after,
-        set-set known.args.resources.old known.id.result known.borrow-replace.new (Some known.in_ok-planned.field-0.0))
+        set-set known.args.resources.old known.id.result known.borrow-replace.new (Some known.in_ok-planned.field-0))
             in
     ap (restored known.args.resources.new) known.push.ensures.value
       ∙ undone known.args.resources.old known.args.resources.new known.args.undo.old known.id.result
-          (Some known.in_ok-planned.field-0.0) found changed
+          (Some known.in_ok-planned.field-0) found changed
 
 pub planner-plan_use-returns-clause-step {𝓁} : planner-plan_use-returns-clause-step-goal {𝓁}
-planner-plan_use-returns-clause-step known barriers is =
+planner-plan_use-returns-clause-step known _ =
     let id_is : known.id.result ≡ (specs.range known.args.resource).resource =
       known.id.is ∙ ap (λ r. r.resource) known.range.ensures.value in
-    let (it, was, use_) = known.use_tracked-planned.ensures.used known.in_ok-planned.field-0 known.in_ok-planned.is in
-    let given : known.in_ok-planned.field-0.1 ≡ barriers = grind only is in
+    let (it, more, was, added, use_) =
+      known.use_tracked-planned.ensures.used known.in_ok-planned.field-0 known.in_ok-planned.is in
     let found : get_elem? known.args.resources.old known.id.result ≡ Some known.replace-before.result =
       grind only (known.element-value.is, known.deref_mut.ensures.before, known.replace-before.ensures.value) in
     let changed : known.args.resources.new
-        ≡ set known.args.resources.old known.id.result (Some known.in_ok-planned.field-0.0) =
+        ≡ set known.args.resources.old known.id.result (Some known.in_ok-planned.field-0) =
       grind only (known.end-value-2, known.end-value, known.deref_mut.ensures.before, known.deref_mut.ensures.after,
         known.deref_mut-2.ensures.before, known.deref_mut-2.ensures.after,
-        set-set known.args.resources.old known.id.result known.borrow-replace.new (Some known.in_ok-planned.field-0.0))
+        set-set known.args.resources.old known.id.result known.borrow-replace.new (Some known.in_ok-planned.field-0))
             in
-    record {
+    (more, added, record {
       tracked = it;
-      next = known.in_ok-planned.field-0.0;
+      next = known.in_ok-planned.field-0;
       found = ap (get_elem? known.args.resources.old) (sym id_is) ∙ found ∙ ap Some was;
-      use_ = subst (UseOf known.args.step.now known.args.resource it known.args.batch.old.waits
-        known.in_ok-planned.field-0.0 known.args.batch.new.waits) given use_;
-      after_is = changed ∙ ap (λ i. set known.args.resources.old i (Some known.in_ok-planned.field-0.0)) id_is;
-    }
+      use_ = use_;
+      after_is = changed ∙ ap (λ i. set known.args.resources.old i (Some known.in_ok-planned.field-0)) id_is;
+    })
 
 pub planner-plan_pass-loop-used-init {𝓁} : planner-plan_pass-loop-used-init-goal {𝓁}
 planner-plan_pass-loop-used-init known = (refl, refl, refl, refl, [], known.into_iter.ensures.value,
@@ -148,17 +127,16 @@ planner-plan_pass-loop-used-init known = (refl, refl, refl, refl, [], known.into
 pub planner-plan_pass-loop-used-preserved {𝓁} : planner-plan_pass-loop-used-preserved-goal {𝓁}
 planner-plan_pass-loop-used-preserved known =
     let (undone_, queue_, signal_, passes_, done, split, uses) = known.loop-used.invariant in
-    let used = known.in-Some.field-0.now in
-    let more = known.in_ok-needed.field-0 in
-    let (queue', signal', passes') = known.plan_use-needed.ensures.kept in
+    let (queue', signal', passes') = known.plan_use.ensures.kept in
+    let (more, added, step) = known.plan_use.ensures.step (grind only known.in_ok-plan_use.is) in
     let taken : known.loop-used.used-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
       grind (known.next.ensures.value, known.in-Some.is) in
-    (known.plan_use-needed.ensures.undone ∙ undone_, queue' ∙ queue_, signal' ∙ signal_, passes' ∙ passes_,
+    (known.plan_use.ensures.undone ∙ undone_, queue' ∙ queue_, signal' ∙ signal_, passes' ∙ passes_,
      done ++ [ known.in-Some.field-0.now ],
      moved_over done known.in-Some.field-0.now known.borrow-next.new ∙ ap (λ l. done ++ l) (sym taken) ∙ split,
      subst (Uses (place_of known.args.batch.old) known.args.resources.old known.args.batch.old.waits
-         (done ++ [ known.in-Some.field-0.now ]) known.borrow-plan_use.new known.borrow-plan_use-3.new.waits)
-       (sym known.append.ensures.elements)
+         (done ++ [ known.in-Some.field-0.now ]) known.borrow-plan_use-2.new known.borrow-plan_use-4.new.waits)
+       (sym added)
        (Uses.another known.in-Some.field-0.now
          (record {
            place = place_of known.args.batch.old;
@@ -168,7 +146,7 @@ planner-plan_pass-loop-used-preserved known =
          refl refl
          (subst (λ q. Widens q known.in-Some.field-0.now.access known.widened.result) (sym known.requires)
            known.widened.ensures.value)
-         uses (known.plan_use-needed.ensures.step known.in_ok-needed.field-0 known.in_ok-needed.is)))
+         uses step))
 
 pub planner-plan_passes-loop-rest-init {𝓁} : planner-plan_passes-loop-rest-init-goal {𝓁}
 planner-plan_passes-loop-rest-init known = (omega, refl, [], refl, refl,
@@ -183,19 +161,19 @@ planner-plan_passes-loop-rest-preserved known =
     let taken : known.loop-rest.rest.now ≡ known.in-Some.field-0.0.now ∷ known.in-Some.field-0.1.now =
       grind (known.split_first.ensures.value, known.in-Some.is) in
     let joined = subst (λ i. Joins known.in-Some.field-0.0.now i known.loop-rest.resources known.batch_on-batch.result
-        known.borrow-plan_pass-in-Some-2.new known.borrow-plan_pass.new) (sym count)
+        known.borrow-plan_pass-in-Some-3.new known.borrow-plan_pass.new) (sym count)
       (known.plan_pass.ensures.joins (grind only known.in_ok-plan_pass.is)) in
     (grind (counted, taken, known.index.is), known.plan_pass.ensures.undone ∙ undone_,
      done ++ [ known.in-Some.field-0.0.now ],
      moved_over done known.in-Some.field-0.0.now known.in-Some.field-0.1.now ∙ ap (λ l. done ++ l) (sym taken) ∙ split,
      length-append done [ known.in-Some.field-0.0.now ] ∙ ap (λ n. n + 1) count ∙ sym known.index.is,
      subst (Planned known.args.resources.old known.args.signalled.old (done ++ [ known.in-Some.field-0.0.now ])
-         known.borrow-plan_pass-in-Some-2.new known.borrow-batch_on-in-Some.new) (sym known.push.ensures.value)
+         known.borrow-plan_pass-in-Some-3.new known.borrow-batch_on-in-Some.new) (sym known.push.ensures.value)
        (elim known.batch_on-batch.ensures.value [
          | inl (was, _, signalled_) ↦
              subst (λ s. Planned known.args.resources.old known.args.signalled.old
                  (done ++ [ known.in-Some.field-0.0.now ])
-                 known.borrow-plan_pass-in-Some-2.new s (known.borrow-batch_on.new ++ [ known.borrow-plan_pass.new ]))
+                 known.borrow-plan_pass-in-Some-3.new s (known.borrow-batch_on.new ++ [ known.borrow-plan_pass.new ]))
                (sym signalled_)
                (Planned.joins known.in-Some.field-0.0.now
                  (subst (Planned known.args.resources.old known.args.signalled.old done known.loop-rest.resources
@@ -203,7 +181,7 @@ planner-plan_passes-loop-rest-preserved known =
          | inr (was, turns, fresh, below, signalled_) ↦
              subst (λ s. Planned known.args.resources.old known.args.signalled.old
                  (done ++ [ known.in-Some.field-0.0.now ])
-                 known.borrow-plan_pass-in-Some-2.new s (known.borrow-batch_on.new ++ [ known.borrow-plan_pass.new ]))
+                 known.borrow-plan_pass-in-Some-3.new s (known.borrow-batch_on.new ++ [ known.borrow-plan_pass.new ]))
                (sym signalled_)
                (Planned.starts known.in-Some.field-0.0.now
                  (subst (Planned known.args.resources.old known.args.signalled.old done known.loop-rest.resources

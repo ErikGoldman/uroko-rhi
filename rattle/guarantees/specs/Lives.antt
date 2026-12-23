@@ -1,18 +1,20 @@
 -- Everything that Vulkan does to a piece of memory, and everything that it does at all, over any number of frames. They
 -- follow `Lives.antt` and `Runs.antt` of `rhi_framegraph`, with Vulkan's commands in place of the model's.
 
+from Rattle.rhi_framegraph.specs.States use Planner, Tracked
 from RattleGenerated.Prelude use Bool, List, None, Some, [], ℕ, ◌++◌, ◌+◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌
 from Rattle.guarantees.specs.Frames use AllDid, CallersKeep, Did, batches_did, onto
 from Rattle.guarantees.specs.Passes use subresource
-from Rattle.rhi.types use backend-QueueKind as QueueKind, slots-Key as Key
+from Rattle.rhi.types use backend-QueueKind as QueueKind, resource-ResourceRange as ResourceRange, slots-Key as Key
 from Rattle.rhi_framegraph.specs.Lives use IsNew
 from Rattle.rhi_framegraph.specs.Parts use timeline_of, value_on
 from Rattle.rhi_framegraph.specs.Planning use
     Forgets, HostStep, IsBehind, Plans, new_buffer, new_planner, new_texture, planner_waited, tracking
 from Rattle.rhi_framegraph.specs.Recording use upload_passes
+from Rattle.rhi_framegraph.specs.Settling use SettleStep, UnsettleStep, reading
 from Rattle.rhi_framegraph.types use
-    Read, Write, planner-Pass as Pass, planner-Plan as Plan, planner-Planner as Planner, planner-Signalled as Signalled,
-    tracked-HostAccess as HostAccess, tracked-Role as Role, tracked-Tracked as Tracked, uploads-Upload as Upload
+    Read, Write, planner-Pass as Pass, planner-Plan as Plan, planner-Signalled as Signalled,
+    tracked-HostAccess as HostAccess, tracked-Role as Role, uploads-Upload as Upload
 from Rattle.vulkan_model.specs use Access, History, Memory, host_wait, makes, on_host, whole_buffer
 from native.List use get_elem?
 
@@ -40,13 +42,18 @@ pub data Lives (at : Memory) : Planner → History → Type 0 where
       → Lives at after history
   frame : {before after : Planner} {history : History} {uploads : List Upload} {passes : List Pass} {plan : Plan}
       (did : Did) → Plans before (upload_passes uploads ++ passes) plan after → AllDid uploads passes did
-      → CallersKeep at uploads passes did → Lives at before history
+      → CallersKeep at uploads (reading (subresource at).resource before passes) did → Lives at before history
       → Lives at after (onto (batches_did did plan.batches) history)
   -- The CPU waits for a queue.
   waits : {before : Planner} {history : History} (on : QueueKind) (until : Signalled)
       → value_on until on ≤ value_on before.signalled on
       → ((other : QueueKind) → other ≢ on → value_on until other ≡ 0) → Lives at before history
       → Lives at (planner_waited before until) (host_wait (timeline_of on) (value_on until on) ∷ history)
+  -- This or another resource, so that passes on the graphics queue may read it without naming it, or no longer.
+  settles : {before after : Planner} {history : History} (resource : ResourceRange) → SettleStep before resource after
+      → Lives at before history → Lives at after history
+  unsettles : {before after : Planner} {history : History} (resource : ResourceRange)
+      → UnsettleStep before resource after → Lives at before history → Lives at after history
   -- The CPU writes or reads a buffer.
   touches : {before after : Planner} {history : History} (slot : ℕ) (kind : HostAccess)
       → HostStep before slot kind after
@@ -67,6 +74,10 @@ pub data Runs : Planner → History → Type 0 where
   waits : {before : Planner} {history : History} (on : QueueKind) (until : Signalled)
       → value_on until on ≤ value_on before.signalled on → Runs before history
       → Runs (planner_waited before until) (host_wait (timeline_of on) (value_on until on) ∷ history)
+  settles : {before after : Planner} {history : History} (resource : ResourceRange) → SettleStep before resource after
+      → Runs before history → Runs after history
+  unsettles : {before after : Planner} {history : History} (resource : ResourceRange)
+      → UnsettleStep before resource after → Runs before history → Runs after history
   touches : {before after : Planner} {history : History} (slot : ℕ) (kind : HostAccess)
       → HostStep before slot kind after
       → Runs before history → Runs after (makes (host_access kind slot) ∷ history)

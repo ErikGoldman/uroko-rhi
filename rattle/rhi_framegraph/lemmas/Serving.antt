@@ -16,8 +16,7 @@ from Rattle.rhi_framegraph.specs.Parts use source_of
 from Rattle.rhi_framegraph.specs.Resources use
     Barriers, IsWindow, LayersHave, RowHas, barrier_after, barrier_if, layer_barriers, part_of, row_barriers, within
 from Rattle.rhi_framegraph.specs.Streams use barriers_of, use_of
-from Rattle.rhi_framegraph.types use
-    part-Part as Part, part-Source as Source, part-Step as Step, tracked-Window as Window
+from Rattle.rhi_framegraph.types use part-Part as Part, part-Source as Source, part-Step as Step, grid-Window as Window
 from Rattle.rhi_model.specs.Lemmas.Masks use both
 from Rattle.rhi_model.specs.Planning use barrier_between
 from Rattle.rhi_model.specs.State use covers

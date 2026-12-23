@@ -9,7 +9,7 @@ use rhi::backend::{Backend, OpenOptions, QueueKind};
 use rhi::command::{Access, LoadOp, Stages, Use};
 use rhi::resource::{Buffer, BufferDesc, Format, Handle, ResourceRange, Texture, TextureDesc, TextureKind, TextureRange};
 use rhi::slots::Key;
-use rhi_framegraph::{FrameError, Frames, Gpu, Pass, PassList, Plan, PlanError, Planner, Recorder};
+use rhi_framegraph::{FrameError, Frames, Gpu, Pass, PassList, Plan, PlanError, Planner, Recorder, SettleError, Workspace};
 use rhi_null::{Null, NullDevice, NullList};
 
 const MIPS: u32 = 3;
@@ -42,6 +42,8 @@ fn mips(texture: Handle<Texture>, first_mip: u32, mips: u32) -> ResourceRange {
 #[derive(Drop)]
 struct Touches<'a> {
     passes: &'a [Pass],
+    /// Each pass on the graphics queue reads all of these, though no pass names them.
+    settled: &'a [ResourceRange],
 }
 
 impl Recorder<NullList> for Touches<'_> {
@@ -51,6 +53,11 @@ impl Recorder<NullList> for Touches<'_> {
         for used in &pass.uses {
             if !is_by_shader(used.access) {
                 by_commands.push(*used);
+            }
+        }
+        if pass.queue == QueueKind::Graphics {
+            for resource in self.settled {
+                by_commands.push(Use { resource: *resource, access: Access::ShaderRead(Stages::ALL) });
             }
         }
         list.declare(&by_commands);
@@ -68,6 +75,7 @@ fn is_by_shader(access: Access) -> bool {
 struct World {
     gpu: Arc<Gpu<NullDevice>>,
     frames: Frames<NullDevice>,
+    settled: Vec<ResourceRange>,
 }
 
 impl World {
@@ -81,7 +89,7 @@ impl World {
         }
         let gpu = Arc::new(gpu);
         let Ok(frames) = Frames::new(gpu.clone(), 2, 64) else { panic!("the null device never fails") };
-        World { gpu, frames }
+        World { gpu, frames, settled: Vec::new() }
     }
 
     /// Records each group on a thread of its own, and submits them in the opposite order. Prints any hazard, with the
@@ -96,7 +104,8 @@ impl World {
         let mut recorded = Vec::new();
         for group in groups {
             let passes = passes.to_vec();
-            let recording = thread::spawn(move || group.record(&mut Touches { passes: &passes }));
+            let settled = self.settled.clone();
+            let recording = thread::spawn(move || group.record(&mut Touches { passes: &passes, settled: &settled }));
             recorded.insert(0, recording.join());
         }
         assert!(self.frames.submit(outline, recorded).is_ok());
@@ -110,6 +119,20 @@ impl World {
             panic!("a planned frame has a hazard");
         }
         Ok(())
+    }
+
+    /// Reads the resource as `settle` asks, and settles it.
+    #[unconfined]
+    fn settle(&mut self, resource: ResourceRange) -> Result<(), PlanError> {
+        self.run(&[pass(QueueKind::Graphics, &[Use { resource, access: Access::ShaderRead(Stages::ALL) }])])?;
+        assert!(self.frames.settle(resource) == Ok(()));
+        self.settled.push(resource);
+        Ok(())
+    }
+
+    fn unsettle(&mut self, resource: ResourceRange) {
+        assert!(self.frames.unsettle(resource) == Ok(()));
+        self.settled.retain(|other| *other != resource);
     }
 }
 
@@ -147,6 +170,7 @@ fn a_mip_chain_reads_one_level_and_writes_the_next() {
 #[test]
 fn one_barrier_serves_all_the_readers_that_follow() {
     let mut planner = Planner::new();
+    let mut workspace = Workspace::new();
     planner.track_buffer(buffer(0), &BufferDesc { size: 64, host_visible: false });
     let uses = |access: Access| Use { resource: ResourceRange::Buffer(buffer(0)), access };
     let graphics = QueueKind::Graphics;
@@ -156,16 +180,17 @@ fn one_barrier_serves_all_the_readers_that_follow() {
         pass(graphics, &[uses(Access::ShaderRead(Stages::FRAGMENT))]),
         pass(graphics, &[uses(Access::ShaderWrite(Stages::COMPUTE))]),
     ];
-    let Ok(plan) = planner.plan(&passes) else { panic!("the frame is valid") };
+    let Ok(plan) = planner.plan(&passes, &mut workspace) else { panic!("the frame is valid") };
     assert!(barrier_counts(&plan) == [1, 1, 0, 1]);
 }
 
 #[test]
 fn a_whole_texture_takes_one_barrier() {
     let mut planner = Planner::new();
+    let mut workspace = Workspace::new();
     planner.track_texture(texture(0), &DESC);
     let whole = Use { resource: mips(texture(0), 0, MIPS), access: Access::CopyDst };
-    let Ok(plan) = planner.plan(&[pass(QueueKind::Transfer, &[whole])]) else { panic!("the frame is valid") };
+    let Ok(plan) = planner.plan(&[pass(QueueKind::Transfer, &[whole])], &mut workspace) else { panic!("the frame is valid") };
     assert!(barrier_counts(&plan) == [1]);
 }
 
@@ -255,4 +280,46 @@ fn no_barrier_between_passes_is_redundant() {
         assert!(world.run(&frame) == Ok(()));
     }
     assert!(world.gpu.device().redundant_barriers() == 0);
+}
+
+#[test]
+#[unconfined]
+fn settled_textures_are_read_without_being_named() {
+    let mut world = World::new();
+    let whole = mips(texture(0), 0, MIPS);
+    let uses = |access: Access| Use { resource: whole, access };
+    let target = Use { resource: mips(texture(1), 0, 1), access: Access::RenderTarget(LoadOp::Clear) };
+    let graphics = QueueKind::Graphics;
+    assert!(world.run(&[pass(QueueKind::Transfer, &[uses(Access::CopyDst)])]) == Ok(()));
+    assert!(world.settle(whole) == Ok(()));
+    for _frame in 0..3 {
+        assert!(world.run(&[pass(graphics, &[target]), pass(graphics, &[target])]) == Ok(()));
+    }
+    // The copy has to wait for the reads that no pass named.
+    world.unsettle(whole);
+    assert!(world.run(&[pass(QueueKind::Transfer, &[uses(Access::CopyDst)])]) == Ok(()));
+    assert!(world.run(&[pass(graphics, &[uses(Access::ShaderRead(Stages::FRAGMENT))])]) == Ok(()));
+}
+
+#[test]
+#[unconfined]
+fn only_what_every_stage_may_read_settles() {
+    let mut world = World::new();
+    let whole = mips(texture(0), 0, MIPS);
+    let uses = |access: Access| Use { resource: whole, access };
+    let graphics = QueueKind::Graphics;
+    let everywhere = uses(Access::ShaderRead(Stages::ALL));
+    assert!(world.frames.settle(whole) == Err(SettleError::NotReady));
+    assert!(world.run(&[pass(graphics, &[uses(Access::CopyDst)])]) == Ok(()));
+    assert!(world.frames.settle(whole) == Err(SettleError::NotReady));
+    assert!(world.run(&[pass(graphics, &[uses(Access::ShaderRead(Stages::FRAGMENT))])]) == Ok(()));
+    assert!(world.frames.settle(whole) == Err(SettleError::NotReady));
+    assert!(world.run(&[pass(graphics, &[everywhere])]) == Ok(()));
+    assert!(world.frames.settle(mips(texture(0), 0, 1)) == Err(SettleError::NotReady));
+    assert!(world.frames.unsettle(whole) == Err(SettleError::NotSettled));
+    assert!(world.frames.settle(whole) == Ok(()));
+    assert!(world.frames.settle(whole) == Err(SettleError::AlreadySettled));
+    assert!(world.run(&[pass(graphics, &[everywhere])]) == Err(PlanError::Settled { pass: 0 }));
+    let unknown = ResourceRange::Buffer(buffer(9));
+    assert!(world.frames.settle(unknown) == Err(SettleError::Unknown));
 }

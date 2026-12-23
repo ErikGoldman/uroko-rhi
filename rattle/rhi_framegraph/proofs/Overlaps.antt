@@ -2,12 +2,14 @@ from RattleGenerated.Prelude use ThisTarget
 mod Overlaps ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc, zero
-from RattleGenerated.Prelude use
-    Bool, List, Some, [], drop, eqb, false, inl, inr, length, true, ℕ, ◌-◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌
+from RattleGenerated.Prelude use List, Some, [], drop, eqb, false, inl, inr, length, ℕ, ◌-◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other
 from Rattle.rhi.types use command-Use as Use, resource-ResourceRange as ResourceRange
 from Rattle.rhi_framegraph.crate.needs use
-    overlaps-any_overlap-loop-at-preserved-goal, overlaps-was_seen-returns-then-deref-clause-kept-goal
-from Rattle.rhi_framegraph.specs.Planning use Marks, MaybeSeen, NowSeen, any_overlap, overlap, overlaps_any
+    overlaps-any_overlap-loop-at-preserved-goal, overlaps-was_seen-returns-then-deref-round-clause-kept-goal
+from Rattle.rhi_framegraph.specs.Planning use
+    IsUnseen, IsUnseenAt, MarksAll, NowSeen, any_overlap, overlap, overlaps_any
+from Rattle.rhi_framegraph.types use overlaps-Marks as Marks
 from Rattle.rhi_semantics.specs use range
 from native.List use get_elem?, get_elem?-eq-none, set
 from std.Path use ap, subst, sym, ◌∙◌
@@ -20,18 +22,15 @@ drop_at [] _ _ is = absurd (grind only is)
 drop_at (first ∷ rest) zero it is = ap (λ x. x ∷ rest) (let same : first ≡ it = grind only is in same)
 drop_at (_ ∷ rest) (suc at) it is = drop_at rest at it is
 
-marked_at : (seen : List Bool) (at : ℕ) → get_elem? (set seen at true) at ≢ Some false
-marked_at [] _ is = absurd (grind only is)
-marked_at (_ ∷ _) zero is = absurd (grind only is)
-marked_at (_ ∷ rest) (suc at) is = marked_at rest at is
+at_mark : (rounds : List ℕ) (id round : ℕ) {found : ℕ} → get_elem? (set rounds id round) id ≡ Some found
+    → found ≡ round
+at_mark [] _ _ is = absurd (grind only is)
+at_mark (_ ∷ _) zero _ is = grind only is
+at_mark (_ ∷ rest) (suc id) round is = at_mark rest id round is
 
-unmarked : (seen : List Bool) (at other : ℕ) → get_elem? (set seen at true) other ≡ Some false
-    → get_elem? seen other ≡ Some false
-unmarked [] _ _ is = is
-unmarked (_ ∷ _) zero zero is = absurd (grind only is)
-unmarked (_ ∷ _) zero (suc _) is = is
-unmarked (_ ∷ _) (suc _) zero is = is
-unmarked (_ ∷ rest) (suc at) (suc other) is = unmarked rest at other is
+beside_mark : (rounds : List ℕ) (id round other : ℕ) → other ≢ id
+    → get_elem? (set rounds id round) other ≡ get_elem? rounds other
+beside_mark rounds id round other = at_set_other rounds id other round
 
 -- ---- One more use, before the others
 
@@ -40,27 +39,26 @@ apart_by_number : (one other : ResourceRange) → (range one).resource ≢ (rang
 apart_by_number one other different =
     let no : eqb (range one).resource (range other).resource ≡ false = grind only different in grind only no
 
-marks_more : (seen seen' : List Bool) (used : Use) (later : List Use) → Marks seen later
-    → ((other : ℕ) → get_elem? seen' other ≡ Some false
-      → (get_elem? seen other ≡ Some false) × (other ≢ (range used.resource).resource))
-    → Marks seen' (used ∷ later)
-marks_more seen seen' used later marks only resource is =
-    let (was, different) = only (range resource).resource is in
-    grind only (apart_by_number resource used.resource different, marks resource was)
+marks_more : (marks marks' : Marks) (used : Use) (later : List Use) → MarksAll marks later
+    → ((id : ℕ) → IsUnseenAt marks' id → IsUnseenAt marks id × (id ≢ (range used.resource).resource))
+    → MarksAll marks' (used ∷ later)
+marks_more marks marks' used later all only resource unseen =
+    let (was, different) = only (range resource).resource unseen in
+    grind only (apart_by_number resource used.resource different, all resource was)
 
-now_marked : (seen seen' : List Bool) (used : Use) (later : List Use) → Marks seen later
-    → NowSeen seen used.resource seen'
-    → Marks seen' (used ∷ later)
-now_marked seen seen' used later marks now = marks_more seen seen' used later marks λ other is.
-    let is' = subst (λ s. get_elem? s other ≡ Some false) now.is_now is in
-    (unmarked seen (range used.resource).resource other is',
-      λ same. marked_at seen (range used.resource).resource
-        (subst (λ i. get_elem? (set seen (range used.resource).resource true) i ≡ Some false) same is'))
+now_marked : (marks marks' : Marks) (used : Use) (later : List Use) → MarksAll marks later
+    → NowSeen marks used.resource marks' → MarksAll marks' (used ∷ later)
+now_marked marks marks' used later all now = marks_more marks marks' used later all λ id unseen'.
+    let at = (range used.resource).resource in
+    let (round, found, old) = subst (λ m. IsUnseenAt m id) now.is_now unseen' in
+    let other : id ≢ at = λ same. old (at_mark marks.rounds at marks.round
+      (subst (λ i. get_elem? (set marks.rounds at marks.round) i ≡ Some round) same found)) in
+    ((round, sym (beside_mark marks.rounds at marks.round id other) ∙ found, old), other)
 
-still_marked : (seen : List Bool) (used : Use) (later : List Use) → Marks seen later → MaybeSeen seen used.resource
-    → Marks seen (used ∷ later)
-still_marked seen used later marks maybe = marks_more seen seen used later marks λ other is.
-    (is, λ same. maybe (subst (λ i. get_elem? seen i ≡ Some false) same is))
+still_marked : (marks : Marks) (used : Use) (later : List Use) → MarksAll marks later
+    → (IsUnseen marks used.resource → ⊥) → MarksAll marks (used ∷ later)
+still_marked marks used later all seen = marks_more marks marks used later all λ id unseen.
+    (unseen, λ same. seen (subst (IsUnseenAt marks) same unseen))
 
 one_more : (used : Use) (later : List Use) → overlaps_any used.resource later ≡ false → any_overlap later ≡ false
     → any_overlap (used ∷ later) ≡ false
@@ -68,16 +66,20 @@ one_more used later none rest = grind only (none, rest)
 
 -- ---- The loop
 
-pub overlaps-was_seen-returns-then-deref-clause-kept {𝓁} : overlaps-was_seen-returns-then-deref-clause-kept-goal {𝓁}
-overlaps-was_seen-returns-then-deref-clause-kept known _ =
-    (known.end-seen, λ is. elim known.after-if-id-len-2.branch [
-      | inl way ↦
-          let past : length known.args.seen.old ≤ (range known.args.resource).resource =
-            grind only (way.if-id-len.is, known.id.is, known.range.ensures.value, known.len.ensures.value) in
-          absurd (grind only (is, get_elem?-eq-none known.args.seen.old past))
-      | inr way ↦ absurd (grind (is, way.element-value.is, way.if-deref.is, way.deref.ensures.value, known.id.is,
-          known.range.ensures.value))
-    ])
+pub overlaps-was_seen-returns-then-deref-round-clause-kept {𝓁}
+    : overlaps-was_seen-returns-then-deref-round-clause-kept-goal {𝓁}
+overlaps-was_seen-returns-then-deref-round-clause-kept known _ =
+    (known.end-marks, λ unseen.
+      let (round, found, old) = unseen in
+      elim known.after-if-id-len-2.branch [
+        | inl way ↦
+            let past : length known.args.marks.old.rounds ≤ (range known.args.resource).resource =
+              grind only (way.if-id-len.is, known.id.is, known.range.ensures.value, known.len.ensures.value) in
+            absurd (grind only (found, get_elem?-eq-none known.args.marks.old.rounds past))
+        | inr way ↦ absurd
+            (old (grind (found, way.if-deref-round.is, way.element-value.is, way.deref.ensures.value, known.id.is,
+                known.range.ensures.value)))
+      ])
 
 pub overlaps-any_overlap-loop-at-preserved {𝓁} : overlaps-any_overlap-loop-at-preserved-goal {𝓁}
 overlaps-any_overlap-loop-at-preserved known =
@@ -94,21 +96,21 @@ overlaps-any_overlap-loop-at-preserved known =
         ∙ ap (λ i. known.element-value.value ∷ drop i known.args.uses.now) at_is in
     let (none, marked) : (overlaps_any known.element-value.value.resource
         (drop known.loop-at.at known.args.uses.now) ≡ false)
-        × Marks known.borrow-was_seen.new (known.element-value.value ∷ drop known.loop-at.at known.args.uses.now) =
+        × MarksAll known.borrow-was_seen.new (known.element-value.value ∷ drop known.loop-at.at known.args.uses.now) =
             elim known.not-then-was_seen.branch [
       | inl way ↦
           let now = known.was_seen.ensures.marked way.if-was_seen.is in
           (marks known.element-value.value.resource now.was_not,
-            now_marked known.loop-at.seen known.borrow-was_seen.new known.element-value.value
+            now_marked known.loop-at.marks known.borrow-was_seen.new known.element-value.value
               (drop known.loop-at.at known.args.uses.now) marks now)
       | inr way ↦
           let (same, maybe) = known.was_seen.ensures.kept way.if-was_seen.is in
           (grind (way.overlaps_any.ensures.value, way.if-overlaps_any.is, known.index-later.ensures.value,
               known.deref.ensures.value),
-            subst (λ s. Marks s (known.element-value.value ∷ drop known.loop-at.at known.args.uses.now)) (sym same)
-              (still_marked known.loop-at.seen known.element-value.value (drop known.loop-at.at known.args.uses.now)
+            subst (λ s. MarksAll s (known.element-value.value ∷ drop known.loop-at.at known.args.uses.now)) (sym same)
+              (still_marked known.loop-at.marks known.element-value.value (drop known.loop-at.at known.args.uses.now)
                 marks maybe))
     ] in
     (omega (within, at_is),
       ap any_overlap split ∙ one_more known.element-value.value (drop known.loop-at.at known.args.uses.now) none apart,
-      subst (Marks known.borrow-was_seen.new) (sym split) marked)
+      subst (MarksAll known.borrow-was_seen.new) (sym split) marked)

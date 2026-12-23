@@ -1,0 +1,81 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Settling ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Some, inl, inr, true, ◌≡◌
+from Rattle.rhi.types use Graphics, ShaderRead
+from Rattle.rhi_framegraph.crate.needs use
+    planner-impl-Planner-settle-in_bounds-value-goal, planner-impl-Planner-settle-returns-clause-refused-goal,
+    planner-impl-Planner-settle-returns-else-deref_mut-clause-refused-goal,
+    planner-impl-Planner-unsettle-in_bounds-value-goal, planner-impl-Planner-unsettle-returns-clause-refused-goal,
+    planner-impl-Planner-unsettle-returns-else-deref_mut-clause-refused-goal, tracked-is_read_by_all-returns-goal
+from Rattle.rhi_framegraph.specs.Lemmas.Settled use put_same
+from Rattle.rhi_framegraph.specs.Lemmas.Meanings use same_queue_is
+from std.Path use ap, sym, ◌∙◌
+
+pub planner-impl-Planner-settle-in_bounds-value {𝓁} : planner-impl-Planner-settle-in_bounds-value-goal {𝓁}
+planner-impl-Planner-settle-in_bounds-value known =
+    grind only ((known.place_of-id.ensures.value known.in-Some.field-0 known.in-Some.is).below,
+      known.deref_mut-tracked.ensures.before)
+
+pub planner-impl-Planner-settle-returns-else-deref_mut-clause-refused {𝓁}
+    : planner-impl-Planner-settle-returns-else-deref_mut-clause-refused-goal {𝓁}
+planner-impl-Planner-settle-returns-else-deref_mut-clause-refused known _ _ =
+    let same : known.borrow-deref_mut.new ≡ known.args.self.old.resources =
+      grind only (known.end-value, known.end-value-2, known.deref_mut-tracked.ensures.before,
+        known.deref_mut-tracked.ensures.after,
+        put_same known.deref_mut-tracked.result.old known.in-Some.field-0 known.element-value.is) in
+    known.end-self ∙ ap (λ r. record known.args.self.old { resources = r }) same
+
+pub planner-impl-Planner-settle-returns-clause-refused {𝓁}
+    : planner-impl-Planner-settle-returns-clause-refused-goal {𝓁}
+planner-impl-Planner-settle-returns-clause-refused known error is =
+    let kept = known.settle.ensures.refused error is in
+    let same : known.borrow-deref_mut.new ≡ known.args.self.old.resources =
+      grind only (known.end-value, known.end-value-2, known.in-Some-deref_mut.is, kept,
+        known.deref_mut-tracked.ensures.before, known.deref_mut-tracked.ensures.after,
+        put_same known.deref_mut-tracked.result.old known.in-Some.field-0 known.element-value.is) in
+    known.end-self ∙ ap (λ r. record known.args.self.old { resources = r }) same
+
+pub planner-impl-Planner-unsettle-in_bounds-value {𝓁} : planner-impl-Planner-unsettle-in_bounds-value-goal {𝓁}
+planner-impl-Planner-unsettle-in_bounds-value known =
+    grind only ((known.place_of-id.ensures.value known.in-Some.field-0 known.in-Some.is).below,
+      known.deref_mut-tracked.ensures.before)
+
+pub planner-impl-Planner-unsettle-returns-else-deref_mut-clause-refused {𝓁}
+    : planner-impl-Planner-unsettle-returns-else-deref_mut-clause-refused-goal {𝓁}
+planner-impl-Planner-unsettle-returns-else-deref_mut-clause-refused known _ _ =
+    let same : known.borrow-deref_mut.new ≡ known.args.self.old.resources =
+      grind only (known.end-value, known.end-value-2, known.deref_mut-tracked.ensures.before,
+        known.deref_mut-tracked.ensures.after,
+        put_same known.deref_mut-tracked.result.old known.in-Some.field-0 known.element-value.is) in
+    known.end-self ∙ ap (λ r. record known.args.self.old { resources = r }) same
+
+pub planner-impl-Planner-unsettle-returns-clause-refused {𝓁}
+    : planner-impl-Planner-unsettle-returns-clause-refused-goal {𝓁}
+planner-impl-Planner-unsettle-returns-clause-refused known error is =
+    let kept = known.unsettle.ensures.refused error is in
+    let same : known.borrow-deref_mut.new ≡ known.args.self.old.resources =
+      grind only (known.end-value, known.end-value-2, known.in-Some-deref_mut.is, kept,
+        known.deref_mut-tracked.ensures.before, known.deref_mut-tracked.ensures.after,
+        put_same known.deref_mut-tracked.result.old known.in-Some.field-0 known.element-value.is) in
+    known.end-self ∙ ap (λ r. record known.args.self.old { resources = r }) same
+
+pub tracked-is_read_by_all-returns {𝓁} : tracked-is_read_by_all-returns-goal {𝓁}
+tracked-is_read_by_all-returns known is = elim known.after-match.branch [
+    | inr way ↦ absurd (grind only (is, way))
+    | inl way ↦ elim way.after-if-vertex.branch [
+        | inr none ↦ absurd (grind only (is, way.value-is, none.value-is))
+        | inl all ↦ record {
+            access_is = way.in-ShaderRead.is
+              ∙ (let same : way.in-ShaderRead.field-0 ≡ record { vertex = true; fragment = true; compute = true } =
+                  grind only (all.if-vertex.is, all.if-fragment.is, all.if-compute.is) in ap ShaderRead same);
+            value = way.in-Some.field-0.value;
+            place_is = way.in-Some.is
+              ∙ (let on : way.in-Some.field-0.queue ≡ Graphics =
+                  same_queue_is way.in-Some.field-0.queue Graphics
+                    (sym all.same_queue.ensures.value ∙ all.if-same_queue.is) in
+                ap (λ q. Some (record { queue = q; value = way.in-Some.field-0.value })) on);
+            filled = all.if-is_filled.is;
+          }
+      ]
+  ]

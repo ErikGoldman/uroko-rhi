@@ -17,6 +17,7 @@ impl Stages {
     pub const VERTEX: Stages = Stages { vertex: true, fragment: false, compute: false };
     pub const FRAGMENT: Stages = Stages { vertex: false, fragment: true, compute: false };
     pub const COMPUTE: Stages = Stages { vertex: false, fragment: false, compute: true };
+    pub const ALL: Stages = Stages { vertex: true, fragment: true, compute: true };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

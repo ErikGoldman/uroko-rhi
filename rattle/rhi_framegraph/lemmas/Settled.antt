@@ -1,0 +1,824 @@
+-- A plan with settled resources is the plan that there would be if every pass on the graphics queue named them.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    ◌*◌, Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, refl, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌+◌, ◌<◌,
+    ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌||◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, same_or_not
+from Rattle.rhi.types use
+    AsyncCompute, Graphics, Transfer, backend-QueueKind as QueueKind, backend-Wait as Wait, command-Barrier as Barrier,
+    command-Use as Use, resource-ResourceRange as ResourceRange
+from Rattle.rhi_framegraph.specs.Lemmas.Frames use none_at_end, same_end
+from Rattle.rhi_framegraph.specs.Lemmas.Meanings use same_queue_is
+from Rattle.rhi_framegraph.specs.Lemmas.Uniform use used_as_one
+from Rattle.rhi_framegraph.specs.Parts use same_queue, value_on
+from Rattle.rhi_framegraph.specs.Planning use
+    HostStep, IsNew, Joins, Planned, Plans, Table, UseOf, UseStep, Uses, another, any_overlap, joins, key_of, none,
+    nothing, overlap, overlaps_any, place_of, starts, with_value
+from Rattle.rhi_framegraph.specs.Recording use upload_passes, upload_uses
+from Rattle.rhi_framegraph.specs.Resources use
+    Barriers, IsAll, IsWindow, PartUsed, layer_waits, layers_after, no_layer_refuses, same_rows
+from Rattle.rhi_framegraph.specs.Settling use
+    IsReadByAll, READ_BY_ALL, SettleStep, UnsettleStep, Unnamed, all_reading, also_reading, as_read, if_settled,
+    if_tracked, on_graphics, read_of, reading, reading_with, seen, seen_with, unnamed_at
+from Rattle.rhi_framegraph.specs.States use Planner, Tracked
+from Rattle.rhi_framegraph.types use
+    grid-Window as Window, part-Part as Part, part-Place as Place, part-Step as Step, planner-Batch as Batch,
+    planner-Pass as Pass, planner-Plan as Plan, planner-Signalled as Signalled, tracked-HostAccess as HostAccess,
+    tracked-Settled as Settled, uploads-Upload as Upload
+from Rattle.rhi_semantics.specs use range
+from native.List use get_elem?, set, set-set, set_comm
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub put_same : {A : Type 0} (list : List A) (i : ℕ) {was : A} → get_elem? list i ≡ Some was → set list i was ≡ list
+put_same [] _ _ = refl
+put_same (first ∷ rest) zero is = ap (λ x. x ∷ rest) (let same : _ ≡ first = grind only is in same)
+put_same (first ∷ rest) (suc i) is = ap (λ l. first ∷ l) (put_same rest i is)
+
+-- ---- The reads that nobody named
+
+-- What is known of a settled resource. `now` is the graphics queue's last value.
+pub record IsSettled (id now : ℕ) (tracked : Tracked) (it : Settled) : Type 0 where
+  pub settled_is : tracked.settled ≡ Some it
+  pub number : (range it.resource).resource ≡ id
+  pub key_is : tracked.key ≡ key_of it.resource
+  pub not_acquired : tracked.is_acquired ≡ false
+  pub window : Window
+  pub window_is : IsWindow it.resource window
+  pub all : IsAll window (range it.resource).layers (range it.resource).mips
+  pub layers_are : tracked.layers ≡ same_rows (range it.resource).layers (range it.resource).mips it.part
+  pub read : IsReadByAll it.part
+  pub in_the_past : it.since ≤ now
+
+-- The part had its last use on the graphics queue, wherever.
+seen_part : {id now last : ℕ} {tracked : Tracked} {it : Settled} → IsSettled id now tracked it
+    → (part : Part) × IsReadByAll part × (record part { place = None } ≡ record it.part { place = None })
+      × ((as_read last tracked it).layers ≡ same_rows (range it.resource).layers (range it.resource).mips part)
+seen_part {last = last} {tracked} {it} is = go (eqb it.since last) refl
+  where
+    go : (b : Bool) → eqb it.since last ≡ b
+        → (part : Part) × IsReadByAll part × (record part { place = None } ≡ record it.part { place = None })
+          × ((as_read last tracked it).layers ≡ same_rows (range it.resource).layers (range it.resource).mips part)
+    go true same = (it.part, is.read, refl, ap (λ b. cond b tracked.layers (same_rows (range it.resource).layers
+        (range it.resource).mips (record it.part { place = Some (on_graphics last) }))) same ∙ is.layers_are)
+    go false differs = (record it.part { place = Some (on_graphics last) },
+      record { access_is = is.read.access_is; value = last; place_is = refl; filled = is.read.filled }, refl,
+      ap (λ b. cond b tracked.layers (same_rows (range it.resource).layers (range it.resource).mips
+        (record it.part { place = Some (on_graphics last) }))) differs)
+
+-- Another read by a later submission needs nothing, and only moves the last use there.
+one_read : (part : Part) (it : Settled) (value : ℕ) (waits : List Wait) → IsReadByAll part
+    → record part { place = None } ≡ record it.part { place = None }
+    → PartUsed it.resource (record { place = on_graphics value; access = READ_BY_ALL; after = READ_BY_ALL }) part waits
+        []
+        (record it.part { place = Some (on_graphics value) }) waits []
+one_read part it value waits read same =
+    subst (λ p. PartUsed it.resource (step value) p waits []
+        (record it.part { place = Some (on_graphics value) }) waits [])
+      (sym part_is) (record {
+        accepted = refl;
+        after_is = after_;
+        waits_are = refl;
+        barriers_are = refl;
+      })
+  where
+    step : ℕ → Step
+    step to = record { place = on_graphics to; access = READ_BY_ALL; after = READ_BY_ALL }
+    plain : ℕ → Bool → Part
+    plain at only = record { access = READ_BY_ALL; place = Some (on_graphics at); is_filled = true; only_host = only }
+    part_is : part ≡ plain read.value part.only_host
+    part_is = grind only (read.access_is, read.place_is, read.filled)
+    still : (b : Bool) → b && true ≡ b
+    still true = refl
+    still false = refl
+    after_ : record it.part { place = Some (on_graphics value) } ≡ plain value (part.only_host && true)
+    after_ =
+      let access_ : it.part.access ≡ READ_BY_ALL = sym (ap (λ p. p.access) same) ∙ read.access_is in
+      let filled_ : it.part.is_filled ≡ true = sym (ap (λ p. p.is_filled) same) ∙ read.filled in
+      let only_ : it.part.only_host ≡ part.only_host = sym (ap (λ p. p.only_host) same) in
+      grind only (access_, filled_, only_, still part.only_host)
+
+read_is_free : {id now last value : ℕ} {tracked : Tracked} {it : Settled} (waits : List Wait)
+    → IsSettled id now tracked it → it.since < value
+    → UseOf (record { place = on_graphics value; access = READ_BY_ALL; after = READ_BY_ALL }) it.resource
+        (as_read last tracked it) waits (as_read value tracked it) waits []
+read_is_free {last = last} {value} {tracked} {it} waits is later =
+    let (part, read, same, layers_) = seen_part {last = last} is in
+    let used = used_as_one {barriers = []} is.all (one_read part it value waits read same) in
+    let new : eqb it.since value ≡ false = grind only later in
+    let moved : (as_read value tracked it).layers ≡ same_rows (range it.resource).layers (range it.resource).mips
+        (record it.part { place = Some (on_graphics value) }) =
+      ap (λ b. cond b tracked.layers (same_rows (range it.resource).layers (range it.resource).mips
+        (record it.part { place = Some (on_graphics value) }))) new in
+    record {
+      window = is.window;
+      key_is = is.key_is;
+      not_settled = refl;
+      supported = refl;
+      window_is = is.window_is;
+      accepted = ap (no_layer_refuses is.window READ_BY_ALL 0) layers_ ∙ used.accepted;
+      after_is = ap (λ l. record tracked { settled = None; layers = l })
+          (moved ∙ used.after_is ∙ ap (layers_after is.window
+            (record { place = on_graphics value; access = READ_BY_ALL; after = READ_BY_ALL }) 0) (sym layers_))
+        ∙ ap (λ a. record tracked { settled = None; is_acquired = a; layers = layers_after is.window
+            (record { place = on_graphics value; access = READ_BY_ALL; after = READ_BY_ALL }) 0
+            (as_read last tracked it).layers }) is.not_acquired;
+      waits_are = used.waits_are ∙ ap (λ l. layer_waits is.window Graphics 0 l waits) (sym layers_);
+      barriers_are = subst (λ l. Barriers it.resource is.window
+          (record { place = on_graphics value; access = READ_BY_ALL; after = READ_BY_ALL }) l []) (sym layers_)
+        (subst (Barriers it.resource is.window
+            (record { place = on_graphics value; access = READ_BY_ALL; after = READ_BY_ALL })
+            (same_rows (range it.resource).layers (range it.resource).mips part)) (sym used.added) used.barriers_are);
+    }
+
+-- ---- What the passes do name
+
+abbrev Holds : (id : ℕ) → Tracked → Table → Type 0
+Holds id tracked table = get_elem? table id ≡ Some (Some tracked)
+
+mod _ {id : ℕ} {tracked : Tracked} {it : Settled} (settled_ : tracked.settled ≡ Some it) where
+  -- It isn't the settled one, so that can be anything.
+  step_beside : {step : Step} {resource : ResourceRange} {before after : Table} {waits waits' : List Wait}
+      {barriers : List Barrier} (put : Option Tracked) → Holds id tracked before
+      → UseStep step resource before waits after waits' barriers
+      → ((range resource).resource ≢ id) × Holds id tracked after
+        × UseStep step resource (set before id put) waits (set after id put) waits' barriers
+  step_beside {resource = resource} {before} {after} put there it =
+      let number = (range resource).resource in
+      let other : (range resource).resource ≢ id = λ same.
+        let one : tracked ≡ it.tracked =
+          grind only (there, it.found, ap (get_elem? before) same) in
+        absurd (grind only (settled_, ap (λ t. t.settled) one, it.use_.not_settled)) in
+      let other' : id ≢ (range resource).resource = λ same. other (sym same) in
+      (other,
+       ap (λ l. get_elem? l id) it.after_is ∙ at_set_other before number id (Some it.next) other' ∙ there,
+       record {
+         tracked = it.tracked;
+         next = it.next;
+         found = at_set_other before id number put other ∙ it.found;
+         use_ = it.use_;
+         after_is = ap (λ l. set l id put) it.after_is ∙ set_comm before number id (Some it.next) put other;
+       })
+
+  abbrev Beside : List Use → Type 0
+  Beside [] = ⊤
+  Beside (used ∷ rest) = ((range used.resource).resource ≢ id) × Beside rest
+
+  beside_append : (some : List Use) (last : Use) → Beside some → (range last.resource).resource ≢ id
+      → Beside (some ++ [ last ])
+  beside_append [] _ _ other = (other, tt)
+  beside_append (_ ∷ rest) last (first, more_) other = (first, beside_append rest last more_ other)
+
+  uses_beside : {place : Place} {before : Table} {waits : List Wait} (put : Option Tracked) → Holds id tracked before
+      → {uses : List Use} {after : Table} {waits' : List Wait} {barriers : List Barrier}
+      → Uses place before waits uses after waits' barriers
+      → Beside uses × Holds id tracked after × Uses place (set before id put) waits uses
+          (set after id put) waits' barriers
+  uses_beside _ there none = (tt, there, none)
+  uses_beside put there (another {done = done} used step place_is access_is widens earlier it) =
+      let (others, there', earlier') = uses_beside put there earlier in
+      let (other, there'', it') = step_beside put there' it in
+      (beside_append done used others other, there'', another used step place_is access_is widens earlier' it')
+
+  no_overlap : (used : Use) (rest : List Use) (resource : ResourceRange) → (range resource).resource ≡ id
+      → (range used.resource).resource ≢ id → overlaps_any used.resource rest ≡ false
+      → overlaps_any used.resource (rest ++ [ record { resource = resource; access = READ_BY_ALL } ]) ≡ false
+  no_overlap used [] resource is other _ =
+      let apart : eqb (range used.resource).resource (range resource).resource ≡ false =
+        let differ : (range used.resource).resource ≢ (range resource).resource = λ same. other (same ∙ is) in
+        grind only differ in
+      grind only apart
+  no_overlap used (first ∷ rest) resource is other none_ =
+      let (one, more_) = neither (overlap used.resource first.resource) none_ in
+      grind only (one, no_overlap used rest resource is other more_)
+    where
+      neither : (b : Bool) {c : Bool} → (b || c) ≡ false → (b ≡ false) × (c ≡ false)
+      neither true never = absurd (grind only never)
+      neither false rest_ = (refl, rest_)
+
+  still_apart : (uses : List Use) (resource : ResourceRange) → (range resource).resource ≡ id → Beside uses
+      → any_overlap uses ≡ false → any_overlap (uses ++ [ record { resource = resource; access = READ_BY_ALL } ]) ≡
+          false
+  still_apart [] _ _ _ _ = refl
+  still_apart (used ∷ rest) resource is (other, others) none_ =
+      let (one, more_) = neither (overlaps_any used.resource rest) none_ in
+      grind only (no_overlap used rest resource is other one, still_apart rest resource is others more_)
+    where
+      neither : (b : Bool) {c : Bool} → (b || c) ≡ false → (b ≡ false) × (c ≡ false)
+      neither true never = absurd (grind only never)
+      neither false rest_ = (refl, rest_)
+
+-- ---- Passes
+
+graphics_or_not : (on : QueueKind) → (on ≡ Graphics) ⊎ (same_queue on Graphics ≡ false)
+graphics_or_not on = go (same_queue on Graphics) refl
+  where
+    go : (b : Bool) → same_queue on Graphics ≡ b → (on ≡ Graphics) ⊎ (same_queue on Graphics ≡ false)
+    go true is = inl (same_queue_is on Graphics is)
+    go false is = inr is
+
+pub reads_on : (it : Settled) (pass : Pass) → (also_reading it pass).queue ≡ pass.queue
+reads_on it pass = go (same_queue pass.queue Graphics)
+  where
+    go : (b : Bool) → (cond b (record pass { uses = pass.uses ++ [ read_of it ] }) pass).queue ≡ pass.queue
+    go true = refl
+    go false = refl
+
+pub reading_append : (it : Settled) (some more : List Pass)
+    → all_reading it (some ++ more) ≡ all_reading it some ++ all_reading it more
+reading_append _ [] _ = refl
+reading_append it (first ∷ rest) more = ap (λ l. also_reading it first ∷ l) (reading_append it rest more)
+
+reading_length : (it : Settled) (passes : List Pass) → length (all_reading it passes) ≡ length passes
+reading_length _ [] = refl
+reading_length it (_ ∷ rest) = ap suc (reading_length it rest)
+
+mod _ {id start : ℕ} {tracked : Tracked} {it : Settled} (is : IsSettled id start tracked it) where
+  abbrev Seen : (last : ℕ) → Table → Table
+  Seen last table = set table id (Some (as_read last tracked it))
+
+  -- The pass joins a submission whose value is the graphics queue's last, if it is on that queue.
+  joined_reading : (last : ℕ) (pass : Pass) (index : ℕ) {before after : Table} {batch batch' : Batch}
+      → Holds id tracked before → (same_queue pass.queue Graphics ≡ true → start < batch.signal.value)
+      → Joins pass index before batch after batch'
+      → Holds id tracked after
+        × Joins (also_reading it pass) index (Seen last before) batch
+            (Seen (cond (same_queue pass.queue Graphics) batch.signal.value last) after) batch'
+  joined_reading last pass index {before} {after} {batch} {batch'} there later join =
+      let (others, there', beside) = uses_beside {tracked = tracked} {it =
+          it} is.settled_is (Some (as_read last tracked it)) there join.uses in
+      (there', go (same_queue pass.queue Graphics) refl)
+    where
+      go : (b : Bool) → same_queue pass.queue Graphics ≡ b
+          → Joins (cond b (record pass { uses = pass.uses ++ [ read_of it ] }) pass) index (Seen last before) batch
+              (Seen (cond b batch.signal.value last) after) batch'
+      go false _ =
+        let (_, _, beside) = uses_beside {tracked = tracked} {it =
+            it} is.settled_is (Some (as_read last tracked it)) there join.uses in
+        record {
+          barriers = join.barriers;
+          no_overlap = join.no_overlap;
+          same_queue_ = join.same_queue_;
+          uses = beside;
+          passes_are = join.passes_are;
+          queue_kept = join.queue_kept;
+          signal_kept = join.signal_kept;
+        }
+      go true on =
+        let (others, there', beside) = uses_beside {tracked = tracked} {it =
+            it} is.settled_is (Some (as_read last tracked it)) there join.uses in
+        let on_it : batch.queue ≡ Graphics = join.same_queue_ ∙ same_queue_is pass.queue Graphics on in
+        let place_is : on_graphics batch.signal.value ≡ place_of batch =
+          ap (λ q. record { queue = q; value = batch.signal.value }) (sym on_it) in
+        let new : it.since < batch.signal.value =
+          let past = is.in_the_past in let more = later on in omega only (past, more) in
+        let free = read_is_free {last = last} {value = batch.signal.value} batch'.waits is new in
+        let bound = at_bound after id there' in
+        let extra : UseStep (record { place = on_graphics batch.signal.value; access = READ_BY_ALL; after =
+            READ_BY_ALL })
+            it.resource (Seen last after) batch'.waits (Seen batch.signal.value after) batch'.waits [] =
+          record {
+            tracked = as_read last tracked it;
+            next = as_read batch.signal.value tracked it;
+            found = ap (get_elem? (Seen last after)) is.number
+              ∙ at_set_same after id (Some (as_read last tracked it)) bound;
+            use_ = free;
+            after_is = sym (set-set after id (Some (as_read last tracked it))
+                (Some (as_read batch.signal.value tracked it)))
+              ∙ ap (λ i. set (Seen last after) i (Some (as_read batch.signal.value tracked it))) (sym is.number);
+          } in
+        record {
+          barriers = join.barriers;
+          no_overlap = still_apart {tracked = tracked} {it =
+              it} is.settled_is pass.uses it.resource is.number others join.no_overlap;
+          same_queue_ = join.same_queue_;
+          uses = subst (Uses (place_of batch) (Seen last before) batch.waits (pass.uses ++ [ read_of it ])
+              (Seen batch.signal.value after) batch'.waits) (append-nil join.barriers)
+            (another (read_of it)
+              (record { place = on_graphics batch.signal.value; access = READ_BY_ALL; after = READ_BY_ALL })
+              place_is refl (refl, λ has. has) beside extra);
+          passes_are = join.passes_are;
+          queue_kept = join.queue_kept;
+          signal_kept = join.signal_kept;
+        }
+
+-- ---- Plans
+
+mod _ {id : ℕ} {table : Table} {first : Signalled} {tracked : Tracked} {it : Settled}
+    (is : IsSettled id first.graphics tracked it) (there : get_elem? table id ≡ Some (Some tracked)) where
+  -- The passes so far, with their reads. A submission on the graphics queue has the queue's last value.
+  record SoFar (done : List Pass) (now : Table) (signalled : Signalled) (batches : List Batch) : Type 0 where
+    still_there : get_elem? now id ≡ Some (Some tracked)
+    grown : first.graphics ≤ signalled.graphics
+    last_is : (init : List Batch) (last : Batch) → batches ≡ init ++ [ last ] → last.queue ≡ Graphics
+        → (last.signal.value ≡ signalled.graphics) × (first.graphics < signalled.graphics)
+    planned : Planned (set table id (Some (as_read first.graphics tracked it))) first (all_reading it done)
+        (set now id (Some (as_read signalled.graphics tracked it))) signalled batches
+
+  so_far : {done : List Pass} {now : Table} {signalled : Signalled} {batches : List Batch}
+      → Planned table first done now signalled batches → SoFar done now signalled batches
+  so_far nothing = record {
+    still_there = there;
+    grown = omega;
+    last_is = λ init last never _. absurd (none_at_end init last (sym never));
+    planned = nothing;
+  }
+  so_far (joins {done} {now} {after} {signalled_now = signalled} {batches} {batch} {batch'} pass planned join) =
+      let so = so_far planned in
+      let on_graphics_too : same_queue pass.queue Graphics ≡ true
+          → (batch.signal.value ≡ signalled.graphics) × (first.graphics < signalled.graphics) = λ on.
+        so.last_is batches batch refl (join.same_queue_ ∙ same_queue_is pass.queue Graphics on) in
+      let (there', join') = joined_reading is signalled.graphics pass (length done) so.still_there
+        (λ on. let (value_, more_) = on_graphics_too on in
+          (let less : first.graphics < batch.signal.value = grind only (value_, more_) in less)) join in
+      record {
+        still_there = there';
+        grown = so.grown;
+        last_is = λ init last same on.
+          let last_ : batch' ≡ last = (same_end batches init same).1 in
+          let on_it : batch.queue ≡ Graphics = sym join.queue_kept ∙ ap (λ b. b.queue) last_ ∙ on in
+          let (value_, more_) = so.last_is batches batch refl on_it in
+          (ap (λ b. b.signal.value) (sym last_) ∙ ap (λ s. s.value) join.signal_kept ∙ value_, more_);
+        planned = subst (λ l. Planned (set table id (Some (as_read first.graphics tracked it))) first l
+            (set after id (Some (as_read signalled.graphics tracked it))) signalled (batches ++ [ batch' ]))
+                (sym (reading_append it done [ pass ]))
+          (joins (also_reading it pass) so.planned
+            (subst (λ i. Joins (also_reading it pass) i
+                (set now id (Some (as_read signalled.graphics tracked it))) batch
+                    (set after id (Some (as_read signalled.graphics tracked it))) batch') (sym (reading_length it done))
+              (subst (λ v. Joins (also_reading it pass) (length done)
+                  (set now id (Some (as_read signalled.graphics tracked it))) batch
+                      (set after id (Some (as_read v tracked it))) batch')
+                (value_after (same_queue pass.queue Graphics) refl (λ on. (on_graphics_too on).0)) join')));
+      }
+    where
+      value_after : (b : Bool) → same_queue pass.queue Graphics ≡ b
+          → (same_queue pass.queue Graphics ≡ true → batch.signal.value ≡ signalled.graphics)
+          → cond (same_queue pass.queue Graphics) batch.signal.value signalled.graphics ≡ signalled.graphics
+      value_after true on same = ap (λ b. cond b batch.signal.value signalled.graphics) on ∙ same on
+      value_after false off _ = ap (λ b. cond b batch.signal.value signalled.graphics) off
+  so_far (starts {done} {now} {after} {signalled_now =
+      signalled} {batches} {batch} {batch'} pass planned turns new below join) =
+      let so = so_far planned in
+      let later : same_queue pass.queue Graphics ≡ true → batch.signal.value ≡ signalled.graphics + 1 = λ on.
+        new.value_is ∙ ap (λ q. value_on signalled q + 1) (same_queue_is pass.queue Graphics on) in
+      let (there', join') = joined_reading is signalled.graphics pass (length done) so.still_there
+        (λ on. let value_ = later on in let grown_ = so.grown in
+          (let less : first.graphics < batch.signal.value = omega only (value_, grown_) in less)) join in
+      let moved = starts_value pass.queue refl later in
+      record {
+        still_there = there';
+        grown = let grown_ = so.grown in grew pass.queue refl later grown_;
+        last_is = λ init last same on.
+          let last_ : batch' ≡ last = (same_end batches init same).1 in
+          let on_it : pass.queue ≡ Graphics =
+            sym new.queue_is ∙ sym join.queue_kept ∙ ap (λ b. b.queue) last_ ∙ on in
+          let value_ = later (ap (λ q. same_queue q Graphics) on_it) in
+          let grown_ = so.grown in
+          let now_ : (with_value signalled pass.queue batch.signal.value).graphics ≡ batch.signal.value =
+            ap (λ q. (with_value signalled q batch.signal.value).graphics) on_it in
+          (ap (λ b. b.signal.value) (sym last_) ∙ ap (λ s. s.value) join.signal_kept ∙ sym now_,
+           (let less : first.graphics < (with_value signalled pass.queue batch.signal.value).graphics =
+              omega only (now_, value_, grown_) in less));
+        planned = subst (λ l. Planned (set table id (Some (as_read first.graphics tracked it))) first l
+            (set after id (Some (as_read (with_value signalled pass.queue batch.signal.value).graphics tracked it)))
+                (with_value signalled pass.queue batch.signal.value) (batches ++ [ batch' ]))
+            (sym (reading_append it done [ pass ]))
+          (subst (λ q. Planned (set table id (Some (as_read first.graphics tracked it))) first
+              (all_reading it done ++ [ also_reading it pass ])
+              (set after id (Some (as_read (with_value signalled pass.queue batch.signal.value).graphics tracked it)))
+              (with_value signalled q batch.signal.value) (batches ++ [ batch' ])) (reads_on it pass)
+            (starts (also_reading it pass) so.planned
+              (λ init last same on. turns init last same (on ∙ reads_on it pass))
+              (subst (λ q. IsNew q signalled batch) (sym (reads_on it pass)) new) below
+              (subst (λ i. Joins (also_reading it pass) i
+                  (set now id (Some (as_read signalled.graphics tracked it))) batch
+                  (set after id
+                      (Some (as_read (with_value signalled pass.queue batch.signal.value).graphics tracked it)))
+                          batch') (sym (reading_length it done))
+                (subst (λ v. Joins (also_reading it pass) (length done)
+                    (set now id (Some (as_read signalled.graphics tracked it))) batch
+                    (set after id (Some (as_read v tracked it))) batch') moved join'))));
+      }
+    where
+      starts_value : (on : QueueKind) → pass.queue ≡ on
+          → (same_queue pass.queue Graphics ≡ true → batch.signal.value ≡ signalled.graphics + 1)
+          → cond (same_queue pass.queue Graphics) batch.signal.value signalled.graphics
+            ≡ (with_value signalled pass.queue batch.signal.value).graphics
+      starts_value Graphics on _ = ap (λ q. cond (same_queue q Graphics) batch.signal.value signalled.graphics) on
+        ∙ ap (λ q. (with_value signalled q batch.signal.value).graphics) (sym on)
+      starts_value AsyncCompute on _ = ap (λ q. cond (same_queue q Graphics) batch.signal.value signalled.graphics) on
+        ∙ ap (λ q. (with_value signalled q batch.signal.value).graphics) (sym on)
+      starts_value Transfer on _ = ap (λ q. cond (same_queue q Graphics) batch.signal.value signalled.graphics) on
+        ∙ ap (λ q. (with_value signalled q batch.signal.value).graphics) (sym on)
+      grew : (on : QueueKind) → pass.queue ≡ on
+          → (same_queue pass.queue Graphics ≡ true → batch.signal.value ≡ signalled.graphics + 1)
+          → first.graphics ≤ signalled.graphics
+          → first.graphics ≤ (with_value signalled pass.queue batch.signal.value).graphics
+      grew Graphics on later grown_ =
+        let value_ = later (ap (λ q. same_queue q Graphics) on) in
+        subst (λ q. first.graphics ≤ (with_value signalled q batch.signal.value).graphics) (sym on)
+          (let less : first.graphics ≤ batch.signal.value = omega only (value_, grown_) in less)
+      grew AsyncCompute on _ grown_ =
+        subst (λ q. first.graphics ≤ (with_value signalled q batch.signal.value).graphics) (sym on) grown_
+      grew Transfer on _ grown_ =
+        subst (λ q. first.graphics ≤ (with_value signalled q batch.signal.value).graphics) (sym on) grown_
+
+-- ---- What the planner remembers, as if they had been named
+
+abbrev pub WellSettled : (id : ℕ) → Planner → Type 0
+WellSettled id planner = (tracked : Tracked) (it : Settled) → get_elem? planner.resources id ≡ Some (Some tracked)
+    → tracked.settled ≡ Some it → IsSettled id planner.signalled.graphics tracked it
+
+unnamed_is : (table : Table) (id : ℕ) {tracked : Tracked} {it : Settled} → get_elem? table id ≡ Some (Some tracked)
+    → tracked.settled ≡ Some it → unnamed_at table id ≡ Some (record { tracked = tracked; it = it })
+unnamed_is table id {tracked} found settled_ = ap if_tracked found ∙ ap (if_settled tracked) settled_
+
+pub named_is : (table : Table) (id : ℕ) {tracked : Tracked} → get_elem? table id ≡ Some (Some tracked)
+    → tracked.settled ≡ None → unnamed_at table id ≡ None
+named_is table id {tracked} found named = ap if_tracked found ∙ ap (if_settled tracked) named
+
+record Unlisted (table : Table) (id : ℕ) : Type 0 where
+  tracked : Tracked
+  it : Settled
+  found : get_elem? table id ≡ Some (Some tracked)
+  settled_is : tracked.settled ≡ Some it
+
+unlisted_or_not : (table : Table) (id : ℕ) → Unlisted table id ⊎ (unnamed_at table id ≡ None)
+unlisted_or_not table id = go (get_elem? table id) refl
+  where
+    by_state : (tracked : Tracked) (state : Option Settled) → tracked.settled ≡ state
+        → get_elem? table id ≡ Some (Some tracked) → Unlisted table id ⊎ (unnamed_at table id ≡ None)
+    by_state tracked None named found = inr (named_is table id found named)
+    by_state tracked (Some it) settled_ found =
+        inl (record { tracked = tracked; it = it; found = found; settled_is = settled_ })
+    go : (entry : Option (Option Tracked)) → get_elem? table id ≡ entry
+        → Unlisted table id ⊎ (unnamed_at table id ≡ None)
+    go None is = inr (ap if_tracked is)
+    go (Some None) is = inr (ap if_tracked is)
+    go (Some (Some tracked)) is = by_state tracked tracked.settled refl is
+
+not_unlisted : (table : Table) (id : ℕ) (tracked : Tracked) (it : Settled) → unnamed_at table id ≡ None
+    → get_elem? table id ≡ Some (Some tracked) → tracked.settled ≡ Some it → ⊥
+not_unlisted table id _ _ named found settled_ = absurd (grind only (named, unnamed_is table id found settled_))
+
+mod _ (id : ℕ) where
+  pub seen_if_named : (planner : Planner) → unnamed_at planner.resources id ≡ None → seen id planner ≡ planner
+  seen_if_named planner named =
+      ap (λ u. record planner { resources = seen_with planner.resources id planner.signalled.graphics u }) named
+
+  seen_if_not : (planner : Planner) {tracked : Tracked} {it : Settled}
+      → get_elem? planner.resources id ≡ Some (Some tracked) → tracked.settled ≡ Some it
+      → seen id planner ≡ record planner {
+          resources = set planner.resources id (Some (as_read planner.signalled.graphics tracked it));
+        }
+  seen_if_not planner found settled_ =
+      ap (λ u. record planner { resources = seen_with planner.resources id planner.signalled.graphics u })
+        (unnamed_is planner.resources id found settled_)
+
+  pub well_if_named : (planner : Planner) → unnamed_at planner.resources id ≡ None → WellSettled id planner
+  well_if_named planner named tracked it found settled_ =
+      absurd (not_unlisted planner.resources id tracked it named found settled_)
+
+  still_well : (after : Planner) {now : ℕ} {tracked : Tracked} {it : Settled} → IsSettled id now tracked it
+      → get_elem? after.resources id ≡ Some (Some tracked) → now ≤ after.signalled.graphics → WellSettled id after
+  still_well after {now} {tracked} {it} is there grown_ other other_it found settled_ =
+      let same : tracked ≡ other = (let both : Some (Some tracked) ≡ Some (Some other) = sym there ∙ found in
+        grind only both) in
+      let same_it : it ≡ other_it =
+        (let both : Some it ≡ Some other_it = sym is.settled_is ∙ ap (λ t. t.settled) same ∙ settled_ in
+          grind only both) in
+      let past = is.in_the_past in
+      subst (λ t. IsSettled id after.signalled.graphics t other_it) same
+        (subst (IsSettled id after.signalled.graphics tracked) same_it
+          (record {
+            settled_is = is.settled_is;
+            number = is.number;
+            key_is = is.key_is;
+            not_acquired = is.not_acquired;
+            window = is.window;
+            window_is = is.window_is;
+            all = is.all;
+            layers_are = is.layers_are;
+            read = is.read;
+            in_the_past = (let less : it.since ≤ after.signalled.graphics = omega only (past, grown_) in less);
+          }))
+
+  -- ---- A frame
+
+  named_after_step : {step : Step} {resource : ResourceRange} {before after : Table} {waits waits' : List Wait}
+      {barriers : List Barrier} → UseStep step resource before waits after waits' barriers
+      → unnamed_at before id ≡ None → unnamed_at after id ≡ None
+  named_after_step {resource = resource} {before} {after} it named =
+      let number = (range resource).resource in
+      elim (same_or_not id number) [
+        | inl same ↦ named_is after id
+            (ap (λ l. get_elem? l id) it.after_is ∙ ap (get_elem? (set before number (Some it.next))) same
+              ∙ at_set_same before number (Some it.next) (at_bound before number it.found))
+            (ap (λ t. t.settled) it.use_.after_is ∙ it.use_.not_settled)
+        | inr other ↦ ap if_tracked
+            (ap (λ l. get_elem? l id) it.after_is ∙ at_set_other before number id (Some it.next) other) ∙ named
+      ]
+
+  named_after_uses : {place : Place} {before : Table} {waits : List Wait} {uses : List Use} {after : Table}
+      {waits' : List Wait} {barriers : List Barrier} → Uses place before waits uses after waits' barriers
+      → unnamed_at before id ≡ None → unnamed_at after id ≡ None
+  named_after_uses none named = named
+  named_after_uses (another _ _ _ _ _ earlier it) named = named_after_step it (named_after_uses earlier named)
+
+  named_after : {table : Table} {first : Signalled} {passes : List Pass} {now : Table} {signalled : Signalled}
+      {batches : List Batch}
+      → Planned table first passes now signalled batches → unnamed_at table id ≡ None → unnamed_at now id ≡ None
+  named_after nothing named = named
+  named_after (joins _ planned join) named = named_after_uses join.uses (named_after planned named)
+  named_after (starts _ planned _ _ _ join) named = named_after_uses join.uses (named_after planned named)
+
+  pub record PlanSeen (before : Planner) (passes : List Pass) (plan : Plan) (after : Planner) : Type 0 where
+    pub plans : Plans (seen id before) (reading id before passes) plan (seen id after)
+    pub well : WellSettled id after
+
+  -- The plan is the one that there would be if each pass on the graphics queue named the resource.
+  pub plan_seen : (before : Planner) (passes : List Pass) (plan : Plan) (after : Planner) → WellSettled id before
+      → Plans before passes plan after → PlanSeen before passes plan after
+  plan_seen before passes plan after well (planned, waited_) = elim (unlisted_or_not before.resources id) [
+    | inr named ↦
+        let named' = named_after planned named in
+        record {
+          plans = (subst (λ b. Planned b before.signalled (reading id before passes) (seen id after).resources
+              after.signalled plan.batches) (sym (ap (λ p. p.resources) (seen_if_named before named)))
+            (subst (λ l. Planned before.resources before.signalled l
+                (seen id after).resources after.signalled plan.batches)
+              (sym (ap (λ u. reading_with u passes) named))
+              (subst (λ a. Planned before.resources before.signalled passes a after.signalled plan.batches)
+                (sym (ap (λ p. p.resources) (seen_if_named after named'))) planned)), waited_);
+          well = well_if_named after named';
+        }
+    | inl unlisted ↦
+        let is = well unlisted.tracked unlisted.it unlisted.found unlisted.settled_is in
+        let so = so_far is unlisted.found planned in
+        record {
+          plans = (subst (λ b. Planned b before.signalled (reading id before passes) (seen id after).resources
+              after.signalled plan.batches)
+              (sym (ap (λ p. p.resources) (seen_if_not before unlisted.found unlisted.settled_is)))
+            (subst (λ l. Planned (set before.resources id
+                  (Some (as_read before.signalled.graphics unlisted.tracked unlisted.it))) before.signalled l
+                (seen id after).resources after.signalled plan.batches)
+              (sym (ap (λ u. reading_with u passes)
+                (unnamed_is before.resources id unlisted.found unlisted.settled_is)))
+              (subst (λ a. Planned (set before.resources id
+                    (Some (as_read before.signalled.graphics unlisted.tracked unlisted.it))) before.signalled
+                  (all_reading unlisted.it passes) a after.signalled plan.batches)
+                (sym (ap (λ p. p.resources) (seen_if_not after so.still_there unlisted.settled_is))) so.planned)),
+            waited_);
+          well = still_well after is so.still_there so.grown;
+        }
+  ]
+
+  -- ---- The CPU touches a buffer
+
+  pub record TouchSeen (before : Planner) (slot : ℕ) (kind : HostAccess) (after : Planner) : Type 0 where
+    pub step : HostStep (seen id before) slot kind (seen id after)
+    pub well : WellSettled id after
+
+  pub touch_seen : (before : Planner) (slot : ℕ) (kind : HostAccess) (after : Planner) → WellSettled id before
+      → HostStep before slot kind after → TouchSeen before slot kind after
+  touch_seen before slot kind after well step = elim (unlisted_or_not before.resources id) [
+    | inr named ↦
+        let named' = named_still named in
+        record {
+          step = subst (λ b. HostStep b slot kind (seen id after)) (sym (seen_if_named before named))
+            (subst (λ a. HostStep before slot kind a) (sym (seen_if_named after named')) step);
+          well = well_if_named after named';
+        }
+    | inl unlisted ↦
+        let is = well unlisted.tracked unlisted.it unlisted.found unlisted.settled_is in
+        let shown : Option Tracked = Some (as_read before.signalled.graphics unlisted.tracked unlisted.it) in
+        let other : slot * 2 ≢ id = λ same.
+          let one : step.tracked ≡ unlisted.tracked =
+            (let both : Some (Some step.tracked) ≡ Some (Some unlisted.tracked) =
+                sym step.found ∙ ap (get_elem? before.resources) same ∙ unlisted.found in grind only both) in
+          absurd (grind only (unlisted.settled_is, ap (λ t. t.settled) one, step.use_.not_settled)) in
+        let there : get_elem? after.resources id ≡ Some (Some unlisted.tracked) =
+          ap (λ p. get_elem? p.resources id) step.after_is
+            ∙ at_set_other before.resources (slot * 2) id (Some step.next) (λ same. other (sym same))
+            ∙ unlisted.found in
+        let signalled_ : after.signalled.graphics ≡ before.signalled.graphics =
+          ap (λ p. p.signalled.graphics) step.after_is in
+        let seen_after : seen id after ≡ record before {
+              resources = set (set before.resources id shown) (slot * 2) (Some step.next);
+            } =
+          seen_if_not after there unlisted.settled_is
+            ∙ ap (λ p. record p { resources = set p.resources id
+                (Some (as_read p.signalled.graphics unlisted.tracked unlisted.it)) }) step.after_is
+            ∙ ap (λ r. record before { resources = r })
+                (set_comm before.resources (slot * 2) id (Some step.next) shown other) in
+        record {
+          step = subst (λ b. HostStep b slot kind (seen id after))
+              (sym (seen_if_not before unlisted.found unlisted.settled_is)) (record {
+            tracked = step.tracked;
+            next = step.next;
+            found = at_set_other before.resources id (slot * 2) shown other ∙ step.found;
+            use_ = step.use_;
+            after_is = seen_after;
+          });
+          well = still_well after is there (grind only signalled_);
+        }
+  ]
+    where
+      named_still : unnamed_at before.resources id ≡ None → unnamed_at after.resources id ≡ None
+      named_still named = elim (same_or_not id (slot * 2)) [
+        | inl same ↦ named_is after.resources id
+            (ap (λ p. get_elem? p.resources id) step.after_is
+              ∙ ap (get_elem? (set before.resources (slot * 2) (Some step.next))) same
+              ∙ at_set_same before.resources (slot * 2) (Some step.next)
+                (at_bound before.resources (slot * 2) step.found))
+            (ap (λ t. t.settled) step.use_.after_is ∙ step.use_.not_settled)
+        | inr other ↦ ap if_tracked (ap (λ p. get_elem? p.resources id) step.after_is
+            ∙ at_set_other before.resources (slot * 2) id (Some step.next) other) ∙ named
+      ]
+
+  -- ---- What happens to others
+
+  abbrev pub Keeps : Planner → Planner → Type 0
+  Keeps before after = (it : Tracked) → get_elem? before.resources id ≡ Some (Some it)
+      → get_elem? after.resources id ≡ Some (Some it)
+
+  pub record Unmoved (before after : Planner) : Type 0 where
+    pub keeps : Keeps (seen id before) (seen id after)
+    pub signalled_kept : after.signalled ≡ before.signalled
+    pub waited_kept : after.waited ≡ before.waited
+    pub well : WellSettled id after
+
+  pub others_seen : (before after : Planner) (present : Tracked)
+      → get_elem? (seen id before).resources id ≡ Some (Some present) → WellSettled id before → Keeps before after
+      → after.signalled ≡ before.signalled → after.waited ≡ before.waited → Unmoved before after
+  others_seen before after present there well keeps signalled_ waited_ =
+      elim (unlisted_or_not before.resources id) [
+    | inr named ↦
+        let in_before : get_elem? before.resources id ≡ Some (Some present) =
+          ap (λ p. get_elem? p.resources id) (sym (seen_if_named before named)) ∙ there in
+        let named' : unnamed_at after.resources id ≡ None =
+          ap if_tracked (keeps present in_before ∙ sym in_before) ∙ named in
+        record {
+          keeps = subst (λ b. Keeps b (seen id after)) (sym (seen_if_named before named))
+            (subst (Keeps before) (sym (seen_if_named after named')) keeps);
+          signalled_kept = signalled_;
+          waited_kept = waited_;
+          well = well_if_named after named';
+        }
+    | inl unlisted ↦
+        let is = well unlisted.tracked unlisted.it unlisted.found unlisted.settled_is in
+        let found' = keeps unlisted.tracked unlisted.found in
+        let shown = as_read before.signalled.graphics unlisted.tracked unlisted.it in
+        let before_is : get_elem? (seen id before).resources id ≡ Some (Some shown) =
+          ap (λ p. get_elem? p.resources id) (seen_if_not before unlisted.found unlisted.settled_is)
+            ∙ at_set_same before.resources id (Some shown) (at_bound before.resources id unlisted.found) in
+        let after_is : get_elem? (seen id after).resources id ≡ Some (Some shown) =
+          ap (λ p. get_elem? p.resources id) (seen_if_not after found' unlisted.settled_is)
+            ∙ at_set_same after.resources id (Some (as_read after.signalled.graphics unlisted.tracked unlisted.it))
+              (at_bound after.resources id found')
+            ∙ ap (λ s. Some (Some (as_read s.graphics unlisted.tracked unlisted.it))) signalled_ in
+        record {
+          keeps = λ it found. after_is ∙ sym before_is ∙ found;
+          signalled_kept = signalled_;
+          waited_kept = waited_;
+          well = still_well after is found' (let same = ap (λ s. s.graphics) signalled_ in grind only same);
+        }
+  ]
+
+  keeps_at_other : (before after : Planner) (number : ℕ) (next : Tracked) → id ≢ number
+      → after ≡ record before { resources = set before.resources number (Some next) } → Keeps before after
+  keeps_at_other before after number next other after_is it found =
+      ap (λ p. get_elem? p.resources id) after_is ∙ at_set_other before.resources number id (Some next) other ∙ found
+
+  -- ---- Settling, which doesn't show
+
+  pub record Hidden (before after : Planner) : Type 0 where
+    pub same : seen id after ≡ seen id before
+    pub well : WellSettled id after
+
+  pub settle_seen : (before : Planner) (resource : ResourceRange) (after : Planner) (present : Tracked)
+      → get_elem? (seen id before).resources id ≡ Some (Some present) → WellSettled id before
+      → SettleStep before resource after → Unmoved before after ⊎ Hidden before after
+  settle_seen before resource after present there well step = elim (same_or_not id (range resource).resource) [
+    | inr other ↦ inl (others_seen before after present there well
+        (keeps_at_other before after (range resource).resource step.next other step.after_is)
+        (ap (λ p. p.signalled) step.after_is) (ap (λ p. p.waited) step.after_is))
+    | inl same ↦
+        let it = step.settles in
+        let settled_ : Settled = record { resource = resource; part = it.part; since = before.signalled.graphics } in
+        let found : get_elem? before.resources id ≡ Some (Some step.tracked) =
+          ap (get_elem? before.resources) same ∙ step.found in
+        let after_is : after ≡ record before { resources = set before.resources id (Some step.next) } =
+          step.after_is ∙ ap (λ i. record before { resources = set before.resources i (Some step.next) }) (sym same) in
+        let found' : get_elem? after.resources id ≡ Some (Some step.next) =
+          ap (λ p. get_elem? p.resources id) after_is
+            ∙ at_set_same before.resources id (Some step.next) (at_bound before.resources id found) in
+        let is_settled : step.next.settled ≡ Some settled_ = ap (λ t. t.settled) it.after_is in
+        let signalled_ : after.signalled.graphics ≡ before.signalled.graphics =
+          ap (λ p. p.signalled.graphics) after_is in
+        let yes : eqb before.signalled.graphics before.signalled.graphics ≡ true = itself before.signalled.graphics in
+        let shown : as_read before.signalled.graphics step.next settled_ ≡ step.tracked =
+          ap (λ t. as_read before.signalled.graphics t settled_) it.after_is
+            ∙ ap (λ b. record step.tracked { settled = None; layers = cond b step.tracked.layers
+                (same_rows (range resource).layers (range resource).mips
+                  (record it.part { place = Some (on_graphics before.signalled.graphics) })) }) yes
+            ∙ ap (λ s. record step.tracked { settled = s }) (sym it.not_settled) in
+        inr (record {
+          same = seen_if_not after found' is_settled
+            ∙ ap (λ p. record p { resources = set p.resources id
+                (Some (as_read p.signalled.graphics step.next settled_)) }) after_is
+            ∙ ap (λ r. record before { resources = r })
+                (set-set before.resources id (Some step.next)
+                    (Some (as_read before.signalled.graphics step.next settled_))
+                  ∙ ap (λ t. set before.resources id (Some t)) shown ∙ put_same before.resources id found)
+            ∙ sym (seen_if_named before (named_is before.resources id found it.not_settled));
+          well = still_well after {now = before.signalled.graphics} (record {
+              settled_is = is_settled;
+              number = sym same;
+              key_is = ap (λ t. t.key) it.after_is ∙ it.key_is;
+              not_acquired = ap (λ t. t.is_acquired) it.after_is ∙ it.not_acquired;
+              window = it.window;
+              window_is = it.window_is;
+              all = subst (λ l. IsAll it.window l (range resource).mips) (layers_of it.window_is it.all)
+                (subst (λ m. IsAll it.window it.layers m) (mips_of it.window_is it.all) it.all);
+              layers_are = ap (λ t. t.layers) it.after_is ∙ it.layers_are
+                ∙ ap (λ l. same_rows l it.mips it.part) (layers_of it.window_is it.all)
+                ∙ ap (λ m. same_rows (range resource).layers m it.part) (mips_of it.window_is it.all);
+              read = it.read;
+              in_the_past = omega;
+            }) found' (grind only signalled_);
+        })
+  ]
+    where
+      itself : (n : ℕ) → eqb n n ≡ true
+      itself _ = grind
+      layers_of : {window : Window} {layers mips : ℕ} → IsWindow resource window → IsAll window layers mips
+          → layers ≡ (range resource).layers
+      layers_of window_is all = let one = window_is.first_layer in let two = window_is.end_layer in
+        let three = all.first_layer in let four = all.end_layer in omega only (one, two, three, four)
+      mips_of : {window : Window} {layers mips : ℕ} → IsWindow resource window → IsAll window layers mips
+          → mips ≡ (range resource).mips
+      mips_of window_is all = let one = window_is.first_mip in let two = window_is.end_mip in
+        let three = all.first_mip in let four = all.end_mip in omega only (one, two, three, four)
+
+  pub unsettle_seen : (before : Planner) (resource : ResourceRange) (after : Planner) (present : Tracked)
+      → get_elem? (seen id before).resources id ≡ Some (Some present) → WellSettled id before
+      → UnsettleStep before resource after → Unmoved before after ⊎ Hidden before after
+  unsettle_seen before resource after present there well step = elim (same_or_not id (range resource).resource) [
+    | inr other ↦ inl (others_seen before after present there well
+        (keeps_at_other before after (range resource).resource step.next other step.after_is)
+        (ap (λ p. p.signalled) step.after_is) (ap (λ p. p.waited) step.after_is))
+    | inl same ↦
+        let it = step.unsettles in
+        let found : get_elem? before.resources id ≡ Some (Some step.tracked) =
+          ap (get_elem? before.resources) same ∙ step.found in
+        let after_is : after ≡ record before { resources = set before.resources id (Some step.next) } =
+          step.after_is ∙ ap (λ i. record before { resources = set before.resources i (Some step.next) }) (sym same) in
+        let found' : get_elem? after.resources id ≡ Some (Some step.next) =
+          ap (λ p. get_elem? p.resources id) after_is
+            ∙ at_set_same before.resources id (Some step.next) (at_bound before.resources id found) in
+        let named' : unnamed_at after.resources id ≡ None =
+          named_is after.resources id found' (ap (λ t. t.settled) it.after_is) in
+        inr (record {
+          same = seen_if_named after named' ∙ after_is
+            ∙ ap (λ t. record before { resources = set before.resources id (Some t) }) it.after_is
+            ∙ sym (seen_if_not before found it.settled_is);
+          well = well_if_named after named';
+        })
+  ]
+
+-- ---- The passes, with their reads
+
+pub reading_after_uploads : (id : ℕ) (planner : Planner) (uploads : List Upload) (passes : List Pass)
+    → reading id planner (upload_passes uploads ++ passes) ≡ upload_passes uploads ++ reading id planner passes
+reading_after_uploads id planner uploads passes = go (unnamed_at planner.resources id) uploads
+  where
+    go : (unnamed : Option Unnamed) (uploads : List Upload)
+        → reading_with unnamed (upload_passes uploads ++ passes) ≡ upload_passes uploads ++ reading_with unnamed passes
+    go None _ = refl
+    go (Some _) [] = refl
+    go (Some unnamed) (first ∷ rest) =
+        ap (λ l. record { queue = Transfer; uses = upload_uses first } ∷ l) (go (Some unnamed) rest)
+
+pub record Unread (passes : List Pass) (index : ℕ) (pass : Pass) : Type 0 where
+  pub own : Pass
+  pub found : get_elem? passes index ≡ Some own
+  pub same_queue_ : pass.queue ≡ own.queue
+
+-- Each pass is one of the caller's, and on its queue.
+pub unread : (id : ℕ) (planner : Planner) (passes : List Pass) (index : ℕ) (pass : Pass)
+    → get_elem? (reading id planner passes) index ≡ Some pass → Unread passes index pass
+unread id planner = go (unnamed_at planner.resources id)
+  where
+    go : (unnamed : Option Unnamed) (passes : List Pass) (index : ℕ) (pass : Pass)
+        → get_elem? (reading_with unnamed passes) index ≡ Some pass → Unread passes index pass
+    go None _ _ pass found = record { own = pass; found = found; same_queue_ = refl }
+    go (Some _) [] _ _ never = absurd (grind only never)
+    go (Some unnamed) (first ∷ _) zero pass found =
+        let same : also_reading unnamed.it first ≡ pass = grind only found in
+        record { own = first; found = refl; same_queue_ = ap (λ p. p.queue) (sym same) ∙ reads_on unnamed.it first }
+    go (Some unnamed) (_ ∷ rest) (suc index) pass found =
+        let it = go (Some unnamed) rest index pass found in
+        record { own = it.own; found = it.found; same_queue_ = it.same_queue_ }

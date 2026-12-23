@@ -4,6 +4,7 @@
 
 mod frames;
 mod gpu;
+mod grid;
 mod overlaps;
 mod part;
 mod pass_list;
@@ -19,9 +20,9 @@ pub use frames::{FrameError, Frames};
 pub use gpu::{Alive, Gpu, Object};
 pub use part::Place;
 pub use pass_list::PassList;
-pub use planner::{Batch, Pass, Plan, PlanError, PlannedPass, Planner, Signalled, timeline_of};
+pub use planner::{Batch, Pass, Plan, PlanError, PlannedPass, Planner, Signalled, timeline_of, Workspace};
 pub use precache::UsedPipelines;
 pub use recording::{Group, Outline, Recorded, Recorder};
 pub use surface::Surface;
-pub use tracked::{HostAccess, HostError};
+pub use tracked::{HostAccess, HostError, SettleError};
 pub use uploads::{UploadDone, UploadError, UploadTicket};

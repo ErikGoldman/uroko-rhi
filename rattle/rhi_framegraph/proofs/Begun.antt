@@ -16,13 +16,15 @@ from std.List use append-nil, append_assoc
 from std.Path use ap, subst, sym, ◌∙◌
 
 pub frames-impl-Frames-D-begin-loop-upload-init {𝓁}
-    : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → frames-impl-Frames-D-begin-loop-upload-init-goal {𝓁}
+    : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+        → frames-impl-Frames-D-begin-loop-upload-init-goal {𝓁}
 frames-impl-Frames-D-begin-loop-upload-init generics known =
     ap (λ all. all ++ upload_passes known.into_iter.result) known.new-all.ensures.value
       ∙ ap upload_passes known.into_iter.ensures.value
 
 pub frames-impl-Frames-D-begin-loop-upload-preserved {𝓁}
-    : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → frames-impl-Frames-D-begin-loop-upload-preserved-goal {𝓁}
+    : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+        → frames-impl-Frames-D-begin-loop-upload-preserved-goal {𝓁}
 frames-impl-Frames-D-begin-loop-upload-preserved generics known =
     let split : known.loop-upload.upload-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
       grind only (known.next.ensures.value, known.in-Some.is) in
@@ -34,40 +36,46 @@ frames-impl-Frames-D-begin-loop-upload-preserved generics known =
       ∙ ap (λ l. known.loop-upload.all ++ upload_passes l) (sym split) ∙ known.loop-upload.invariant
 
 pub frames-impl-Frames-D-begin-returns {𝓁}
-    : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → frames-impl-Frames-D-begin-returns-goal {𝓁}
+    : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+        → frames-impl-Frames-D-begin-returns-goal {𝓁}
 frames-impl-Frames-D-begin-returns generics known begun is =
     let (clones, are_clones, all_is) = known.extend_from_slice.ensures.value in
     let equal : clones ≡ known.args.passes.now =
       all_equal (λ original clone it. it.1 (same, all_equal same)) known.args.passes.now clones are_clones in
     let passes : known.deref.result.now ≡ known.loop-upload.all ++ known.args.passes.now =
-      let same_list : known.deref.result.now ≡ known.borrow-extend_from_slice.new = grind only (known.deref.ensures.value) in
+      let same_list : known.deref.result.now ≡ known.borrow-extend_from_slice.new =
+          grind only (known.deref.ensures.value) in
       same_list ∙ all_is ∙ ap (λ l. known.loop-upload.all ++ l) equal in
     let plans = known.plan.ensures.planned known.in-Ok.field-0 known.in-Ok.is in
     let (plan_is, uploads_are) = known.split.ensures.value begun (grind only (known.map_err.ensures.value, is)) in
-    let planner : known.args.self.new.planner ≡ known.borrow-plan.new = ap (λ s. s.planner) known.end-self in
+    let planner : known.args.self.new.planner ≡ known.borrow-plan-2.new = ap (λ s. s.planner) known.end-self in
     let all_are : known.loop-upload.all ≡ upload_passes begun.1.frame.uploads =
       let over : known.loop-upload.upload-iterator ≡ [] = grind only (known.next.ensures.value, known.in-None.is) in
       sym (append-nil known.loop-upload.all) ∙ ap (λ l. known.loop-upload.all ++ upload_passes l) (sym over)
         ∙ known.loop-upload.invariant
         ∙ ap upload_passes (sym known.replace-uploads.ensures.value ∙ sym uploads_are) in
     (known.borrow-apply_changes.new.planner,
-      subst (λ p. Plans known.borrow-apply_changes.new.planner (upload_passes begun.1.frame.uploads ++ known.args.passes.now) p
+      subst (λ p. Plans known.borrow-apply_changes.new.planner
+          (upload_passes begun.1.frame.uploads ++ known.args.passes.now) p
           known.args.self.new.planner) (sym plan_is)
-        (subst (Plans known.borrow-apply_changes.new.planner (upload_passes begun.1.frame.uploads ++ known.args.passes.now)
+        (subst (Plans known.borrow-apply_changes.new.planner
+            (upload_passes begun.1.frame.uploads ++ known.args.passes.now)
             known.in-Ok.field-0) (sym planner)
-          (subst (λ p. Plans known.borrow-apply_changes.new.planner p known.in-Ok.field-0 known.borrow-plan.new)
+          (subst (λ p. Plans known.borrow-apply_changes.new.planner p known.in-Ok.field-0 known.borrow-plan-2.new)
             (passes ∙ ap (λ l. l ++ known.args.passes.now) all_are) plans)))
 
 pub frames-impl-Frames-D-begin-split-requires {𝓁}
-    : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → frames-impl-Frames-D-begin-split-requires-goal {𝓁}
+    : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+        → frames-impl-Frames-D-begin-split-requires-goal {𝓁}
 frames-impl-Frames-D-begin-split-requires generics known =
     let (clones, are_clones, all_is) = known.extend_from_slice.ensures.value in
     let over : known.loop-upload.upload-iterator ≡ [] = grind only (known.next.ensures.value, known.in-None.is) in
     let all_are : known.loop-upload.all ≡ upload_passes known.replace-uploads.result =
       sym (append-nil known.loop-upload.all) ∙ ap (λ l. known.loop-upload.all ++ upload_passes l) (sym over)
         ∙ known.loop-upload.invariant ∙ ap upload_passes (sym known.replace-uploads.ensures.value) in
-    let same_list : known.deref.result.now ≡ known.borrow-extend_from_slice.new = grind only (known.deref.ensures.value) in
+    let same_list : known.deref.result.now ≡ known.borrow-extend_from_slice.new =
+        grind only (known.deref.ensures.value) in
     uploads_lead known.replace-uploads.result clones
-      (subst (λ p. Plans known.borrow-apply_changes.new.planner p known.in-Ok.field-0 known.borrow-plan.new)
+      (subst (λ p. Plans known.borrow-apply_changes.new.planner p known.in-Ok.field-0 known.borrow-plan-2.new)
         (same_list ∙ all_is ∙ ap (λ l. l ++ clones) all_are)
         (known.plan.ensures.planned known.in-Ok.field-0 known.in-Ok.is)).0

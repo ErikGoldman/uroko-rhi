@@ -37,28 +37,78 @@ struct Upcoming {
     next: Stages,
 }
 
+/// For each resource, the next of its uses. It is kept from frame to frame, since clearing it would take as long as there
+/// are resources.
+#[derive(Drop)]
+pub struct NextUses {
+    /// By the resource's number, its place in `found`, if what is there is the resource's.
+    places: Vec<usize>,
+    found: Vec<Upcoming>,
+}
+
+impl NextUses {
+    pub fn new() -> NextUses {
+        NextUses { places: Vec::new(), found: Vec::new() }
+    }
+
+    /// Forgets the uses, and makes room for resources whose numbers are below `resources`.
+    fn restart(&mut self, resources: usize) {
+        self.found.clear();
+        while self.places.len() < resources {
+            self.places.push(0);
+        }
+    }
+
+    fn place_of(&self, id: usize) -> Option<usize> {
+        if id >= self.places.len() {
+            return None;
+        }
+        let place = self.places[id];
+        if place < self.found.len() && number(self.found[place].used.resource) == id { Some(place) } else { None }
+    }
+
+    fn of(&self, id: usize) -> Option<Upcoming> {
+        match self.place_of(id) {
+            Some(place) if place < self.found.len() => Some(self.found[place]),
+            _ => None,
+        }
+    }
+
+    fn put(&mut self, id: usize, upcoming: Upcoming) {
+        match self.place_of(id) {
+            Some(place) if place < self.found.len() => self.found[place] = upcoming,
+            _ => {
+                if id < self.places.len() {
+                    self.places[id] = self.found.len();
+                    self.found.push(upcoming);
+                }
+            }
+        }
+    }
+}
+
+fn number(resource: ResourceRange) -> usize {
+    rhi_semantics::range(resource).resource as usize
+}
+
 /// The resources' numbers are below `resources`.
-pub fn next_reads(passes: &[Pass], resources: usize) -> NextReads {
+pub fn next_reads(uses: &mut NextUses, passes: &[Pass], resources: usize) -> NextReads {
+    uses.restart(resources);
     let mut reversed = Vec::new();
-    let mut upcoming: Vec<Option<Upcoming>> = vec![None; resources];
     let mut later = passes.len();
     while later > 0 {
         let after = &passes[later..];
         later -= 1;
         let pass = &passes[later];
         for used in pass.uses.iter().rev() {
-            let id = rhi_semantics::range(used.resource).resource as usize;
-            if id >= upcoming.len() {
-                reversed.push(NO_STAGES);
-                continue;
-            }
-            let next = match upcoming[id] {
+            let id = number(used.resource);
+            let next = match uses.of(id) {
                 Some(upcoming) if upcoming.used.resource == used.resource => reads_of(pass.queue, upcoming),
                 Some(_) => search(pass.queue, after, used.resource),
                 None => NO_STAGES,
             };
             reversed.push(next);
-            upcoming[id] = Some(Upcoming { queue: pass.queue, used: *used, next });
+            uses.put(id, Upcoming { queue: pass.queue, used: *used, next });
         }
     }
     NextReads { reversed }

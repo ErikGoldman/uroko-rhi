@@ -8,12 +8,12 @@ use rhi::backend::{Device, DeviceError, QueueKind};
 use rhi::deletion::DeletionQueue;
 use rhi::command::TextureRegion;
 use rhi::evidence::{Reached, SubmissionLog};
-use rhi::resource::{Buffer, Handle, Texture};
+use rhi::resource::{Buffer, Handle, ResourceRange, Texture};
 
 use crate::gpu::{Change, Gpu, Object};
-use crate::planner::{timeline_of, Pass, PlanError, Planner, Signalled};
+use crate::planner::{timeline_of, Pass, PlanError, Planner, Signalled, Workspace};
 use crate::recording::{split, submit, Group, Outline, Pools, Recorded, Recorder};
-use crate::tracked::{HostAccess, HostError};
+use crate::tracked::{HostAccess, HostError, SettleError};
 use crate::uploads::{Staging, Upload, UploadError, UploadTicket};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,6 +61,7 @@ impl Passed {
 pub struct Frames<D: Device> {
     gpu: Arc<Gpu<D>>,
     planner: Planner,
+    workspace: Workspace,
     current: Slot<D>,
     /// The frames before this one, the oldest first.
     earlier: VecDeque<Slot<D>>,
@@ -83,6 +84,7 @@ impl<D: Device + Drop> Frames<D> {
         Ok(Frames {
             gpu,
             planner: Planner::new(),
+            workspace: Workspace::new(),
             current,
             earlier,
             deletions: DeletionQueue::new(),
@@ -136,6 +138,22 @@ impl<D: Device + Drop> Frames<D> {
         self.gpu.device.read_buffer(buffer.key.index, offset, bytes).map_err(HostError::Device)
     }
 
+    /// For what is loaded once and then only read, however much there is: from the next `run` on, all passes on the
+    /// graphics queue may read it in shaders without naming it, and it takes no time in any frame. They can't name it any
+    /// more, and passes on other queues can't use it.
+    ///
+    /// The last use has to be a read of the whole resource, on the graphics queue, as `Access::ShaderRead(Stages::ALL)`.
+    pub fn settle(&mut self, resource: ResourceRange) -> Result<(), SettleError> {
+        self.apply_changes();
+        self.planner.settle(resource)
+    }
+
+    /// Undoes `settle`, so that passes can change the resource, and have to name it again.
+    pub fn unsettle(&mut self, resource: ResourceRange) -> Result<(), SettleError> {
+        self.apply_changes();
+        self.planner.unsettle(resource)
+    }
+
     /// The next `run` starts with all of the uploads, so they are the transfer queue's next submission.
     fn schedule(&mut self, upload: Upload) -> UploadTicket {
         self.uploads.push(upload);
@@ -162,7 +180,7 @@ impl<D: Device + Drop> Frames<D> {
     /// Then `submit` takes the outline and all of the groups. No other call of this frame loop may come in between.
     pub fn begin(&mut self, passes: &[Pass], most: usize) -> Result<(Vec<Group<D>>, Outline<D>), FrameError>
         ensures {
-            (begun : _) → result ≡ Ok begun → (before : types.planner-Planner)
+            (begun : _) → result ≡ Ok begun → (before : specs.Planner)
               × specs.Plans before (specs.upload_passes begun.1.frame.uploads ++ passes.now) begun.1.plan.1 self.new.planner
         }
     {
@@ -172,7 +190,7 @@ impl<D: Device + Drop> Frames<D> {
             all.push(upload.pass());
         }
         all.extend_from_slice(passes);
-        let plan = match self.planner.plan(&all) {
+        let plan = match self.planner.plan(&all, &mut self.workspace) {
             Ok(plan) => plan,
             Err(error) => return Err(self.explain(error)),
         };

@@ -144,6 +144,8 @@ enum Access {
 
 **Shader accesses are declared.** Bindless shaders can reach any resource, so a draw or a dispatch doesn’t show what it touches. The frame graph passes each pass’s declared accesses to `declare_shader_access`, and `rhi-null` puts them in the stream that the model checks. The Vulkan backend ignores them. An access that a pass doesn’t declare is outside every proof, so debug builds rely on Khronos validation to find those.
 
+**Settled resources aren't declared.** Most textures and meshes are loaded once and then only read, and an engine has thousands of them. If each pass declared all that its shaders may reach, planning would take longer than recording. So once a pass on the graphics queue has read a whole resource as `ShaderRead(Stages::ALL)`, `Frames::settle` lets every later graphics pass read it in shaders without declaring it, and it takes no time in any frame. A read after such a read needs no barrier and no wait, so nothing is lost: the plan is the one that there would be if each graphics pass had declared the read. `plan_seen` in `rhi_framegraph/lemmas/Settled.antt` proves that, and so every theorem about frames holds with those reads added (`reading` in `specs/Settling.antt`). A pass that does declare a settled resource is refused, and so are the CPU's accesses, until `Frames::unsettle`. The next use then waits for the graphics queue's last submission, which may have read it.
+
 Renderer code does not write barriers. The frame graph’s planner emits them. `CommandList::barrier` stays public for tools and tests.
 
 **Submission**
@@ -413,7 +415,7 @@ v0 has to prove the 9 properties in the first table, and does. Together they rul
 
 **What it comes to.** `every_frame_is_sound` in `guarantees/lemmas/Theorems.antt` says this, of any number of frames:
 
-> If Vulkan does what `vulkan_model` says, and each pass touches only what it declared, then for every buffer and every image subresource there is no data race, each access and layout transition finds the image in the right layout, and no barrier command has two barriers for it.
+> If Vulkan does what `vulkan_model` says, and each pass touches only what it declared or, on the graphics queue, reads in a shader what was settled, then for every buffer and every image subresource there is no data race, each access and layout transition finds the image in the right layout, and no barrier command has two barriers for it.
 
 `every_run_is_timely` adds that timeline values only go up, and that every wait is for a value that was already submitted. The premises are what the contracts of `Planner`, `submissions` and the Vulkan backend's list and `submit` give. The assumptions below say what is outside.
 
@@ -437,7 +439,7 @@ v0 has to prove the 9 properties in the first table, and does. Together they rul
 | --- | --- |
 | H1, H2, H3 | The contracts of `SlotTable` in `rhi/src/slots.rt`, and `rhi/proofs/Stale.antt`. `settle_described` in `rhi_framegraph/src/gpu.rt` requires the backend's evidence (`Described` in `rhi/src/evidence.rt`) that a slot's descriptor is written before its handle is out |
 | D1 | `freed_only_when_passed` in `rhi/lemmas/Deleting.antt`, and `delete_after` and `Passed` in `rhi_framegraph/src/frames.rt` |
-| B1, B2 | `never_a_hazard` and `always_accepted` in `rhi_framegraph/lemmas/Safety.antt`, for all that `specs/Lives.antt` says can happen to a part of a resource: any plans of any passes, the CPU's waits and the CPU's accesses. The planner's code meets `specs/Planning.antt` by its contract |
+| B1, B2 | `never_a_hazard` and `always_accepted` in `rhi_framegraph/lemmas/Safety.antt`, for all that `specs/Lives.antt` says can happen to a part of a resource: any plans of any passes, the CPU's waits and the CPU's accesses. The planner's code meets `specs/Planning.antt` by its contract. `lemmas/Settled.antt` brings settled resources back to these |
 | B1, B2 for what is recorded | `submitted_is_safe` in `rhi_framegraph/lemmas/Recording.antt`: lists that hold what the plan says, submitted as it says, are a stream that B1 and B2 are about. The contracts of `begin` and `submissions` give its premises, whoever records the groups. It asks `Performs` only of the caller's passes, since the uploads' copies are proved to do what they declare (`lemmas/Uploads.antt`). Each list was begun for its submission's queue. A pass's own commands can't add a barrier, since `PassList` has none |
 | F1 | `reuse` in `rhi_framegraph/src/frames.rt` requires evidence that the frame's timelines have passed, which only the backend's `wait` and `reached` give (`Reached` in `rhi/src/evidence.rt`) |
 | Submitting | `Takes` in `rhi_framegraph/specs/Recording.antt`, the contract of `Frames::submit`: the device took the plan's submissions, all of them, in order, with nothing between |
@@ -452,7 +454,7 @@ v0 has to prove the 9 properties in the first table, and does. Together they rul
 
 **What they assume or leave out**
 
-- A pass touches what it says it does, and writes once what it says it writes (`Performs` in `specs/Streams.antt`, and `CallersKeep` in `guarantees/specs/Frames.antt`). Nothing can check that of a bindless shader but validation. All draws to an attachment count as one write, since Vulkan orders those itself. The descriptors and attachments that a pass uses are taken to name the layout of the declared use.
+- A pass touches what it says it does or may read as settled, and writes once what it says it writes (`Performs` in `specs/Streams.antt`, and `CallersKeep` in `guarantees/specs/Frames.antt`). Nothing can check that of a bindless shader but validation. All draws to an attachment count as one write, since Vulkan orders those itself. The descriptors and attachments that a pass uses are taken to name the layout of the declared use.
 - The binary semaphores and the presentation of a window are outside `vulkan_model`, and so is anything that would share or free memory in use. A texture of a window starts as new when it is acquired.
 - That a queue supports the stages it is given, and a stage the accesses, is tested under validation and not proved.
 - Proofs see the Vulkan commands only in a ghost record that `rhi_vulkan/src/commands.rt` keeps beside its calls of the shim. That each of its functions makes the call that it records, and that `vk_shim.c` passes it on to Vulkan, is read and tested, not proved.

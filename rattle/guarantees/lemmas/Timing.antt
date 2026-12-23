@@ -1,5 +1,6 @@
 -- That each run on Vulkan has the signals and waits of one of the planner's, whatever the passes do.
 
+from Rattle.rhi_framegraph.specs.States use Planner
 from RattleGenerated.Prelude use List, None, Some, [], ℕ, ◌*◌, ◌+◌, ◌++◌, ◌≡◌, ◌∷◌
 from Rattle.guarantees.specs.Frames use Did, barriers_did, batch_did, batches_did, onto, passes_did, wait_at
 from Rattle.guarantees.specs.Lemmas.Keeping use Keeps, nothing_kept, then_
@@ -7,7 +8,7 @@ from Rattle.guarantees.specs.Lemmas.Pace use Paced
 use Rattle.guarantees.specs.Lemmas.Pace as pace
 from Rattle.guarantees.specs.Lemmas.Passes use IsOwn, own_effects
 from Rattle.guarantees.specs.Lives use
-    Runs, creates_buffer, creates_texture, forgets, frame, host_access, starts, touches, waits
+    Runs, creates_buffer, creates_texture, forgets, frame, host_access, settles, starts, touches, unsettles, waits
 from Rattle.rhi.types use backend-QueueKind as QueueKind, backend-Wait as Wait, command-Barrier as Barrier
 from Rattle.rhi_framegraph.specs.Lemmas.Places use AllPlaced, IsPlaced, all_placed
 from Rattle.rhi_framegraph.specs.Parts use timeline_of, value_on
@@ -15,8 +16,7 @@ from Rattle.rhi_framegraph.specs.Recording use All, upload_passes
 use Rattle.rhi_framegraph.specs.Runs as planned
 from Rattle.rhi_framegraph.specs.Streams use Made, barriers_of, batch_of, batches_of, passes_of, waits_of
 use Rattle.rhi_framegraph.specs.Streams as streams
-from Rattle.rhi_framegraph.types use
-    planner-Batch as Batch, planner-Pass as Pass, planner-PlannedPass as PlannedPass, planner-Planner as Planner
+from Rattle.rhi_framegraph.types use planner-Batch as Batch, planner-Pass as Pass, planner-PlannedPass as PlannedPass
 use Rattle.rhi_model.specs.Ordering as model
 use Rattle.rhi_model.types as rhi
 from Rattle.rhi_semantics.specs use barrier, queue
@@ -129,6 +129,12 @@ followed (waits on until within runs) =
       runs = planned.waits on until within so.runs;
       paced = pace.host_waits (timeline_of on) (value_on until on) so.paced;
     }
+followed (settles resource step runs) =
+    let so = followed runs in
+    record { history = so.history; runs = planned.settles resource step so.runs; paced = so.paced }
+followed (unsettles resource step runs) =
+    let so = followed runs in
+    record { history = so.history; runs = planned.unsettles resource step so.runs; paced = so.paced }
 followed (touches slot kind step runs) =
     let so = followed runs in
     let access : rhi.stream-Access = record {

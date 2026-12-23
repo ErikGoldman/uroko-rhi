@@ -1,0 +1,196 @@
+-- A whole use of parts that are all the same does to each what it does to the one that is remembered for them.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, refl, true, ℕ, ◌++◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
+from Rattle.rhi.types use
+    backend-QueueKind as QueueKind, backend-Wait as Wait, command-Barrier as Barrier,
+    resource-ResourceRange as ResourceRange
+from Rattle.rhi_framegraph.specs.Lemmas.Windows use waited_with
+from Rattle.rhi_framegraph.specs.Parts use awaited, part_after, refuses, source_of
+from Rattle.rhi_framegraph.specs.Resources use
+    Barriers, IsAll, LayersHave, PartUsed, PartsUsed, RowHas, barrier_if, layer_barriers, layer_waits, layers_after,
+    no_layer_refuses, no_part_refuses, part_of, row_after, row_barriers, row_waits, same_row, same_rows, wait_for,
+    waits_with, within
+from Rattle.rhi_framegraph.types use
+    grid-Window as Window, part-Part as Part, part-Place as Place, part-Source as Source, part-Step as Step
+from std.Path use ap, sym, ◌∙◌
+
+-- Every index from `first` on, `count` of them, is within.
+abbrev Holds : (from_ end first count : ℕ) → Type 0
+Holds from_ end first count = (i : ℕ) → first ≤ i → i < first + count → within from_ end i ≡ true
+
+holds_now : {from_ end first count : ℕ} → Holds from_ end first (suc count) → within from_ end first ≡ true
+holds_now {first = first} all = all first omega omega
+
+holds_next : {from_ end first count : ℕ} → Holds from_ end first (suc count) → Holds from_ end (first + 1) count
+holds_next all i low high = all i (omega only low) (omega only high)
+
+all_within : (from_ end count : ℕ) → from_ ≡ 0 → end ≡ count → Holds from_ end 0 count
+all_within from_ end count start stop i _ high = grind only (start, stop, high)
+
+-- ---- Waiting twice for the same is waiting once
+
+waits_twice : (wanted : Option Place) (waits : List Wait)
+    → waits_with wanted (waits_with wanted waits) ≡ waits_with wanted waits
+waits_twice None _ = refl
+waits_twice (Some place) waits =
+    ap (λ b. cond b (waits_with (Some place) waits) (waits_with (Some place) waits ++ [ wait_for place ]))
+      (waited_with (Some place) waits place refl)
+
+mod _ (window : Window) (step : Step) (part : Part) where
+  -- ---- Refusing
+
+  accepts_row : refuses part step.access ≡ false → (mip mips : ℕ)
+      → no_part_refuses window step.access mip (same_row mips part) ≡ true
+  accepts_row _ _ zero = refl
+  accepts_row accepted mip (suc mips) = grind (accepted, accepts_row accepted (mip + 1) mips)
+
+  accepts : refuses part step.access ≡ false → (layer layers mips : ℕ)
+      → no_layer_refuses window step.access layer (same_rows layers mips part) ≡ true
+  accepts _ _ zero _ = refl
+  accepts accepted layer (suc layers) mips =
+      grind (accepts_row accepted 0 mips, accepts accepted (layer + 1) layers mips)
+
+  -- ---- Afterwards
+
+  row_afterwards : (mip mips : ℕ) → Holds window.first_mip window.end_mip mip mips
+      → row_after true window step mip (same_row mips part) ≡ same_row mips (part_after part step)
+  row_afterwards _ zero _ = refl
+  row_afterwards mip (suc mips) all =
+      ap (λ b. cond b (part_after part step) part ∷ row_after true window step (mip + 1) (same_row mips part))
+          (holds_now all)
+        ∙ ap (λ l. part_after part step ∷ l) (row_afterwards (mip + 1) mips (holds_next all))
+
+  afterwards : (layer layers mips : ℕ) → Holds window.first_layer window.end_layer layer layers
+      → Holds window.first_mip window.end_mip 0 mips
+      → layers_after window step layer (same_rows layers mips part) ≡ same_rows layers mips (part_after part step)
+  afterwards _ zero _ _ _ = refl
+  afterwards layer (suc layers) mips in_layers in_mips =
+      ap (λ b. row_after b window step 0 (same_row mips part) ∷ layers_after window step (layer + 1)
+          (same_rows layers mips part))
+          (holds_now in_layers)
+        ∙ ap (λ r. r ∷ layers_after window step (layer + 1) (same_rows layers mips part))
+            (row_afterwards 0 mips in_mips)
+        ∙ ap (λ l. same_row mips (part_after part step) ∷ l)
+            (afterwards (layer + 1) layers mips (holds_next in_layers) in_mips)
+
+  -- ---- Waiting
+
+  mod _ (on : QueueKind) where
+    row_again : (mip mips : ℕ) (waits : List Wait) → Holds window.first_mip window.end_mip mip mips
+        → row_waits window on mip (same_row mips part) (waits_with (awaited part on) waits)
+          ≡ waits_with (awaited part on) waits
+    row_again _ zero _ _ = refl
+    row_again mip (suc mips) waits all =
+        ap (λ b. row_waits window on (mip + 1) (same_row mips part)
+            (cond b (waits_with (awaited part on) (waits_with (awaited part on) waits))
+                (waits_with (awaited part on) waits)))
+            (holds_now all)
+          ∙ ap (row_waits window on (mip + 1) (same_row mips part)) (waits_twice (awaited part on) waits)
+          ∙ row_again (mip + 1) mips waits (holds_next all)
+
+    row_once : (mips : ℕ) (waits : List Wait) → Holds window.first_mip window.end_mip 0 (suc mips)
+        → row_waits window on 0 (same_row (suc mips) part) waits ≡ waits_with (awaited part on) waits
+    row_once mips waits all =
+        ap (λ b. row_waits window on 1 (same_row mips part) (cond b (waits_with (awaited part on) waits) waits))
+            (holds_now all)
+          ∙ row_again 1 mips waits (holds_next all)
+
+    layers_again : (layer layers mips : ℕ) (waits : List Wait) → Holds window.first_layer window.end_layer layer layers
+        → Holds window.first_mip window.end_mip 0 mips
+        → layer_waits window on layer (same_rows layers mips part) (waits_with (awaited part on) waits)
+          ≡ waits_with (awaited part on) waits
+    layers_again _ zero _ _ _ _ = refl
+    layers_again layer (suc layers) mips waits in_layers in_mips =
+        ap (λ b. layer_waits window on (layer + 1) (same_rows layers mips part)
+            (cond b (row_waits window on 0 (same_row mips part) (waits_with (awaited part on) waits))
+              (waits_with (awaited part on) waits))) (holds_now in_layers)
+          ∙ ap (layer_waits window on (layer + 1) (same_rows layers mips part)) (row_again 0 mips waits in_mips)
+          ∙ layers_again (layer + 1) layers mips waits (holds_next in_layers) in_mips
+
+    waits_once : (layers mips : ℕ) (waits : List Wait) → 0 < layers → 0 < mips
+        → Holds window.first_layer window.end_layer 0 layers → Holds window.first_mip window.end_mip 0 mips
+        → layer_waits window on 0 (same_rows layers mips part) waits ≡ waits_with (awaited part on) waits
+    waits_once zero _ _ never _ _ _ = absurd (omega only never)
+    waits_once (suc _) zero _ _ never _ _ = absurd (omega only never)
+    waits_once (suc layers) (suc mips) waits _ _ in_layers in_mips =
+        ap (λ b. layer_waits window on 1 (same_rows layers (suc mips) part)
+            (cond b (row_waits window on 0 (same_row (suc mips) part) waits) waits)) (holds_now in_layers)
+          ∙ ap (layer_waits window on 1 (same_rows layers (suc mips) part)) (row_once mips waits in_mips)
+          ∙ layers_again 1 layers (suc mips) waits (holds_next in_layers) in_mips
+
+  -- ---- Barriers
+
+  row_has : {source : Source} → source_of part step ≡ Some source → (mip mips : ℕ)
+      → RowHas window step source mip (same_row mips part)
+  row_has _ _ zero = tt
+  row_has is mip (suc mips) = (λ _. is, row_has is (mip + 1) mips)
+
+  layers_have : {source : Source} → source_of part step ≡ Some source → (layer layers mips : ℕ)
+      → LayersHave window step source layer (same_rows layers mips part)
+  layers_have _ _ zero _ = tt
+  layers_have is layer (suc layers) mips = (λ _. row_has is 0 mips, layers_have is (layer + 1) layers mips)
+
+  mod _ (resource : ResourceRange) (none : source_of part step ≡ None) where
+    row_needs_none : (layer mip mips : ℕ) → row_barriers resource window step layer mip (same_row mips part) ≡ []
+    row_needs_none _ _ zero = refl
+    row_needs_none layer mip (suc mips) =
+        ap (λ s. cond (within window.first_mip window.end_mip mip)
+            (barrier_if (part_of resource layer mip) s step.after) []
+            ++ row_barriers resource window step layer (mip + 1) (same_row mips part)) none
+          ∙ either_empty (within window.first_mip window.end_mip mip) (row_needs_none layer (mip + 1) mips)
+      where
+        either_empty : (b : Bool) {rest : List Barrier} → rest ≡ [] → cond b [] [] ++ rest ≡ []
+        either_empty true is = is
+        either_empty false is = is
+
+    needs_none : (layer layers mips : ℕ) → layer_barriers resource window step layer (same_rows layers mips part) ≡ []
+    needs_none _ zero _ = refl
+    needs_none layer (suc layers) mips =
+        ap (λ l. cond (within window.first_layer window.end_layer layer) l []
+            ++ layer_barriers resource window step (layer + 1) (same_rows layers mips part))
+                (row_needs_none layer 0 mips)
+          ∙ either_empty (within window.first_layer window.end_layer layer) (needs_none (layer + 1) layers mips)
+      where
+        either_empty : (b : Bool) {rest : List Barrier} → rest ≡ [] → cond b [] [] ++ rest ≡ []
+        either_empty true is = is
+        either_empty false is = is
+
+  one_does : (resource : ResourceRange) (layers mips : ℕ) (found : Option Source) → source_of part step ≡ found
+      → Barriers resource window step (same_rows layers mips part) (barrier_if resource found step.after)
+  one_does resource layers mips None is = inl (sym (needs_none resource is 0 layers mips))
+  one_does _ layers mips (Some source) is = inr (source, layers_have is 0 layers mips, refl)
+
+-- ---- All of it
+
+pub used_as_one : {resource : ResourceRange} {window : Window} {step : Step} {part : Part} {layers mips : ℕ}
+    {waits : List Wait} {barriers : List Barrier} {after : Part} {waits' : List Wait} {barriers' : List Barrier}
+    → IsAll window layers mips → PartUsed resource step part waits barriers after waits' barriers'
+    → PartsUsed resource window step (same_rows layers mips part) waits barriers
+        (same_rows layers mips after) waits' barriers'
+used_as_one {resource} {window} {step} {part} {layers} {mips} {waits} all one =
+    let in_layers = all_within window.first_layer window.end_layer layers all.first_layer all.end_layer in
+    let in_mips = all_within window.first_mip window.end_mip mips all.first_mip all.end_mip in
+    record {
+      accepted = accepts window step part one.accepted 0 layers mips;
+      after_is = ap (same_rows layers mips) one.after_is
+          ∙ sym (afterwards window step part 0 layers mips in_layers in_mips);
+      waits_are = one.waits_are
+        ∙ sym (waits_once window step part step.place.queue layers mips waits all.some_layer all.some_mip in_layers
+            in_mips);
+      more = barrier_if resource (source_of part step) step.after;
+      added = one.barriers_are;
+      barriers_are = one_does window step part resource layers mips (source_of part step) refl;
+    }
+
+-- ---- Building them
+
+pub same_row_pushed : (mips : ℕ) (part : Part) → same_row mips part ++ [ part ] ≡ same_row (suc mips) part
+same_row_pushed zero _ = refl
+same_row_pushed (suc mips) part = ap (λ l. part ∷ l) (same_row_pushed mips part)
+
+pub same_rows_pushed : (layers mips : ℕ) (part : Part)
+    → same_rows layers mips part ++ [ same_row mips part ] ≡ same_rows (suc layers) mips part
+same_rows_pushed zero _ _ = refl
+same_rows_pushed (suc layers) mips part = ap (λ l. same_row mips part ∷ l) (same_rows_pushed layers mips part)

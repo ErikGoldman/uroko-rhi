@@ -1,7 +1,6 @@
 //! What is on the GPU, and what each frame does with it.
 
 use std::sync::Arc;
-use std::thread;
 use std::vec::Vec;
 
 use rhi::backend::{Device, DeviceError};
@@ -11,12 +10,12 @@ use rhi::resource::{
     AddressMode, Buffer, BufferDesc, Compare, ComputePipeline, Filter, Format, GraphicsPipeline, Handle, Sampler,
     SamplerDesc, Texture, TextureDesc,
 };
-use rhi_framegraph::{FrameError, Frames, Gpu, HostError, Object, UploadError};
+use rhi_framegraph::{FrameError, Frames, Gpu, HostError, Object, SettleError, UploadError};
 use rhi_vulkan::VulkanDevice;
 
 use crate::content;
 use crate::math::{along, normalized, orthographic, perspective, Rows};
-use crate::passes::{passes, Drawing, Output};
+use crate::passes::{passes, whole_texture, Drawing, Output};
 
 pub type Graphics = Gpu<VulkanDevice>;
 pub type Loop = Frames<VulkanDevice>;
@@ -39,6 +38,7 @@ pub enum WorldError {
     Upload(UploadError),
     Host(HostError),
     Frame(FrameError),
+    Settle(SettleError),
 }
 
 impl From<DeviceError> for WorldError {
@@ -62,6 +62,12 @@ impl From<HostError> for WorldError {
 impl From<FrameError> for WorldError {
     fn from(error: FrameError) -> WorldError {
         WorldError::Frame(error)
+    }
+}
+
+impl From<SettleError> for WorldError {
+    fn from(error: SettleError) -> WorldError {
+        WorldError::Settle(error)
     }
 }
 
@@ -114,6 +120,8 @@ pub struct World {
     textures: Vec<Handle<Texture>>,
     /// How many of the textures have arrived.
     streamed: u32,
+    /// How many of them any pass may read without listing them.
+    settled: u32,
     shadow_map: Handle<Texture>,
     shadow_sampler: Handle<Sampler>,
     sampler: Handle<Sampler>,
@@ -163,6 +171,7 @@ impl World {
             frame_buffers,
             textures: handles,
             streamed: 0,
+            settled: 0,
             shadow_map: gpu.create_texture(&TextureDesc::flat(SHADOW_SIDE, SHADOW_SIDE, DEPTH))?,
             shadow_sampler: gpu.create_sampler(&shadow)?,
             sampler: gpu.create_sampler(&smooth)?,
@@ -175,14 +184,12 @@ impl World {
         self.streamed as usize == self.textures.len()
     }
 
-    /// Draws the world, recording each pass on a thread of its own.
-    #[unconfined]
     pub fn render(&mut self, output: Output, camera: &Camera, seconds: f32) -> Result<(), WorldError> {
         self.fit(output.size)?;
         self.stream()?;
         let frame_buffer = self.frame_buffers[self.frame % FRAME_BUFFERS];
         self.frames.write_buffer(frame_buffer, 0, &self.frame_bytes(frame_buffer, camera, seconds))?;
-        let drawing = Drawing {
+        let mut drawing = Drawing {
             pipelines: self.pipelines,
             buffers: self.buffers,
             frame_buffer,
@@ -192,17 +199,9 @@ impl World {
             output,
             boxes: self.boxes,
         };
-        let (groups, outline) = self.frames.begin(&passes(&drawing, &self.textures[..self.streamed as usize]), 1)?;
-        let mut workers = Vec::new();
-        for group in groups {
-            let mut recorder = drawing;
-            workers.push(thread::spawn(move || group.record(&mut recorder)));
-        }
-        let mut recorded = Vec::new();
-        for worker in workers {
-            recorded.push(worker.join().expect("recording doesn't panic"));
-        }
-        self.frames.submit(outline, recorded)?;
+        let arrived = &self.textures[self.settled as usize..self.streamed as usize];
+        self.frames.run(&passes(&drawing, arrived), &mut drawing)?;
+        self.settle()?;
         self.frame += 1;
         Ok(())
     }
@@ -228,6 +227,15 @@ impl World {
                 self.frames.upload_texture(&content::texels(self.streamed, mip), region)?;
             }
             self.streamed += 1;
+        }
+        Ok(())
+    }
+
+    /// The frame listed what had arrived, so later ones don't have to.
+    fn settle(&mut self) -> Result<(), WorldError> {
+        while self.settled < self.streamed {
+            self.frames.settle(whole_texture(self.textures[self.settled as usize]))?;
+            self.settled += 1;
         }
         Ok(())
     }

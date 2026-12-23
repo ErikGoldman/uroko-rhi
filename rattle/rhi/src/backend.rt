@@ -113,11 +113,11 @@ pub enum BindlessTable {
 }
 
 pub trait Device {
-    type List: CommandList + Drop;
+    type List: Send + CommandList + Drop;
     /// What a window shows.
     type Surface: Drop;
     /// The memory of command lists for one queue. One thread uses it at a time.
-    type Pool: Drop;
+    type Pool: Send + Drop;
 
     /// That the pool's lists are for the queue.
     ghost Serves: { types.backend-QueueKind → Self-Pool → Type 0 };

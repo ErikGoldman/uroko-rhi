@@ -1,0 +1,441 @@
+//! The parts of a resource, and what a use of some of them needs.
+//!
+//! Most uses are of a whole resource, so most often its parts are all the same, and one is remembered for all of them.
+
+use std::marker::Model;
+use std::vec::Vec;
+
+use rhi::backend::{QueueKind, Wait, WaitScope};
+use rhi::command::{Access, Barrier};
+use rhi::resource::{ResourceRange, TextureRange};
+
+use crate::part::{Part, Place, Source, Step};
+use crate::planner::timeline_of;
+
+/// Some mips of some layers, up to the ends.
+#[derive(Clone, Copy)]
+pub struct Window {
+    pub first_mip: u32,
+    pub end_mip: u32,
+    pub first_layer: u32,
+    pub end_layer: u32,
+}
+
+/// The parts of the range, unless it is empty or its ends are beyond any.
+pub fn window_of(range: ResourceRange) -> Option<Window>
+    ensures { (window : _) → result ≡ Some window → specs.IsWindow range window }
+{
+    let range = rhi_semantics::range(range);
+    let Some(end_mip) = range.first_mip.checked_add(range.mips) else { return None };
+    let Some(end_layer) = range.first_layer.checked_add(range.layers) else { return None };
+    if range.mips == 0 || range.layers == 0 {
+        return None;
+    }
+    Some(Window { first_mip: range.first_mip, end_mip, first_layer: range.first_layer, end_layer })
+}
+
+fn within(first: u32, end: u32, index: usize) -> bool
+    ensures { result ≡ specs.within first end index }
+{
+    first as usize <= index && index < end as usize
+}
+
+/// By layer and then by mip.
+#[derive(Drop)]
+pub struct Grid {
+    cells: Cells,
+}
+
+#[derive(Drop)]
+enum Cells {
+    Same { part: Part, layers: usize, mips: usize },
+    Each(Vec<Vec<Part>>),
+}
+
+impl Model for Grid {
+    ghost Value = { List (List types.part-Part) };
+    ghost Grid = { λ cells. specs.rows cells };
+}
+
+impl Grid {
+    pub fn same(part: Part, layers: usize, mips: usize) -> Grid
+        ensures { result ≡ specs.same_rows layers mips part }
+    {
+        Grid { cells: Cells::Same { part, layers, mips } }
+    }
+
+    fn of(rows: Vec<Vec<Part>>) -> Grid
+        ensures { result ≡ rows }
+    {
+        match sameness(&rows) {
+            Some(grid) => grid,
+            None => Grid { cells: Cells::Each(rows) },
+        }
+    }
+
+    pub fn layers(&self) -> usize {
+        match &self.cells {
+            Cells::Same { layers, .. } => *layers,
+            Cells::Each(rows) => rows.len(),
+        }
+    }
+
+    /// The part, if there is just one.
+    pub fn only(&self) -> Option<Part>
+        ensures { (part : _) → result ≡ Some part → self.now ≡ [ [ part ] ] }
+    {
+        match &self.cells {
+            Cells::Same { part, layers: 1, mips: 1 } => Some(*part),
+            _ => None,
+        }
+    }
+
+    /// The part, if all are the same, and how many layers and mips there are.
+    pub fn uniform(&self) -> Option<(Part, usize, usize)>
+        ensures { (same : _) → result ≡ Some same → self.now ≡ specs.same_rows same.1 same.2 same.0 }
+    {
+        match &self.cells {
+            Cells::Same { part, layers, mips } => Some((*part, *layers, *mips)),
+            Cells::Each(_) => None,
+        }
+    }
+
+    /// Plans a use: adds what its submission has to wait for and the barriers that it needs, and gives the parts as they
+    /// are after it. If a part can't have the access, it gives that one.
+    pub fn plan(
+        &self,
+        resource: ResourceRange,
+        window: Window,
+        step: &Step,
+        waits: &mut Vec<Wait>,
+        barriers: &mut Vec<Barrier>,
+    ) -> Result<Grid, Part>
+        ensures {
+            (after : _) → result ≡ Ok after
+              → specs.PartsUsed resource window step.now self.now waits.old barriers.old after waits.new barriers.new
+        }
+    {
+        match &self.cells {
+            Cells::Same { part, layers, mips } => {
+                if window.is_all(*layers, *mips) {
+                    let after = plan_same(part, resource, step, waits, barriers)?;
+                    return Ok(Grid::same(after, *layers, *mips));
+                }
+                let after = plan_each(&same_rows(part, *layers, *mips), resource, window, step, waits, barriers)?;
+                Ok(Grid::of(after))
+            }
+            Cells::Each(rows) => Ok(Grid::of(plan_each(rows, resource, window, step, waits, barriers)?)),
+        }
+    }
+}
+
+impl Window {
+    pub fn is_all(&self, layers: usize, mips: usize) -> bool
+        ensures { result ≡ true → specs.IsAll self.now layers mips }
+    {
+        self.first_layer == 0
+            && self.end_layer as usize == layers
+            && self.end_layer != 0
+            && self.first_mip == 0
+            && self.end_mip as usize == mips
+            && self.end_mip != 0
+    }
+}
+
+fn same_rows(part: &Part, layers: usize, mips: usize) -> Vec<Vec<Part>>
+    ensures { result ≡ specs.same_rows layers mips part.now }
+{
+    let mut rows = Vec::new();
+    for _layer in 0..layers {
+        rows.push(same_row(part, mips));
+    }
+    rows
+}
+
+fn same_row(part: &Part, mips: usize) -> Vec<Part>
+    ensures { result ≡ specs.same_row mips part.now }
+{
+    let mut row = Vec::new();
+    for _mip in 0..mips {
+        row.push(*part);
+    }
+    row
+}
+
+/// The rows as a grid of one part, if they have only that one.
+fn sameness(rows: &Vec<Vec<Part>>) -> Option<Grid>
+    ensures { (grid : _) → result ≡ Some grid → grid ≡ rows.now }
+{
+    let first = rows.first()?;
+    let part = *first.first()?;
+    let mips = first.len();
+    let mut layers = 0;
+    for row in rows {
+        if !is_same_row(row, part, mips) {
+            return None;
+        }
+        layers += 1;
+    }
+    Some(Grid::same(part, layers, mips))
+}
+
+fn is_same_row(row: &Vec<Part>, part: Part, mips: usize) -> bool
+    ensures { result ≡ true → row.now ≡ specs.same_row mips part }
+{
+    let mut count = 0;
+    for other in row {
+        if *other != part {
+            return false;
+        }
+        count += 1;
+    }
+    count == mips
+}
+
+/// Plans a use of all of the parts, which are all this one. Gives what they are after it.
+fn plan_same(
+    part: &Part,
+    resource: ResourceRange,
+    step: &Step,
+    waits: &mut Vec<Wait>,
+    barriers: &mut Vec<Barrier>,
+) -> Result<Part, Part>
+    ensures {
+        (after : _) → result ≡ Ok after
+          → specs.PartUsed resource step.now part.now waits.old barriers.old after waits.new barriers.new
+    }
+{
+    if part.refuses(step.access) {
+        return Err(*part);
+    }
+    await_part(waits, part.awaited(step.place.queue));
+    if let Some(source) = part.source(step) {
+        barriers.push(barrier(resource, source, step.after));
+    }
+    Ok(part.after(step))
+}
+
+fn plan_each(
+    rows: &Vec<Vec<Part>>,
+    resource: ResourceRange,
+    window: Window,
+    step: &Step,
+    waits: &mut Vec<Wait>,
+    barriers: &mut Vec<Barrier>,
+) -> Result<Vec<Vec<Part>>, Part>
+    ensures {
+        (after : _) → result ≡ Ok after
+          → specs.PartsUsed resource window step.now rows.now waits.old barriers.old after waits.new barriers.new
+    }
+{
+    if let Some(part) = refusing(rows, window, step.access) {
+        return Err(part);
+    }
+    await_rows(waits, rows, window, step.place.queue);
+    let mut needed = barriers_between(rows, resource, window, step);
+    barriers.append(&mut needed);
+    Ok(rows_after(rows, window, step))
+}
+
+/// The first part of the window that can't have the access.
+fn refusing(rows: &Vec<Vec<Part>>, window: Window, access: Access) -> Option<Part>
+    ensures { result ≡ None → specs.no_layer_refuses window access 0 rows.now ≡ true }
+{
+    let mut layer = 0;
+    for row in rows {
+        if within(window.first_layer, window.end_layer, layer) {
+            if let Some(part) = refusing_in(row, window, access) {
+                return Some(part);
+            }
+        }
+        layer += 1;
+    }
+    None
+}
+
+/// Makes the submission wait for each other queue's that has used a part of the window.
+fn await_rows(waits: &mut Vec<Wait>, rows: &Vec<Vec<Part>>, window: Window, queue: QueueKind)
+    ensures { waits.new ≡ specs.layer_waits window queue 0 rows.now waits.old }
+{
+    let mut layer = 0;
+    for row in rows {
+        if within(window.first_layer, window.end_layer, layer) {
+            await_row(waits, row, window, queue);
+        }
+        layer += 1;
+    }
+}
+
+/// The barriers that the use needs: one if all of the parts need the same, or else one for each.
+fn barriers_between(rows: &Vec<Vec<Part>>, resource: ResourceRange, window: Window, step: &Step) -> Vec<Barrier>
+    ensures { specs.Barriers resource window step.now rows.now result }
+{
+    let mut barriers = Vec::new();
+    let mut layer = 0;
+    for row in rows {
+        if within(window.first_layer, window.end_layer, layer) {
+            row_barriers(&mut barriers, row, resource, window, layer as u32, step);
+        }
+        layer += 1;
+    }
+    let Some(first) = barriers.first() else { return barriers };
+    let source = Source { before: first.before, is_waited_for: first.is_waited_for };
+    if !all_have(rows, window, step, source) {
+        return barriers;
+    }
+    let mut one = Vec::new();
+    one.push(barrier(resource, source, step.after));
+    one
+}
+
+fn all_have(rows: &Vec<Vec<Part>>, window: Window, step: &Step, source: Source) -> bool
+    ensures { result ≡ true → specs.LayersHave window step.now source 0 rows.now }
+{
+    let mut layer = 0;
+    for row in rows {
+        if within(window.first_layer, window.end_layer, layer) && !row_has(row, window, step, source) {
+            return false;
+        }
+        layer += 1;
+    }
+    true
+}
+
+/// The parts once the use is planned.
+fn rows_after(rows: &Vec<Vec<Part>>, window: Window, step: &Step) -> Vec<Vec<Part>>
+    ensures { result ≡ specs.layers_after window step.now 0 rows.now }
+{
+    let mut after = Vec::new();
+    let mut layer = 0;
+    for row in rows {
+        after.push(row_after(row, within(window.first_layer, window.end_layer, layer), window, step));
+        layer += 1;
+    }
+    after
+}
+
+fn refusing_in(row: &Vec<Part>, window: Window, access: Access) -> Option<Part>
+    ensures { result ≡ None → specs.no_part_refuses window access 0 row.now ≡ true }
+{
+    let mut mip = 0;
+    for part in row {
+        if within(window.first_mip, window.end_mip, mip) && part.refuses(access) {
+            return Some(*part);
+        }
+        mip += 1;
+    }
+    None
+}
+
+fn await_row(waits: &mut Vec<Wait>, row: &Vec<Part>, window: Window, queue: QueueKind)
+    ensures { waits.new ≡ specs.row_waits window queue 0 row.now waits.old }
+{
+    let mut mip = 0;
+    for part in row {
+        if within(window.first_mip, window.end_mip, mip) {
+            await_part(waits, part.awaited(queue));
+        }
+        mip += 1;
+    }
+}
+
+fn await_part(waits: &mut Vec<Wait>, awaited: Option<Place>)
+    ensures { waits.new ≡ specs.waits_with awaited waits.old }
+{
+    let Some(place) = awaited else { return };
+    let needed = Wait { timeline: timeline_of(place.queue), value: place.value, scope: WaitScope::Everything };
+    if !is_waited_for(waits, needed) {
+        waits.push(needed);
+    }
+}
+
+/// Whether some wait does for this one. A wait for a value is also one for each lower value.
+fn is_waited_for(waits: &Vec<Wait>, needed: Wait) -> bool
+    ensures { result ≡ specs.is_waited_for waits.now needed }
+{
+    for wait in waits {
+        if wait.timeline == needed.timeline && needed.value <= wait.value && holds_everything(wait.scope) {
+            return true;
+        }
+    }
+    false
+}
+
+fn holds_everything(scope: WaitScope) -> bool
+    ensures { result ≡ specs.holds_everything scope }
+{
+    scope == WaitScope::Everything
+}
+
+fn row_barriers(
+    barriers: &mut Vec<Barrier>,
+    row: &Vec<Part>,
+    resource: ResourceRange,
+    window: Window,
+    layer: u32,
+    step: &Step,
+)
+    ensures { barriers.new ≡ barriers.old ++ specs.row_barriers resource window step.now layer 0 row.now }
+{
+    let mut mip = 0;
+    for part in row {
+        if within(window.first_mip, window.end_mip, mip) {
+            if let Some(source) = part.source(step) {
+                barriers.push(barrier(part_of(resource, layer, mip as u32), source, step.after));
+            }
+        }
+        mip += 1;
+    }
+}
+
+fn barrier(resource: ResourceRange, source: Source, after: Access) -> Barrier
+    ensures { result ≡ specs.barrier_after resource source after }
+{
+    Barrier { resource, before: source.before, after, is_waited_for: source.is_waited_for }
+}
+
+fn part_of(resource: ResourceRange, layer: u32, mip: u32) -> ResourceRange
+    ensures { result ≡ specs.part_of resource layer mip }
+{
+    match resource {
+        ResourceRange::Buffer(buffer) => ResourceRange::Buffer(buffer),
+        ResourceRange::Texture(range) => ResourceRange::Texture(TextureRange {
+            texture: range.texture,
+            first_mip: mip,
+            mips: 1,
+            first_layer: layer,
+            layers: 1,
+        }),
+    }
+}
+
+fn row_has(row: &Vec<Part>, window: Window, step: &Step, source: Source) -> bool
+    ensures { result ≡ true → specs.RowHas window step.now source 0 row.now }
+{
+    let mut mip = 0;
+    for part in row {
+        if within(window.first_mip, window.end_mip, mip) && !is_source(part.source(step), source) {
+            return false;
+        }
+        mip += 1;
+    }
+    true
+}
+
+fn is_source(found: Option<Source>, source: Source) -> bool
+    ensures { result ≡ true → found ≡ Some source }
+{
+    found == Some(source)
+}
+
+fn row_after(row: &Vec<Part>, is_used: bool, window: Window, step: &Step) -> Vec<Part>
+    ensures { result ≡ specs.row_after is_used window step.now 0 row.now }
+{
+    let mut after = Vec::new();
+    let mut mip = 0;
+    for part in row {
+        after.push(if is_used && within(window.first_mip, window.end_mip, mip) { part.after(step) } else { *part });
+        mip += 1;
+    }
+    after
+}
