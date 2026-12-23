@@ -10,9 +10,12 @@ use rhi::command::{
 use rhi::resource::{BufferRange, ComputePipeline, GraphicsPipeline, Handle, ResourceRange};
 use rhi_model::Queue;
 
+use crate::commands::{BufferCopy, CommandBuffer};
 use crate::device::Shared;
 use crate::lowering;
-use crate::shim::{self, check, BufferBarrier, ImageBarrier, ImageCopy};
+use crate::shim::{self, check, BufferBarrier, ImageBarrier, ImageCopy, Object};
+
+ghost { from Rattle.rhi_vulkan.specs.Commands use Begin, Holds };
 
 pub struct VulkanPool {
     shared: Arc<Shared>,
@@ -28,43 +31,53 @@ impl Drop for VulkanPool {
 }
 
 impl VulkanPool {
-    pub(crate) fn new(shared: Arc<Shared>, queue: u32) -> Result<VulkanPool, DeviceError> {
+    pub(crate) fn new(shared: Arc<Shared>, queue: u32) -> Result<VulkanPool, DeviceError>
+        ensures { (made : _) → result ≡ Ok made → made.queue ≡ queue }
+    {
         let mut pool = 0;
         check(shim::shim_create_pool(shared.device, queue, &mut pool))?;
         Ok(VulkanPool { shared, pool, queue })
     }
 
-    pub(crate) fn reset(&mut self) -> Result<(), DeviceError> {
+    pub(crate) fn reset(&mut self) -> Result<(), DeviceError>
+        ensures { self.new.queue ≡ self.old.queue }
+    {
         check(shim::shim_reset_pool(self.shared.device, self.pool))
     }
 
-    pub(crate) fn begin(&mut self) -> Result<VulkanList, DeviceError> {
-        let mut list = 0;
-        check(shim::shim_begin_list(self.shared.device, self.pool, self.queue, &mut list))?;
-        Ok(VulkanList { shared: self.shared.clone(), list })
+    pub(crate) fn begin(&mut self) -> Result<VulkanList, DeviceError>
+        ensures kept { self.new.queue ≡ self.old.queue }
+        ensures begun {
+            (begun : _) → result ≡ Ok begun → Holds begun.commands [ Begin self.old.queue ]
+        }
+    {
+        let commands = CommandBuffer::begin(self.shared.device, self.pool, self.queue)?;
+        Ok(VulkanList { shared: self.shared.clone(), commands })
     }
 }
 
-/// Its memory is the pool's, so dropping it frees nothing.
 #[derive(Drop)]
 pub struct VulkanList {
     shared: Arc<Shared>,
-    list: u64,
+    commands: CommandBuffer,
 }
 
 impl VulkanList {
-    pub(crate) fn finish(&self) -> Result<u64, DeviceError> {
-        check(shim::shim_end_list(self.shared.device, self.list))?;
-        Ok(self.list)
+    pub(crate) fn finish(&self) -> Result<u64, DeviceError>
+        ensures { (ended : _) → result ≡ Ok ended → ended ≡ self.now.commands.handle }
+    {
+        self.commands.end()
     }
 
     /// A range past the buffer's end would let the GPU reach other memory.
-    fn buffer(&self, range: BufferRange) -> u64 {
-        let buffer = self.shared.buffers.get(range.buffer.key.index);
+    fn buffer(&self, range: BufferRange) -> Object
+        ensures { result.slot ≡ range.buffer.key.index }
+    {
+        let (object, buffer) = self.shared.buffer(range.buffer.key.index);
         if !buffer.has(range.offset, range.size) {
             panic!("the range goes past the buffer's end");
         }
-        buffer.native.buffer
+        object
     }
 
     fn attachment(&self, from: &Attachment, use_as: Access) -> shim::Attachment {
@@ -90,8 +103,10 @@ impl VulkanList {
         }
     }
 
-    fn image_copy(&self, buffer: BufferRange, region: &TextureRegion) -> ImageCopy {
-        let texture = self.shared.textures.get(region.view.texture.key.index);
+    fn image_copy(&self, buffer: BufferRange, region: &TextureRegion) -> ImageCopy
+        ensures { specs.commands.CopiesBetween buffer region.now result }
+    {
+        let (image, texture) = self.shared.texture(region.view.texture.key.index);
         if !texture.has(region) {
             panic!("the region goes past the texture's edge");
         }
@@ -100,7 +115,7 @@ impl VulkanList {
         }
         ImageCopy {
             buffer: self.buffer(buffer),
-            image: texture.native.image,
+            image,
             buffer_offset: buffer.offset,
             aspect: lowering::aspect(texture.desc.format),
             mip: region.view.mip,
@@ -117,8 +132,8 @@ fn length_of(range: &Range<u32>) -> u32 {
 }
 
 impl CommandList for VulkanList {
-    ghost Fresh = { λ _. ⊤ };
-    ghost Adds = { λ _ _ _. ⊤ };
+    ghost Fresh = { λ queue list. Holds list.commands [ Begin (specs.queue_index queue) ] };
+    ghost Adds = { λ before steps after. specs.commands.Adds before.commands steps after.commands };
 
     fn begin_rendering(&mut self, desc: &RenderingDesc) {
         let mut colors = Vec::new();
@@ -130,17 +145,15 @@ impl CommandList for VulkanList {
             let use_as = if desc.depth_read_only { Access::DepthRead } else { Access::DepthWrite(attachment.load) };
             depth.push(self.attachment(attachment, use_as));
         }
-        shim::shim_begin_rendering(self.shared.device, self.list, desc.width, desc.height, &colors, &depth);
+        self.commands.begin_rendering(desc.width, desc.height, &colors, &depth);
     }
 
     fn end_rendering(&mut self) {
-        shim::shim_end_rendering(self.shared.device, self.list);
+        self.commands.end_rendering();
     }
 
     fn set_viewport(&mut self, viewport: &Viewport) {
-        shim::shim_set_viewport(
-            self.shared.device,
-            self.list,
+        self.commands.set_viewport(
             viewport.left,
             viewport.top,
             viewport.width,
@@ -151,79 +164,76 @@ impl CommandList for VulkanList {
     }
 
     fn set_scissor(&mut self, area: &Scissor) {
-        shim::shim_set_scissor(self.shared.device, self.list, area.left, area.top, area.width, area.height);
+        self.commands.set_scissor(area.left, area.top, area.width, area.height);
     }
 
     fn set_graphics_pipeline(&mut self, pipeline: Handle<GraphicsPipeline>) {
         let native = self.shared.graphics_pipelines.get(pipeline.key.index);
-        shim::shim_bind_pipeline(self.shared.device, self.list, false, native);
+        self.commands.bind_pipeline(false, native);
     }
 
     fn set_compute_pipeline(&mut self, pipeline: Handle<ComputePipeline>) {
         let native = self.shared.compute_pipelines.get(pipeline.key.index);
-        shim::shim_bind_pipeline(self.shared.device, self.list, true, native);
+        self.commands.bind_pipeline(true, native);
     }
 
     fn set_index_buffer(&mut self, indices: BufferRange, format: IndexFormat) {
         let wide = format == IndexFormat::U32;
-        shim::shim_bind_index_buffer(self.shared.device, self.list, self.buffer(indices), indices.offset, wide);
+        self.commands.bind_index_buffer(self.buffer(indices).handle(), indices.offset, wide);
     }
 
     fn push_constants(&mut self, bytes: &[u8]) {
-        shim::shim_push_constants(self.shared.device, self.list, bytes);
+        self.commands.push_constants(bytes);
     }
 
     fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
         let (count, repeats) = (length_of(&vertices), length_of(&instances));
-        shim::shim_draw(self.shared.device, self.list, vertices.start, count, instances.start, repeats);
+        self.commands.draw(vertices.start, count, instances.start, repeats);
     }
 
     fn draw_indexed(&mut self, indices: Range<u32>, base: i32, instances: Range<u32>) {
         let (count, repeats) = (length_of(&indices), length_of(&instances));
-        shim::shim_draw_indexed(self.shared.device, self.list, indices.start, count, base, instances.start, repeats);
+        self.commands.draw_indexed(indices.start, count, base, instances.start, repeats);
     }
 
     fn draw_indexed_indirect_count(&mut self, args: BufferRange, count: BufferRange, max: u32) {
-        shim::shim_draw_indexed_indirect_count(
-            self.shared.device,
-            self.list,
-            self.buffer(args),
+        self.commands.draw_indexed_indirect_count(
+            self.buffer(args).handle(),
             args.offset,
-            self.buffer(count),
+            self.buffer(count).handle(),
             count.offset,
             max,
         );
     }
 
     fn dispatch(&mut self, groups: [u32; 3]) {
-        shim::shim_dispatch(self.shared.device, self.list, groups[0], groups[1], groups[2]);
+        self.commands.dispatch(groups);
     }
 
     fn dispatch_indirect(&mut self, args: BufferRange) {
-        shim::shim_dispatch_indirect(self.shared.device, self.list, self.buffer(args), args.offset);
+        self.commands.dispatch_indirect(self.buffer(args).handle(), args.offset);
     }
 
     fn copy_buffer(&mut self, source: BufferRange, destination: BufferRange) {
         if source.size != destination.size {
             panic!("a copy's ranges have to be of one size");
         }
-        shim::shim_copy_buffer(
-            self.shared.device,
-            self.list,
-            self.buffer(source),
-            source.offset,
-            self.buffer(destination),
-            destination.offset,
-            source.size,
-        );
+        let copy = BufferCopy {
+            source: self.buffer(source),
+            source_offset: source.offset,
+            destination: self.buffer(destination),
+            destination_offset: destination.offset,
+            size: source.size,
+        };
+        self.commands.copy_buffer(copy);
     }
 
     fn copy_buffer_to_texture(&mut self, source: BufferRange, destination: &TextureRegion) {
-        shim::shim_copy_buffer_to_image(self.shared.device, self.list, &self.image_copy(source, destination));
+        self.commands.copy_buffer_to_image(self.image_copy(source, destination));
     }
 
     fn copy_texture_to_buffer(&mut self, source: &TextureRegion, destination: BufferRange) {
-        shim::shim_copy_image_to_buffer(self.shared.device, self.list, &self.image_copy(destination, source));
+        self.commands.copy_image_to_buffer(self.image_copy(destination, source));
     }
 
     fn barrier(&mut self, barriers: &[Barrier]) {
@@ -238,16 +248,16 @@ impl CommandList for VulkanList {
             let destination_access = lowering::accesses(meant.destination_access);
             match barrier.resource {
                 ResourceRange::Buffer(buffer) => buffers.push(BufferBarrier {
-                    buffer: self.shared.buffers.get(buffer.key.index).native.buffer,
+                    buffer: self.shared.buffer(buffer.key.index).0,
                     source_stages,
                     source_access,
                     destination_stages,
                     destination_access,
                 }),
                 ResourceRange::Texture(range) => {
-                    let texture = self.shared.textures.get(range.texture.key.index);
+                    let (image, texture) = self.shared.texture(range.texture.key.index);
                     images.push(ImageBarrier {
-                        image: texture.native.image,
+                        image,
                         source_stages,
                         source_access,
                         destination_stages,
@@ -264,7 +274,7 @@ impl CommandList for VulkanList {
                 }
             }
         }
-        shim::shim_barriers(self.shared.device, self.list, &buffers, &images);
+        self.commands.barriers(buffers, images);
     }
 
     fn declare_shader_access(&mut self, _uses: &[Use]) {}

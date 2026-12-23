@@ -1,0 +1,60 @@
+-- No two commands are written alike, so the ghost record says exactly which were recorded.
+
+from RattleGenerated.Prelude use List, [], refl, ℕ, ◌∷◌, ◌≡◌
+from Rattle.rhi_vulkan.specs.Commands use
+    Begin, Command, CopyBuffer, CopyBufferToImage, CopyImageToBuffer, PipelineBarrier, Work, numbers,
+    write_buffer_barrier, write_buffer_copy, write_image_barrier, write_image_copy, write_object, written
+from Rattle.rhi_vulkan.types use
+    commands-BufferCopy as BufferCopy, shim-BufferBarrier as BufferBarrier, shim-ImageBarrier as ImageBarrier,
+    shim-ImageCopy as ImageCopy, shim-Object as Object
+from RattleOwnership.Model use Model, left_of, listed, number, number_of, pair, right_of
+from std.List use map
+from std.Path use ap, ◌∙◌
+
+all_same : {A : Type 0} (write : A → Model) → ((a b : A) → write a ≡ write b → a ≡ b)
+    → (some others : List A) → listed (map write some) ≡ listed (map write others) → some ≡ others
+all_same _ _ [] [] _ = refl
+all_same _ _ [] (_ ∷ _) alike = absurd (grind only (alike))
+all_same _ _ (_ ∷ _) [] alike = absurd (grind only (alike))
+all_same write one (a ∷ some) (b ∷ others) alike =
+    let first : a ≡ b = one a b (ap left_of alike) in
+    let rest : some ≡ others = all_same write one some others (ap right_of alike) in
+    grind only (first, rest)
+
+numbers_same : (some others : List ℕ) → numbers some ≡ numbers others → some ≡ others
+numbers_same = all_same number (λ _ _ alike. ap number_of alike)
+
+object_same : (a b : Object) → write_object a ≡ write_object b → a ≡ b
+object_same a b alike = grind only (alike)
+
+buffer_barrier_same : (a b : BufferBarrier) → write_buffer_barrier a ≡ write_buffer_barrier b → a ≡ b
+buffer_barrier_same a b alike = grind only (alike)
+
+image_barrier_same : (a b : ImageBarrier) → write_image_barrier a ≡ write_image_barrier b → a ≡ b
+image_barrier_same a b alike = grind only (alike)
+
+buffer_copy_same : (a b : BufferCopy) → write_buffer_copy a ≡ write_buffer_copy b → a ≡ b
+buffer_copy_same a b alike = grind only (alike)
+
+image_copy_same : (a b : ImageCopy) → write_image_copy a ≡ write_image_copy b → a ≡ b
+image_copy_same a b alike =
+    let places = ap (λ m. right_of (right_of m)) alike in
+    let origin : a.origin ≡ b.origin = numbers_same _ _ (ap left_of places) in
+    let size : a.size ≡ b.size = numbers_same _ _ (ap right_of places) in
+    grind only (alike, origin, size)
+
+pub written_same : (a b : Command) → written a ≡ written b → a ≡ b
+written_same (Begin _) (Begin _) alike = grind only (alike)
+written_same (PipelineBarrier buffers images) (PipelineBarrier buffers' images') alike =
+    let of_buffers : buffers ≡ buffers' =
+      all_same write_buffer_barrier buffer_barrier_same _ _ (ap (λ m. left_of (right_of m)) alike) in
+    let of_images : images ≡ images' =
+      all_same write_image_barrier image_barrier_same _ _ (ap (λ m. right_of (right_of m)) alike) in
+    grind only (of_buffers, of_images)
+written_same (CopyBuffer a) (CopyBuffer b) alike = ap CopyBuffer (buffer_copy_same a b (ap right_of alike))
+written_same (CopyBufferToImage a) (CopyBufferToImage b) alike =
+    ap CopyBufferToImage (image_copy_same a b (ap right_of alike))
+written_same (CopyImageToBuffer a) (CopyImageToBuffer b) alike =
+    ap CopyImageToBuffer (image_copy_same a b (ap right_of alike))
+written_same Work Work _ = refl
+written_same a b alike = absurd (grind only (alike))

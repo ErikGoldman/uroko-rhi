@@ -83,10 +83,33 @@ pub struct ImageDesc {
     pub aspect: u32,
 }
 
+/// One of Vulkan's objects, and the slot that the RHI knows it by. C reads only the handle. The slot is for the proofs,
+/// which can't tell whose a handle is, so only the functions that look one up may make this.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Object {
+    handle: u64,
+    slot: u64,
+}
+
+impl Object {
+    pub fn found(handle: u64, slot: u32) -> Object
+        ensures { result.slot ≡ slot }
+    {
+        Object { handle, slot: slot as u64 }
+    }
+
+    pub fn handle(&self) -> u64
+        ensures { result ≡ self.now.handle }
+    {
+        self.handle
+    }
+}
+
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct BufferBarrier {
-    pub buffer: u64,
+    pub buffer: Object,
     pub source_stages: u64,
     pub source_access: u64,
     pub destination_stages: u64,
@@ -96,7 +119,7 @@ pub struct BufferBarrier {
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct ImageBarrier {
-    pub image: u64,
+    pub image: Object,
     pub source_stages: u64,
     pub source_access: u64,
     pub destination_stages: u64,
@@ -126,8 +149,8 @@ pub struct Attachment {
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct ImageCopy {
-    pub buffer: u64,
-    pub image: u64,
+    pub buffer: Object,
+    pub image: Object,
     pub buffer_offset: u64,
     pub aspect: u32,
     pub mip: u32,
@@ -193,7 +216,7 @@ pub struct SurfaceImage {
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct SemaphorePoint {
-    pub semaphore: u64,
+    pub semaphore: Object,
     pub value: u64,
     pub stages: u64,
 }

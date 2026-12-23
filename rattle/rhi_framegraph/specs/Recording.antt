@@ -7,7 +7,8 @@ from Rattle.rhi.types use
     CopyDst, CopySrc, Transfer, backend-QueueKind as QueueKind, backend-Submission as Submission, command-Use as Use
 from Rattle.rhi_framegraph.specs.Planning use joined
 from Rattle.rhi_framegraph.types use
-    planner-Batch as Batch, planner-Pass as Pass, planner-PlannedPass as PlannedPass, recording-GroupPass as GroupPass,
+    planner-Batch as Batch, planner-Pass as Pass, planner-PlannedPass as PlannedPass, recording-Chunk as Chunk,
+    recording-GroupPass as GroupPass,
     recording-Order as Order, uploads-Destination as Destination, uploads-Upload as Upload
 from Rattle.rhi_framegraph.types.uploads-Destination use Buffer as ToBuffer, Texture as ToTexture
 from native.List use get_elem?
@@ -31,15 +32,13 @@ pub record PassAdded {L : Type 0} (Adds : Adding L) (before : L) (planned : Plan
   pub barriers : Adds before (synced planned.barriers) now
   pub works : Works Adds now uses after
 
--- The list has these passes and nothing else.
-pub data Holds {L : Type 0} (Fresh : L → Type 0) (Adds : Adding L) : List PlannedPass → List (List Use) → L → Type 0 where
-  empty : {list : L} → Fresh list → Holds Fresh Adds [] [] list
+-- The list has these passes and nothing else. What each did is as `Did` asks.
+pub data Holds {L : Type 0} (Fresh : L → Type 0) (Adds : Adding L) (Did : PlannedPass → List Use → Type 0)
+    : List PlannedPass → List (List Use) → L → Type 0 where
+  empty : {list : L} → Fresh list → Holds Fresh Adds Did [] [] list
   another : {passes : List PlannedPass} {made : List (List Use)} {now after : L} (planned : PlannedPass)
-      (uses : List Use) → Holds Fresh Adds passes made now → PassAdded Adds now planned uses after
-      → Holds Fresh Adds (passes ++ [ planned ]) (made ++ [ uses ]) after
-
-abbrev pub Held : {L : Type 0} → (L → Type 0) → Adding L → List PlannedPass → L → Type 0
-Held Fresh Adds passes list = (made : List (List Use)) × Holds Fresh Adds passes made list
+      (uses : List Use) → Holds Fresh Adds Did passes made now → PassAdded Adds now planned uses after
+      → Did planned uses → Holds Fresh Adds Did (passes ++ [ planned ]) (made ++ [ uses ]) after
 
 -- ---- Uploads
 
@@ -53,18 +52,40 @@ upload_uses upload = [ buffer_use upload.from CopySrc, destination_use upload.to
 abbrev pub steps_of_upload : Upload → List Step
 steps_of_upload upload = touched (upload_uses upload)
 
-abbrev pub IsUpload : Pass → Type 0
-IsUpload pass = (upload : Upload) × (pass.queue ≡ Transfer) × (pass.uses ≡ upload_uses upload)
+abbrev pub upload_passes : List Upload → List Pass
+upload_passes [] = []
+upload_passes (first ∷ rest) = record { queue = Transfer; uses = upload_uses first } ∷ upload_passes rest
 
--- ---- Groups
+-- A pass that is an upload does its copy. The uploads are the first of the frame's passes.
+abbrev pub Uploads : List Upload → PlannedPass → List Use → Type 0
+Uploads uploads planned uses =
+    (upload : Upload) → get_elem? uploads planned.pass ≡ Some upload → uses ≡ upload_uses upload
+
+-- What a list for the queue holds, by the relations of its backend.
+abbrev pub Holding : Type 0 → Type 1
+Holding L = QueueKind → List PlannedPass → L → Type 0
+
+abbrev pub Held : {L : Type 0} → (QueueKind → L → Type 0) → Adding L → List Upload → Holding L
+Held Fresh Adds uploads on passes list = (made : List (List Use)) × Holds (Fresh on) Adds (Uploads uploads) passes made list
+
+-- ---- Chunks
 
 abbrev pub planned_in : List GroupPass → List PlannedPass
 planned_in [] = []
 planned_in (first ∷ rest) = first.planned ∷ planned_in rest
 
--- The group is the one at its place.
-abbrev pub IsAt : List (List PlannedPass) → (index : ℕ) → List GroupPass → Type 0
-IsAt chunks index passes = get_elem? chunks index ≡ Some (planned_in passes)
+abbrev pub planned_of : List Chunk → List (List PlannedPass)
+planned_of [] = []
+planned_of (first ∷ rest) = planned_in first.passes ∷ planned_of rest
+
+-- An empty list for the chunk at that place.
+abbrev pub Begun : {L : Type 0} → (QueueKind → L → Type 0) → List Chunk → (index : ℕ) → QueueKind → L → Type 0
+Begun Fresh chunks index queue list =
+    (chunk : Chunk) × (get_elem? chunks index ≡ Some chunk) × (chunk.queue ≡ queue) × Fresh queue list
+
+abbrev pub HeldAt : {L : Type 0} → Holding L → List Chunk → (index : ℕ) → L → Type 0
+HeldAt H chunks index list =
+    (chunk : Chunk) × (get_elem? chunks index ≡ Some chunk) × H chunk.queue (planned_in chunk.passes) list
 
 -- ---- Orders
 
@@ -72,21 +93,20 @@ abbrev pub HeldBy : {L : Type 0} → (List PlannedPass → L → Type 0) → Lis
 HeldBy _ passes None = passes ≡ []
 HeldBy Holds_ passes (Some list) = Holds_ passes list
 
-pub record OrderOf {L : Type 0} (Holds_ : List PlannedPass → L → Type 0) (order : Order L)
-    (own : List (List PlannedPass)) (batch : Batch) : Type 0 where
+pub record OrderOf {L : Type 0} (H : Holding L) (order : Order L) (own : List Chunk) (batch : Batch) : Type 0 where
   pub uploaded : List PlannedPass
-  pub uploads_held : HeldBy Holds_ uploaded order.uploads
+  pub uploads_held : HeldBy (H batch.queue) uploaded order.uploads
   pub groups_are : order.groups ≡ length own
-  pub passes_are : batch.passes ≡ uploaded ++ joined own
+  pub queues_are : All (λ chunk. chunk.queue ≡ batch.queue) own
+  pub passes_are : batch.passes ≡ uploaded ++ joined (planned_of own)
   pub batch_is : order.batch ≡ record batch { passes = [] }
 
--- The groups of all of the orders, one after the other, have the passes of the plan.
-pub data Fits {L : Type 0} (Holds_ : List PlannedPass → L → Type 0)
-    : List (Order L) → List (List PlannedPass) → List Batch → Type 0 where
-  none : Fits Holds_ [] [] []
-  some : {orders : List (Order L)} {chunks : List (List PlannedPass)} {batches : List Batch} (order : Order L)
-      (own : List (List PlannedPass)) (batch : Batch) → OrderOf Holds_ order own batch
-      → Fits Holds_ orders chunks batches → Fits Holds_ (order ∷ orders) (own ++ chunks) (batch ∷ batches)
+-- The chunks of all of the orders, one after the other, have the passes of the plan.
+pub data Fits {L : Type 0} (H : Holding L) : List (Order L) → List Chunk → List Batch → Type 0 where
+  none : Fits H [] [] []
+  some : {orders : List (Order L)} {chunks : List Chunk} {batches : List Batch} (order : Order L) (own : List Chunk)
+      (batch : Batch) → OrderOf H order own batch → Fits H orders chunks batches
+      → Fits H (order ∷ orders) (own ++ chunks) (batch ∷ batches)
 
 -- ---- Submissions
 
@@ -97,18 +117,18 @@ AllHold Holds_ (list ∷ lists) chunks =
       × AllHold Holds_ lists rest
 
 -- A list that is there has the passes of its place.
-abbrev pub InPlace : {L : Type 0} → (List PlannedPass → L → Type 0) → List (Option L) → List (List PlannedPass) → Type 0
-InPlace {L} Holds_ lists chunks = (index : ℕ) (list : L) → get_elem? lists index ≡ Some (Some list)
-    → (passes : List PlannedPass) × (get_elem? chunks index ≡ Some passes) × Holds_ passes list
+abbrev pub InPlace : {L : Type 0} → Holding L → List (Option L) → List Chunk → Type 0
+InPlace {L} H lists chunks =
+    (index : ℕ) (list : L) → get_elem? lists index ≡ Some (Some list) → HeldAt H chunks index list
 
 abbrev pub each_some : {A : Type 0} → List A → List (Option A)
 each_some [] = []
 each_some (first ∷ rest) = Some first ∷ each_some rest
 
-pub record IsSubmission {L : Type 0} (Holds_ : List PlannedPass → L → Type 0) (submitted : QueueKind × Submission L)
+pub record IsSubmission {L : Type 0} (H : Holding L) (submitted : QueueKind × Submission L)
     (batch : Batch) : Type 0 where
   pub chunks : List (List PlannedPass)
-  pub lists_hold : AllHold Holds_ submitted.1.lists chunks
+  pub lists_hold : AllHold (H batch.queue) submitted.1.lists chunks
   pub passes_are : batch.passes ≡ joined chunks
   pub queue_is : submitted.0 ≡ batch.queue
   pub waits_are : submitted.1.waits ≡ batch.waits
@@ -116,9 +136,9 @@ pub record IsSubmission {L : Type 0} (Holds_ : List PlannedPass → L → Type 0
   pub acquired_are : submitted.1.acquired ≡ batch.acquired
   pub presented_are : submitted.1.presented ≡ batch.presented
 
-pub data Submits {L : Type 0} (Holds_ : List PlannedPass → L → Type 0)
+pub data Submits {L : Type 0} (H : Holding L)
     : List (QueueKind × Submission L) → List Batch → Type 0 where
-  none : Submits Holds_ [] []
+  none : Submits H [] []
   another : {submissions : List (QueueKind × Submission L)} {batches : List Batch}
-      (submitted : QueueKind × Submission L) (batch : Batch) → Submits Holds_ submissions batches
-      → IsSubmission Holds_ submitted batch → Submits Holds_ (submissions ++ [ submitted ]) (batches ++ [ batch ])
+      (submitted : QueueKind × Submission L) (batch : Batch) → Submits H submissions batches
+      → IsSubmission H submitted batch → Submits H (submissions ++ [ submitted ]) (batches ++ [ batch ])

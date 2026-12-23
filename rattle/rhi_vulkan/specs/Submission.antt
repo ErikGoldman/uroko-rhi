@@ -1,0 +1,37 @@
+-- What `vkQueueSubmit2` is told of a submission.
+
+from RattleGenerated.Prelude use List, ℕ, ◌++◌, ◌≡◌
+from Rattle.rhi.types use backend-Signal as Signal, backend-Submission as Submission, backend-Wait as Wait
+from Rattle.rhi_semantics.specs use wait_stages
+from Rattle.rhi_vulkan.specs.Lowering use semaphore_stages
+from Rattle.rhi_vulkan.types use
+    list-VulkanList as VulkanList, shim-SemaphorePoint as SemaphorePoint,
+    submission-NativeSubmission as NativeSubmission
+from std.List use map
+
+pub record Point : Type 0 where
+  pub slot : ℕ
+  pub value : ℕ
+  pub stages : ℕ
+
+abbrev pub point_told : SemaphorePoint → Point
+point_told it = record { slot = it.semaphore.slot; value = it.value; stages = it.stages }
+
+abbrev pub wait_wanted : Wait → Point
+wait_wanted it =
+    record { slot = it.timeline; value = it.value; stages = semaphore_stages (wait_stages it.scope) }
+
+abbrev pub signal_wanted : Signal → Point
+signal_wanted it = record { slot = it.timeline; value = it.value; stages = semaphore_stages 1023 }
+
+-- A surface's texture has binary semaphores, which have no value.
+abbrev pub everything : (slot : ℕ) → Point
+everything slot = record { slot = slot; value = 0; stages = semaphore_stages 1023 }
+
+abbrev pub handle_of : VulkanList → ℕ
+handle_of it = it.commands.handle
+
+pub record Tells (asked : Submission VulkanList) (told : NativeSubmission) : Type 0 where
+  pub lists_are : told.lists ≡ map handle_of asked.lists
+  pub waits_are : map point_told told.waits ≡ map wait_wanted asked.waits ++ map everything asked.acquired
+  pub signals_are : map point_told told.signals ≡ map everything asked.presented ++ map signal_wanted asked.signals

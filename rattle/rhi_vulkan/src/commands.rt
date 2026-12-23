@@ -1,0 +1,209 @@
+//! A Vulkan command buffer, and a record of what is in it that only proofs see.
+//!
+//! No contract of an import can keep ghost state, so the record is kept beside the calls, and no proof ties the two:
+//! a function here that skipped its call would still be proved. So this file is trusted with the shim. Each function makes
+//! the one call that its contract names, and nothing else in the crate records.
+
+use std::algebra::{Algebra, Element};
+use std::mem;
+use std::vec::Vec;
+
+use rhi::backend::DeviceError;
+
+use crate::shim::{self, check, Attachment, BufferBarrier, ImageBarrier, ImageCopy, Object};
+
+ghost { from Rattle.rhi_vulkan.specs.Commands use Begin, CopyBuffer, CopyBufferToImage, CopyImageToBuffer };
+ghost { from Rattle.rhi_vulkan.specs.Commands use PipelineBarrier, Work };
+ghost { from Rattle.rhi_vulkan.specs.Commands use Command, Extends, Grew, Holds, unshared };
+
+/// The record has one owner, so its parts never compose.
+struct Whole;
+
+unsafe impl Algebra for Whole {
+    ghost compose = { unshared };
+}
+
+/// The record, with the command after the others.
+fn extended(recorded: Element<Whole>) -> Element<Whole>
+    ghost command: { Command }
+    ensures { Extends recorded [ command ] result }
+{
+    Element::new()
+}
+
+#[derive(Clone, Copy)]
+pub struct BufferCopy {
+    pub source: Object,
+    pub source_offset: u64,
+    pub destination: Object,
+    pub destination_offset: u64,
+    pub size: u64,
+}
+
+/// Its memory is its pool's, so dropping it frees nothing.
+#[derive(Drop)]
+pub struct CommandBuffer {
+    device: u64,
+    handle: u64,
+    recorded: Element<Whole>,
+}
+
+impl CommandBuffer {
+    pub fn begin(device: u64, pool: u64, queue: u32) -> Result<CommandBuffer, DeviceError>
+        ensures { (begun : _) → result ≡ Ok begun → Holds begun [ Begin queue ] }
+    {
+        let mut handle = 0;
+        check(shim::shim_begin_list(device, pool, queue, &mut handle))?;
+        Ok(CommandBuffer { device, handle, recorded: Element::new() })
+    }
+
+    /// The handle, once nothing more will be recorded.
+    pub fn end(&self) -> Result<u64, DeviceError>
+        ensures { (ended : _) → result ≡ Ok ended → ended ≡ self.now.handle }
+    {
+        check(shim::shim_end_list(self.device, self.handle))?;
+        Ok(self.handle)
+    }
+
+    fn note(&mut self)
+        ghost command: { Command }
+        ensures { Grew self.old [ command ] self.new }
+    {
+        self.recorded = extended(mem::replace(&mut self.recorded, Element::new()));
+    }
+
+    fn note_work(&mut self)
+        ensures { Grew self.old [ Work ] self.new }
+    {
+        self.note();
+    }
+
+    // A ghost argument can't depend on what is borrowed, so these take what they record by value.
+
+    pub fn barriers(&mut self, buffers: Vec<BufferBarrier>, images: Vec<ImageBarrier>)
+        ensures { Grew self.old [ PipelineBarrier buffers images ] self.new }
+    {
+        shim::shim_barriers(self.device, self.handle, &buffers, &images);
+        self.note();
+    }
+
+    pub fn copy_buffer(&mut self, copy: BufferCopy)
+        ensures { Grew self.old [ CopyBuffer copy ] self.new }
+    {
+        shim::shim_copy_buffer(
+            self.device,
+            self.handle,
+            copy.source.handle(),
+            copy.source_offset,
+            copy.destination.handle(),
+            copy.destination_offset,
+            copy.size,
+        );
+        self.note();
+    }
+
+    pub fn copy_buffer_to_image(&mut self, copy: ImageCopy)
+        ensures { Grew self.old [ CopyBufferToImage copy ] self.new }
+    {
+        shim::shim_copy_buffer_to_image(self.device, self.handle, &copy);
+        self.note();
+    }
+
+    pub fn copy_image_to_buffer(&mut self, copy: ImageCopy)
+        ensures { Grew self.old [ CopyImageToBuffer copy ] self.new }
+    {
+        shim::shim_copy_image_to_buffer(self.device, self.handle, &copy);
+        self.note();
+    }
+
+    pub fn begin_rendering(&mut self, width: u32, height: u32, colors: &[Attachment], depth: &[Attachment])
+        ensures { Grew self.old [ Work ] self.new }
+    {
+        shim::shim_begin_rendering(self.device, self.handle, width, height, colors, depth);
+        self.note_work();
+    }
+
+    pub fn end_rendering(&mut self)
+        ensures { Grew self.old [ Work ] self.new }
+    {
+        shim::shim_end_rendering(self.device, self.handle);
+        self.note_work();
+    }
+
+    pub fn set_viewport(&mut self, left: f32, top: f32, width: f32, height: f32, near: f32, far: f32)
+        ensures { Grew self.old [ Work ] self.new }
+    {
+        shim::shim_set_viewport(self.device, self.handle, left, top, width, height, near, far);
+        self.note_work();
+    }
+
+    pub fn set_scissor(&mut self, left: u32, top: u32, width: u32, height: u32)
+        ensures { Grew self.old [ Work ] self.new }
+    {
+        shim::shim_set_scissor(self.device, self.handle, left, top, width, height);
+        self.note_work();
+    }
+
+    pub fn bind_pipeline(&mut self, compute: bool, pipeline: u64)
+        ensures { Grew self.old [ Work ] self.new }
+    {
+        shim::shim_bind_pipeline(self.device, self.handle, compute, pipeline);
+        self.note_work();
+    }
+
+    pub fn bind_index_buffer(&mut self, buffer: u64, offset: u64, wide: bool)
+        ensures { Grew self.old [ Work ] self.new }
+    {
+        shim::shim_bind_index_buffer(self.device, self.handle, buffer, offset, wide);
+        self.note_work();
+    }
+
+    pub fn push_constants(&mut self, bytes: &[u8])
+        ensures { Grew self.old [ Work ] self.new }
+    {
+        shim::shim_push_constants(self.device, self.handle, bytes);
+        self.note_work();
+    }
+
+    pub fn draw(&mut self, first_vertex: u32, vertices: u32, first_instance: u32, instances: u32)
+        ensures { Grew self.old [ Work ] self.new }
+    {
+        shim::shim_draw(self.device, self.handle, first_vertex, vertices, first_instance, instances);
+        self.note_work();
+    }
+
+    pub fn draw_indexed(&mut self, first_index: u32, indices: u32, base: i32, first_instance: u32, instances: u32)
+        ensures { Grew self.old [ Work ] self.new }
+    {
+        shim::shim_draw_indexed(self.device, self.handle, first_index, indices, base, first_instance, instances);
+        self.note_work();
+    }
+
+    pub fn draw_indexed_indirect_count(
+        &mut self,
+        args: u64,
+        args_offset: u64,
+        count: u64,
+        count_offset: u64,
+        max: u32,
+    )
+        ensures { Grew self.old [ Work ] self.new }
+    {
+        shim::shim_draw_indexed_indirect_count(self.device, self.handle, args, args_offset, count, count_offset, max);
+        self.note_work();
+    }
+
+    pub fn dispatch(&mut self, groups: [u32; 3])
+        ensures { Grew self.old [ Work ] self.new }
+    {
+        shim::shim_dispatch(self.device, self.handle, groups[0], groups[1], groups[2]);
+        self.note_work();
+    }
+
+    pub fn dispatch_indirect(&mut self, args: u64, offset: u64)
+        ensures { Grew self.old [ Work ] self.new }
+    {
+        shim::shim_dispatch_indirect(self.device, self.handle, args, offset);
+        self.note_work();
+    }
+}

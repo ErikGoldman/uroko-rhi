@@ -1,0 +1,25 @@
+-- What each call of the RHI adds to a command buffer.
+
+from RattleGenerated.Prelude use List, [], refl, ◌++◌, ◌∷◌, ◌≡◌
+from Rattle.rhi.specs use Step, Touches
+from Rattle.rhi_vulkan.specs.Commands use Adds, Grew, Says, Work, nothing, work, written
+from Rattle.rhi_vulkan.types use list-VulkanList as VulkanList
+from RattleOwnership.Model use Model, listed, unlisted
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub read_back : (all : List Model) → unlisted (listed all) ≡ all
+read_back [] = refl
+read_back (first ∷ rest) = ap (λ l. first ∷ l) (read_back rest)
+
+abbrev pub ListAdds : VulkanList → List Step → VulkanList → Type 0
+ListAdds before steps after = Adds before.commands steps after.commands
+
+mod _ {before after : VulkanList} where
+  pub worked : Grew before.commands [ Work ] after.commands → Touches ListAdds before after
+  worked grew = ([], record { added = [ Work ]; says = work {uses = []} tt; grew = grew })
+
+  pub untouched : after ≡ before → Touches ListAdds before after
+  untouched same =
+      subst (λ l. Touches ListAdds before l) (sym same)
+        ([], record { added = []; says = nothing; grew = sym (append-nil (unlisted before.commands.recorded.part)) })

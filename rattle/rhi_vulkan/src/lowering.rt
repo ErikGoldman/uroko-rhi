@@ -64,7 +64,9 @@ pub fn stages(mask: u32) -> u64
 }
 
 /// A semaphore can't wait in the host stage.
-pub fn semaphore_stages(mask: u32) -> u64 {
+pub fn semaphore_stages(mask: u32) -> u64
+    ensures { result ≡ specs.semaphore_stages mask }
+{
     if mask == stage::ALL { stage_flag::ALL_COMMANDS } else { stages(mask) }
 }
 

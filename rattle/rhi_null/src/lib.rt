@@ -15,6 +15,8 @@ use rhi::backend::{
 use rhi::capabilities::{Adapter, Capabilities};
 use rhi::pipeline::GraphicsPipelineDesc;
 use rhi::resource::{BufferDesc, Format, SamplerDesc, TextureDesc};
+ghost { from Rattle.rhi_semantics.specs use queue };
+
 use rhi_model::{access, stage, Access, Checker, Command, Queue, Range, Violation};
 
 pub use list::NullList;
@@ -161,6 +163,7 @@ impl Device for NullDevice {
     // Its work is over as soon as it is submitted.
     ghost Passed = { λ _ _ _. ⊤ };
     ghost Described = { λ _ _ _. ⊤ };
+    ghost Serves = { λ on pool. pool.queue ≡ queue on };
 
     fn capabilities(&self) -> Capabilities {
         CAPABILITIES

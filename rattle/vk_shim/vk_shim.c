@@ -1209,7 +1209,7 @@ void shim_barriers(uint64_t device, uint64_t list, const ShimBufferBarrier *buff
                                                             .dstAccessMask = from->destination_access,
                                                             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                                             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                                            .buffer = (VkBuffer)from->buffer,
+                                                            .buffer = (VkBuffer)from->buffer.handle,
                                                             .size = VK_WHOLE_SIZE};
     }
     for (; i < image_count && some_images < BATCH; i++) {
@@ -1224,7 +1224,7 @@ void shim_barriers(uint64_t device, uint64_t list, const ShimBufferBarrier *buff
           .newLayout = (VkImageLayout)from->new_layout,
           .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
           .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-          .image = (VkImage)from->image,
+          .image = (VkImage)from->image.handle,
           .subresourceRange = {from->aspect, from->first_mip, from->mips, from->first_layer, from->layers}};
     }
     VkDependencyInfo info = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
@@ -1344,14 +1344,14 @@ static VkBufferImageCopy image_region(const ShimImageCopy *copy) {
 
 void shim_copy_buffer_to_image(uint64_t device, uint64_t list, const ShimImageCopy *copy) {
   VkBufferImageCopy region = image_region(copy);
-  of(device)->CmdCopyBufferToImage(commands(list), (VkBuffer)copy->buffer, (VkImage)copy->image,
+  of(device)->CmdCopyBufferToImage(commands(list), (VkBuffer)copy->buffer.handle, (VkImage)copy->image.handle,
                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 }
 
 void shim_copy_image_to_buffer(uint64_t device, uint64_t list, const ShimImageCopy *copy) {
   VkBufferImageCopy region = image_region(copy);
-  of(device)->CmdCopyImageToBuffer(commands(list), (VkImage)copy->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                   (VkBuffer)copy->buffer, 1, &region);
+  of(device)->CmdCopyImageToBuffer(commands(list), (VkImage)copy->image.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   (VkBuffer)copy->buffer.handle, 1, &region);
 }
 
 // ---- Submission
@@ -1360,7 +1360,7 @@ static VkSemaphoreSubmitInfo *points(const ShimSemaphorePoint *from, size_t coun
   VkSemaphoreSubmitInfo *made = calloc(count + 1, sizeof *made);
   for (size_t i = 0; made && i < count; i++) {
     made[i] = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-                                      .semaphore = (VkSemaphore)from[i].semaphore,
+                                      .semaphore = (VkSemaphore)from[i].semaphore.handle,
                                       .value = from[i].value,
                                       .stageMask = from[i].stages};
   }

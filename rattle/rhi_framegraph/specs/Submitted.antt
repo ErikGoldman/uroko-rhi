@@ -22,10 +22,10 @@ submission_of (on, submission) steps = (model.Submit (queue on) ∷ waits_of on 
     ++ (events (queue on) steps ++ signals_of on submission.signals)
 
 -- The commands that the queues get.
-pub data Streamed {L : Type 0} (Fresh : L → Type 0) (Adds : Adding L)
+pub data Streamed {L : Type 0} (Fresh : QueueKind → L → Type 0) (Adds : Adding L)
     : List (QueueKind × Submission L) → List model.stream-Command → Type 0 where
   nothing : Streamed Fresh Adds [] []
   more : {submissions : List (QueueKind × Submission L)} {commands : List model.stream-Command} {steps : List Step}
       (submitted : QueueKind × Submission L) → Streamed Fresh Adds submissions commands
-      → Recorded Fresh Adds submitted.1.lists steps
+      → Recorded (Fresh submitted.0) Adds submitted.1.lists steps
       → Streamed Fresh Adds (submissions ++ [ submitted ]) (commands ++ submission_of submitted steps)

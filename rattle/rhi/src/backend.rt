@@ -122,6 +122,8 @@ pub trait Device {
     ghost Passed: { Self → (timeline value : ℕ) → Type 0 };
     /// That the slot has its descriptor in the table.
     ghost Described: { Self → types.backend-BindlessTable → (slot : ℕ) → Type 0 };
+    /// That the pool's lists are for the queue.
+    ghost Serves: { types.backend-QueueKind → Self-Pool → Type 0 };
 
     fn capabilities(&self) -> Capabilities;
     /// The pipelines compiled so far, for `OpenOptions` in a later run.
@@ -156,11 +158,16 @@ pub trait Device {
     /// Where shaders find the buffer.
     fn buffer_address(&self, slot: u32) -> u64;
 
-    fn create_pool(&self, queue: QueueKind) -> Result<Self::Pool, DeviceError>;
+    fn create_pool(&self, queue: QueueKind) -> Result<Self::Pool, DeviceError>
+        ensures { (pool : _) → result ≡ Ok pool → Serves queue pool };
     /// Takes back the memory of all of the pool's lists. Call this only once the GPU is done with them.
-    fn reset_pool(&self, pool: &mut Self::Pool) -> Result<(), DeviceError>;
+    fn reset_pool(&self, pool: &mut Self::Pool) -> Result<(), DeviceError>
+        ensures { (queue : _) → Serves queue pool.old → Serves queue pool.new };
     fn begin_list(&self, pool: &mut Self::Pool) -> Result<Self::List, DeviceError>
-        ensures { (list : _) → result ≡ Ok list → Self-List-CommandList.Fresh list };
+        ensures kept { (queue : _) → Serves queue pool.old → Serves queue pool.new }
+        ensures begun {
+            (queue : _) (list : _) → Serves queue pool.old → result ≡ Ok list → Self-List-CommandList.Fresh queue list
+        };
     fn submit(&self, queue: QueueKind, submission: Submission<Self::List>) -> Result<(), DeviceError>;
 
     fn create_surface(&self, window: NativeWindow, width: u32, height: u32) -> Result<Self::Surface, SurfaceError>;

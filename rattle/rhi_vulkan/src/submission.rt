@@ -1,0 +1,57 @@
+//! What a submission tells Vulkan. The shim passes it to one `vkQueueSubmit2`.
+
+use std::vec::Vec;
+
+use rhi::backend::{DeviceError, Submission};
+
+use crate::device::Shared;
+use crate::list::VulkanList;
+use crate::lowering;
+use crate::shim::{Object, SemaphorePoint};
+
+pub struct NativeSubmission {
+    pub lists: Vec<u64>,
+    pub waits: Vec<SemaphorePoint>,
+    pub signals: Vec<SemaphorePoint>,
+}
+
+/// A binary semaphore between the GPU's work and the window, for all of that work.
+fn everything(semaphore: Object) -> SemaphorePoint
+    ensures { specs.submission.point_told result ≡ specs.submission.everything semaphore.slot }
+{
+    SemaphorePoint { semaphore, value: 0, stages: lowering::semaphore_stages(rhi_model::stage::ALL) }
+}
+
+impl NativeSubmission {
+    pub fn of(shared: &Shared, submission: &Submission<VulkanList>) -> Result<NativeSubmission, DeviceError>
+        ensures { (made : _) → result ≡ Ok made → specs.submission.Tells submission.now made }
+    {
+        let mut lists = Vec::new();
+        for list in &submission.lists {
+            lists.push(list.finish()?);
+        }
+        let mut waits = Vec::new();
+        for wait in &submission.waits {
+            waits.push(SemaphorePoint {
+                semaphore: shared.timeline(wait.timeline),
+                value: wait.value,
+                stages: lowering::semaphore_stages(rhi_semantics::wait_stages(wait.scope)),
+            });
+        }
+        for slot in &submission.acquired {
+            waits.push(everything(shared.acquired(*slot)));
+        }
+        let mut signals = Vec::new();
+        for slot in &submission.presented {
+            signals.push(everything(shared.drawn(*slot)));
+        }
+        for signal in &submission.signals {
+            signals.push(SemaphorePoint {
+                semaphore: shared.timeline(signal.timeline),
+                value: signal.value,
+                stages: lowering::semaphore_stages(rhi_model::stage::ALL),
+            });
+        }
+        Ok(NativeSubmission { lists, waits, signals })
+    }
+}

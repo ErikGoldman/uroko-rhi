@@ -1,0 +1,97 @@
+-- How the model's masks become Vulkan's, and what that has to preserve (L1 and L2 of SPEC.md).
+
+from RattleGenerated.Prelude use Bool, [], bit_and, bit_or, cond, eqb, false, not, true, ℕ, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from Rattle.rhi.types use
+    CopyDst, CopySrc, DepthRead, DepthWrite, Present, RenderTarget, ShaderRead, ShaderReadWrite, ShaderWrite,
+    AsyncCompute, Graphics, Transfer, backend-QueueKind as QueueKind, command-Access as Access
+use Rattle.rhi_model.types as model
+from Rattle.rhi_model.types use stream-Layout as Layout
+from native.Bits use test_bit
+from native.List use get_or
+
+-- By `shim.c`.
+abbrev pub queue_index : QueueKind → ℕ
+queue_index Graphics = 0
+queue_index AsyncCompute = 1
+queue_index Transfer = 2
+
+abbrev pub meets : (mask bits : ℕ) → Bool
+meets mask bits = not (eqb (bit_and mask bits) 0)
+
+abbrev flag : (mask bit value : ℕ) → ℕ
+flag mask bit value = cond (meets mask bit) value 0
+
+infixl 30 ◌or◌
+abbrev ◌or◌ : ℕ → ℕ → ℕ
+a or b = bit_or a b
+
+abbrev pub flags_of_stages : ℕ → ℕ
+flags_of_stages mask = flag mask 1 0x2 or flag mask 2 0x1000000000 or flag mask 4 0x8 or flag mask 8 0x100
+    or flag mask 16 0x80 or flag mask 32 0x200 or flag mask 64 0x400 or flag mask 128 0x800
+    or flag mask 256 0x100000000 or flag mask 512 0x4000
+
+abbrev pub stages : ℕ → ℕ
+stages mask = cond (eqb mask 1023) (bit_or 0x10000 0x4000) (flags_of_stages mask)
+
+abbrev pub semaphore_stages : ℕ → ℕ
+semaphore_stages mask = cond (eqb mask 1023) 0x10000 (stages mask)
+
+abbrev pub accesses : ℕ → ℕ
+accesses mask = flag mask 1 0x1 or flag mask 2 0x2 or flag mask 4 0x20 or flag mask 8 0x80 or flag mask 16 0x200
+    or flag mask 32 0x800 or flag mask 64 0x2000 or flag mask 128 0x40 or flag mask 256 0x100 or flag mask 512 0x400
+    or flag mask 1024 0x1000 or flag mask 2048 0x4000
+
+abbrev pub layout : Layout → ℕ
+layout model.Undefined = 0
+layout model.General = 1
+layout model.ColorAttachment = 2
+layout model.DepthAttachment = 3
+layout model.DepthReadOnly = 4
+layout model.ShaderReadOnly = 5
+layout model.CopySource = 6
+layout model.CopyDestination = 7
+layout model.Present = 1000001002
+
+-- ---- What Vulkan has to be told
+
+-- The bit of `VkPipelineStageFlagBits2` for each of the model's stages.
+abbrev pub stage_bit : ℕ → ℕ
+stage_bit stage = get_or [ 1, 36, 3, 8, 7, 9, 10, 11, 32, 14 ] stage 0
+
+-- `VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT` is every stage but the host's.
+abbrev pub ALL_COMMANDS : ℕ
+ALL_COMMANDS = 16
+
+abbrev pub NamesStage : (flags stage : ℕ) → Type 0
+NamesStage flags stage = (test_bit flags (stage_bit stage) ≡ true)
+    ⊎ ((test_bit flags ALL_COMMANDS ≡ true) × (stage ≢ 9))
+
+-- The bit of `VkAccessFlagBits2` for each of the model's accesses.
+abbrev pub access_bit : ℕ → ℕ
+access_bit access = get_or [ 0, 1, 5, 7, 9, 11, 13, 6, 8, 10, 12, 14 ] access 0
+
+-- Whether Vulkan lets an image be used so in the layout, from the descriptions of `VkImageLayout`.
+abbrev pub permits : Access → (layout : ℕ) → Bool
+permits (RenderTarget _) now = eqb now 2
+permits (DepthWrite _) now = eqb now 3
+permits DepthRead now = eqb now 4
+permits (ShaderRead _) now = eqb now 5
+permits (ShaderWrite _) now = eqb now 1
+permits (ShaderReadWrite _) now = eqb now 1
+permits CopySrc now = eqb now 6
+permits CopyDst now = eqb now 7
+permits Present now = eqb now 1000001002
+permits _ _ = false
+
+-- An image can't be an index buffer or draw arguments, and the CPU can't map one.
+abbrev pub IsOfImages : Access → Bool
+IsOfImages (RenderTarget _) = true
+IsOfImages (DepthWrite _) = true
+IsOfImages DepthRead = true
+IsOfImages (ShaderRead _) = true
+IsOfImages (ShaderWrite _) = true
+IsOfImages (ShaderReadWrite _) = true
+IsOfImages CopySrc = true
+IsOfImages CopyDst = true
+IsOfImages Present = true
+IsOfImages _ = false

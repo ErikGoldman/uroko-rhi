@@ -68,13 +68,18 @@ typedef struct {
   uint32_t aspect;
 } ShimImageDesc;
 
+// An object, and what the caller knows it by, which nothing here reads.
 typedef struct {
-  uint64_t buffer;
+  uint64_t handle, slot;
+} ShimObject;
+
+typedef struct {
+  ShimObject buffer;
   uint64_t source_stages, source_access, destination_stages, destination_access;
 } ShimBufferBarrier;
 
 typedef struct {
-  uint64_t image;
+  ShimObject image;
   uint64_t source_stages, source_access, destination_stages, destination_access;
   uint32_t old_layout, new_layout;
   uint32_t aspect, first_mip, mips, first_layer, layers;
@@ -91,7 +96,7 @@ typedef struct {
 } ShimAttachment;
 
 typedef struct {
-  uint64_t buffer, image;
+  ShimObject buffer, image;
   uint64_t buffer_offset;
   uint32_t aspect, mip, layer;
   uint32_t origin[3], size[3];
@@ -133,7 +138,8 @@ typedef struct {
 
 typedef struct {
   // A timeline, or a binary semaphore, which ignores the value.
-  uint64_t semaphore, value, stages;
+  ShimObject semaphore;
+  uint64_t value, stages;
 } ShimSemaphorePoint;
 
 // Describes as many of the GPUs as there is room for, and gives how many there are.

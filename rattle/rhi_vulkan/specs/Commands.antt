@@ -1,0 +1,222 @@
+-- What a command buffer holds, and how it says what the RHI's calls asked for.
+
+from RattleGenerated.Prelude use List, [], ℕ, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from Rattle.core.specs.Threads.Algebra.Parts use Composition, Owned, invalid
+from Rattle.rhi.specs use Step, copies, synced, touched
+from Rattle.rhi.types use
+    Buffer, CopyDst, CopySrc, Texture, command-Barrier as Barrier,
+    command-TextureRegion as TextureRegion, command-Use as Use, resource-BufferRange as BufferRange,
+    resource-ResourceRange as ResourceRange
+from Rattle.rhi_model.types use Graphics
+from Rattle.rhi_semantics.specs use barrier, meaning
+from Rattle.rhi_vulkan.specs.Lowering use accesses, layout, stages
+from Rattle.rhi_vulkan.types use
+    commands-BufferCopy as BufferCopy, commands-CommandBuffer as CommandBuffer, shim-BufferBarrier as BufferBarrier,
+    shim-ImageBarrier as ImageBarrier, shim-ImageCopy as ImageCopy, shim-Object as Object
+from RattleOwnership.Model use Model, listed, number, pair, unlisted
+from std.List use map
+
+pub data Command : Type 0 where
+  -- `vkBeginCommandBuffer`, from a pool of this queue's family. It binds the tables too.
+  Begin : (queue : ℕ) → Command
+  -- `vkCmdPipelineBarrier2`. The shim splits a long one, which orders no less.
+  PipelineBarrier : List BufferBarrier → List ImageBarrier → Command
+  -- `vkCmdCopyBuffer`
+  CopyBuffer : BufferCopy → Command
+  -- `vkCmdCopyBufferToImage`, with the image in `TRANSFER_DST_OPTIMAL`
+  CopyBufferToImage : ImageCopy → Command
+  -- `vkCmdCopyImageToBuffer`, with the image in `TRANSFER_SRC_OPTIMAL`
+  CopyImageToBuffer : ImageCopy → Command
+  -- What sets a state, draws, dispatches, or starts or ends rendering. The RHI's contracts say of these only that they
+  -- are no barrier, so the record doesn't say which.
+  Work : Command
+
+-- ---- The record
+
+-- An `Element` can keep only a tree of numbers, so each command is written as one, with all of its fields.
+-- `proofs/Written.antt` has that no two are written alike.
+abbrev pub numbers : List ℕ → Model
+numbers all = listed (map number all)
+
+abbrev pub write_object : Object → Model
+write_object it = numbers [ it.handle, it.slot ]
+
+abbrev pub write_buffer_barrier : BufferBarrier → Model
+write_buffer_barrier it = pair (write_object it.buffer)
+  (numbers [ it.source_stages, it.source_access, it.destination_stages, it.destination_access ])
+
+abbrev pub write_image_barrier : ImageBarrier → Model
+write_image_barrier it = pair (write_object it.image) (numbers [
+  it.source_stages, it.source_access, it.destination_stages, it.destination_access, it.old_layout, it.new_layout,
+  it.aspect, it.first_mip, it.mips, it.first_layer, it.layers, it.reserved
+])
+
+abbrev pub write_buffer_copy : BufferCopy → Model
+write_buffer_copy it = pair (pair (write_object it.source) (write_object it.destination))
+  (numbers [ it.source_offset, it.destination_offset, it.size ])
+
+abbrev pub write_image_copy : ImageCopy → Model
+write_image_copy it = pair (pair (write_object it.buffer) (write_object it.image)) (pair
+  (numbers [ it.buffer_offset, it.aspect, it.mip, it.layer, it.reserved ]) (pair (numbers it.origin) (numbers it.size)))
+
+abbrev pub written : Command → Model
+written (Begin queue) = pair (number 0) (number queue)
+written (PipelineBarrier buffers images) =
+    pair (number 1) (pair (listed (map write_buffer_barrier buffers)) (listed (map write_image_barrier images)))
+written (CopyBuffer copy) = pair (number 2) (write_buffer_copy copy)
+written (CopyBufferToImage copy) = pair (number 3) (write_image_copy copy)
+written (CopyImageToBuffer copy) = pair (number 4) (write_image_copy copy)
+written Work = pair (number 5) (number 0)
+
+-- The record isn't shared, so no two parts of it fit together.
+abbrev pub unshared : Composition
+unshared _ = invalid
+
+abbrev pub Extends : (before : Owned) → List Command → (after : Owned) → Type 0
+Extends before more after = unlisted after.part ≡ unlisted before.part ++ map written more
+
+abbrev pub Holds : CommandBuffer → List Command → Type 0
+Holds buffer all = buffer.recorded.part ≡ listed (map written all)
+
+-- It went from the one state to the other by recording the commands.
+abbrev pub Grew : (before : CommandBuffer) → List Command → (after : CommandBuffer) → Type 0
+Grew before more after = Extends before.recorded more after.recorded
+
+-- ---- What a command says of the RHI's steps
+
+pub record Masks : Type 0 where
+  pub source_stages : ℕ
+  pub source_access : ℕ
+  pub destination_stages : ℕ
+  pub destination_access : ℕ
+
+-- The queue doesn't change what a barrier means.
+abbrev masks : Barrier → Masks
+masks it = let meant = barrier Graphics it in record {
+  source_stages = stages meant.source_stages;
+  source_access = accesses meant.source_access;
+  destination_stages = stages meant.destination_stages;
+  destination_access = accesses meant.destination_access;
+}
+
+-- What Vulkan is told of a buffer.
+pub record BufferSync : Type 0 where
+  pub slot : ℕ
+  pub masks : Masks
+
+pub record ImageSync : Type 0 where
+  pub slot : ℕ
+  pub masks : Masks
+  pub old_layout : ℕ
+  pub new_layout : ℕ
+  pub first_mip : ℕ
+  pub mips : ℕ
+  pub first_layer : ℕ
+  pub layers : ℕ
+
+abbrev pub buffer_told : BufferBarrier → BufferSync
+buffer_told it = record {
+  slot = it.buffer.slot;
+  masks = record {
+    source_stages = it.source_stages;
+    source_access = it.source_access;
+    destination_stages = it.destination_stages;
+    destination_access = it.destination_access;
+  };
+}
+
+abbrev pub image_told : ImageBarrier → ImageSync
+image_told it = record {
+  slot = it.image.slot;
+  masks = record {
+    source_stages = it.source_stages;
+    source_access = it.source_access;
+    destination_stages = it.destination_stages;
+    destination_access = it.destination_access;
+  };
+  old_layout = it.old_layout;
+  new_layout = it.new_layout;
+  first_mip = it.first_mip;
+  mips = it.mips;
+  first_layer = it.first_layer;
+  layers = it.layers;
+}
+
+abbrev buffer_wanted : Barrier → ResourceRange → List BufferSync
+buffer_wanted it (Buffer buffer) = [ record { slot = buffer.key.index; masks = masks it } ]
+buffer_wanted _ (Texture _) = []
+
+abbrev image_wanted : Barrier → ResourceRange → List ImageSync
+image_wanted _ (Buffer _) = []
+image_wanted it (Texture range) = [ record {
+  slot = range.texture.key.index;
+  masks = masks it;
+  old_layout = layout (meaning it.before).layout;
+  new_layout = layout (meaning it.after).layout;
+  first_mip = range.first_mip;
+  mips = range.mips;
+  first_layer = range.first_layer;
+  layers = range.layers;
+} ]
+
+abbrev pub buffers_wanted : List Barrier → List BufferSync
+buffers_wanted [] = []
+buffers_wanted (first ∷ rest) = buffer_wanted first first.resource ++ buffers_wanted rest
+
+abbrev pub images_wanted : List Barrier → List ImageSync
+images_wanted [] = []
+images_wanted (first ∷ rest) = image_wanted first first.resource ++ images_wanted rest
+
+abbrev pub IsBuffer : ResourceRange → (slot : ℕ) → Type 0
+IsBuffer (Buffer buffer) slot = slot ≡ buffer.key.index
+IsBuffer (Texture _) _ = ⊥
+
+-- One mip of one layer.
+abbrev pub IsView : ResourceRange → ImageCopy → Type 0
+IsView (Buffer _) _ = ⊥
+IsView (Texture range) copy = (copy.image.slot ≡ range.texture.key.index)
+    × (copy.mip ≡ range.first_mip) × (range.mips ≡ 1) × (copy.layer ≡ range.first_layer) × (range.layers ≡ 1)
+
+abbrev pub AreNoCopies : List Use → Type 0
+AreNoCopies [] = ⊤
+AreNoCopies (first ∷ rest) = (first.access ≢ CopySrc) × (first.access ≢ CopyDst) × AreNoCopies rest
+
+pub data Says : List Step → List Command → Type 0 where
+  nothing : Says [] []
+  -- One dependency has all of the barriers and nothing else. An image's aspect isn't among what they agree on.
+  barriers : {asked : List Barrier} {buffers : List BufferBarrier} {images : List ImageBarrier}
+      → map buffer_told buffers ≡ buffers_wanted asked
+      → map image_told images ≡ images_wanted asked
+      → Says (synced asked) [ PipelineBarrier buffers images ]
+  buffer_copy : {from to : ResourceRange} {copy : BufferCopy}
+      → IsBuffer from copy.source.slot
+      → IsBuffer to copy.destination.slot
+      → Says (copies (record { resource = from; access = CopySrc }) (record { resource = to; access = CopyDst }))
+        [ CopyBuffer copy ]
+  upload : {from to : ResourceRange} {copy : ImageCopy}
+      → IsBuffer from copy.buffer.slot
+      → IsView to copy
+      → Says (copies (record { resource = from; access = CopySrc }) (record { resource = to; access = CopyDst }))
+        [ CopyBufferToImage copy ]
+  readback : {from to : ResourceRange} {copy : ImageCopy}
+      → IsView from copy
+      → IsBuffer to copy.buffer.slot
+      → Says (copies (record { resource = from; access = CopySrc }) (record { resource = to; access = CopyDst }))
+        [ CopyImageToBuffer copy ]
+  -- What shaders touch isn't in the commands. No barrier or copy can pass for this.
+  work : {uses : List Use} → AreNoCopies uses → Says (touched uses) [ Work ]
+
+pub record Adds (before : CommandBuffer) (steps : List Step) (after : CommandBuffer) : Type 0 where
+  pub added : List Command
+  pub says : Says steps added
+  pub grew : Grew before added after
+
+-- What `image_copy` makes of a call's arguments.
+pub record CopiesBetween (range : BufferRange) (region : TextureRegion) (copy : ImageCopy) : Type 0 where
+  pub buffer_is : copy.buffer.slot ≡ range.buffer.key.index
+  pub offset_is : copy.buffer_offset ≡ range.offset
+  pub image_is : copy.image.slot ≡ region.view.texture.key.index
+  pub mip_is : copy.mip ≡ region.view.mip
+  pub layer_is : copy.layer ≡ region.view.layer
+  pub origin_is : copy.origin ≡ region.origin
+  pub size_is : copy.size ≡ region.size

@@ -1,0 +1,127 @@
+-- That an upload's copy is all that its pass said that it would do.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, Some, [], false, length, refl, true, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌∷◌
+from Rattle.rhi.specs use buffer_use
+from Rattle.rhi.types use
+    CopyDst, CopySrc, Transfer, backend-QueueKind as QueueKind, command-Use as Use
+from Rattle.rhi_framegraph.specs.Lemmas.Passes use overlap_if_shared
+from Rattle.rhi_framegraph.specs.Planning use any_overlap
+from Rattle.rhi_framegraph.specs.Recording use destination_use, upload_passes, upload_uses
+from Rattle.rhi_framegraph.specs.Streams use Follows, NoneCovers, Performs, WritesOnce, covers_any, use_of
+from Rattle.rhi_framegraph.types use
+    planner-Pass as Pass, uploads-Destination as Destination, uploads-Upload as Upload
+from Rattle.rhi_framegraph.types.uploads-Destination use Buffer as ToBuffer, Texture as ToTexture
+from Rattle.rhi_model.specs.Planning use IsPartOf
+from Rattle.rhi_model.specs.State use covers, writes
+use Rattle.rhi_model.types as model
+from Rattle.rhi_semantics.specs use access_of, is_image, queue, range
+from native.List use get_elem?
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub accesses : QueueKind → List Use → List model.stream-Access
+accesses _ [] = []
+accesses on (first ∷ rest) = access_of (queue on) first ∷ accesses on rest
+
+abbrev source_use : Upload → Use
+source_use upload = buffer_use upload.from CopySrc
+
+abbrev pub upload_pass : Upload → Pass
+upload_pass upload = record { queue = Transfer; uses = upload_uses upload }
+
+is_the_source : (at : model.stream-Subresource) (upload : Upload)
+    → covers (range (source_use upload).resource) at ≡ true
+    → IsPartOf at false model.Transfer (use_of CopySrc) (access_of model.Transfer (source_use upload))
+is_the_source at upload covered = record {
+  covered = covered; on_queue = refl; some_stage = grind; some_access = grind; in_stages = refl; in_access = refl;
+  layout = refl;
+}
+
+is_the_destination : (at : model.stream-Subresource) (to : Destination) → covers (range (destination_use to).resource) at ≡ true
+    → IsPartOf at (is_image (destination_use to).resource) model.Transfer (use_of CopyDst)
+        (access_of model.Transfer (destination_use to))
+is_the_destination at (ToBuffer _) covered = record {
+  covered = covered; on_queue = refl; some_stage = grind; some_access = grind; in_stages = refl; in_access = refl;
+  layout = refl;
+}
+is_the_destination at (ToTexture _) covered = record {
+  covered = covered; on_queue = refl; some_stage = grind; some_access = grind; in_stages = refl; in_access = refl;
+  layout = refl;
+}
+
+copied_to : (to : Destination) → CopyDst ≡ (destination_use to).access
+copied_to (ToBuffer _) = refl
+copied_to (ToTexture _) = refl
+
+writes_there : (to : Destination) → writes (access_of model.Transfer (destination_use to)) ≡ true
+writes_there (ToBuffer _) = refl
+writes_there (ToTexture _) = refl
+
+never_both : (at : model.stream-Subresource) (upload : Upload) → any_overlap (upload_uses upload) ≡ false
+    → covers (range (source_use upload).resource) at ≡ true → covers (range (destination_use upload.to).resource) at ≡ false
+never_both at upload apart here = go (covers (range (destination_use upload.to).resource) at) refl
+  where
+    go : (there : Bool) → covers (range (destination_use upload.to).resource) at ≡ there
+        → covers (range (destination_use upload.to).resource) at ≡ false
+    go false is = is
+    go true is = absurd (grind only (overlap_if_shared (source_use upload).resource (destination_use upload.to).resource at here is, apart))
+
+pub copies_perform : (at : model.stream-Subresource) (upload : Upload) → any_overlap (upload_uses upload) ≡ false
+    → Performs at (upload_pass upload) (accesses Transfer (upload_uses upload))
+copies_perform at upload apart = record {
+  each =
+    (λ here. (λ _. is_the_source at upload here,
+        (λ there. absurd (grind only (never_both at upload apart here, there)), tt)),
+      (destination upload.to refl, tt));
+  nothing_else = λ none. nothing (covers (range (source_use upload).resource) at) (covers (range (destination_use upload.to).resource) at) refl refl none;
+}
+  where
+    source_apart : covers (range (destination_use upload.to).resource) at ≡ true → covers (range (source_use upload).resource) at ≡ false
+    source_apart there = go (covers (range (source_use upload).resource) at) refl
+      where
+        go : (here : Bool) → covers (range (source_use upload).resource) at ≡ here → covers (range (source_use upload).resource) at ≡ false
+        go false is = is
+        go true is = absurd (grind only (never_both at upload apart is, there))
+    once : (to : Destination) → to ≡ upload.to → covers (range (destination_use to).resource) at ≡ true
+        → WritesOnce at Transfer (destination_use to) (accesses Transfer (upload_uses upload))
+    once to is there = record {
+      before = [ access_of model.Transfer (source_use upload) ];
+      write = access_of model.Transfer (destination_use to);
+      after = [];
+      made_is = ap (λ t. access_of model.Transfer (source_use upload) ∷ [ access_of model.Transfer (destination_use t) ]) (sym is);
+      none_before = (source_apart (subst (λ t. covers (range (destination_use t).resource) at ≡ true) is there), tt);
+      none_after = tt;
+      is_part = subst (λ access. IsPartOf at (is_image (destination_use to).resource) model.Transfer (use_of access)
+          (access_of model.Transfer (destination_use to))) (copied_to to) (is_the_destination at to there);
+      does_write = writes_there to;
+    }
+    by_kind : (to : Destination) → to ≡ upload.to → covers (range (destination_use to).resource) at ≡ true
+        → Follows at Transfer (destination_use to) (accesses Transfer (upload_uses upload))
+    by_kind (ToBuffer it) is there = once (ToBuffer it) is there
+    by_kind (ToTexture it) is there = once (ToTexture it) is there
+    destination : (to : Destination) → to ≡ upload.to
+        → covers (range (destination_use upload.to).resource) at ≡ true
+        → Follows at Transfer (destination_use upload.to) (accesses Transfer (upload_uses upload))
+    destination to is = subst (λ t. covers (range (destination_use t).resource) at ≡ true
+          → Follows at Transfer (destination_use t) (accesses Transfer (upload_uses upload))) is (by_kind to is)
+    nothing : (one other : Bool) → covers (range (source_use upload).resource) at ≡ one
+        → covers (range (destination_use upload.to).resource) at ≡ other → covers_any (upload_uses upload) at ≡ false
+        → NoneCovers at (accesses Transfer (upload_uses upload))
+    nothing true _ here _ none = absurd (grind only (here, none))
+    nothing false true here there none = absurd (grind only (here, there, none))
+    nothing false false here there _ = (here, (there, tt))
+
+-- ---- Among the frame's passes
+
+pub upload_or_callers : (uploads : List Upload) (passes : List Pass) (index : ℕ) (pass : Pass)
+    → get_elem? (upload_passes uploads ++ passes) index ≡ Some pass
+    → ((upload : Upload) × (get_elem? uploads index ≡ Some upload) × (pass ≡ upload_pass upload))
+      ⊎ ((own : ℕ) × (index ≡ length uploads + own) × (get_elem? passes own ≡ Some pass))
+upload_or_callers [] _ index _ is = inr (index, omega, is)
+upload_or_callers (first ∷ _) _ zero pass is =
+    inl (first, refl, let same : Some (upload_pass first) ≡ Some pass = is in grind only same)
+upload_or_callers (_ ∷ rest) passes (suc index) pass is = elim (upload_or_callers rest passes index pass is) [
+    inl it ↦ inl it
+  | inr (own, place, there) ↦ inr (own, omega only place, there)
+]

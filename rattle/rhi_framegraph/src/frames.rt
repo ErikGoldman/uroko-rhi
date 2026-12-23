@@ -27,8 +27,8 @@ pub enum FrameError {
 
 /// What a frame needs to itself until the GPU is done with it.
 #[derive(Drop)]
-struct Slot<Pool> {
-    pools: Pools<Pool>,
+struct Slot<D: Device> {
+    pools: Pools<D>,
     staging: Staging,
     /// The last values that the frame signalled.
     end: Signalled,
@@ -39,9 +39,9 @@ struct Slot<Pool> {
 pub struct Frames<D: Device> {
     gpu: Arc<Gpu<D>>,
     planner: Planner,
-    current: Slot<D::Pool>,
+    current: Slot<D>,
     /// The frames before this one, the oldest first.
-    earlier: VecDeque<Slot<D::Pool>>,
+    earlier: VecDeque<Slot<D>>,
     deletions: DeletionQueue<Object>,
     /// These wait for the end of the frame, which may still use them.
     destroyed: Vec<Object>,
@@ -129,12 +129,6 @@ impl<D: Device + Drop> Frames<D> {
         for group in groups {
             recorded.push(group.record(recorder));
         }
-        prove! {
-            (before : types.planner-Planner) × (uploads : _) × (plan : types.planner-Plan) × (chunks : _)
-              × specs.Plans before (uploads ++ passes.now) plan self.old.planner
-              × specs.Fits (specs.Held D-List-CommandList.Fresh D-List-CommandList.Adds) outline.orders chunks plan.batches
-              × specs.All (λ group. specs.IsAt chunks group.index group.passes) recorded
-        };
         self.submit(outline, recorded).map_err(FrameError::Device)
     }
 
@@ -144,11 +138,8 @@ impl<D: Device + Drop> Frames<D> {
     /// Then `submit` takes the outline and all of the groups. No other call of this frame loop may come in between.
     pub fn begin(&mut self, passes: &[Pass], most: usize) -> Result<(Vec<Group<D>>, Outline<D>), FrameError>
         ensures {
-            (begun : _) → result ≡ Ok begun → (before : types.planner-Planner) × (uploads : _) × (plan : types.planner-Plan)
-              × (chunks : _) × specs.All specs.IsUpload uploads
-              × specs.Plans before (uploads ++ passes.now) plan self.new.planner
-              × specs.Fits (specs.Held D-List-CommandList.Fresh D-List-CommandList.Adds) begun.1.orders chunks plan.batches
-              × specs.All (λ group. specs.IsAt chunks group.index group.passes) begun.0
+            (begun : _) → result ≡ Ok begun → (before : types.planner-Planner)
+              × specs.Plans before (specs.upload_passes begun.1.frame.uploads ++ passes.now) begun.1.plan.1 self.new.planner
         }
     {
         self.apply_changes();
@@ -257,7 +248,7 @@ impl<D: Device + Drop> Frames<D> {
     }
 }
 
-fn new_slot<D: Device + Drop>(gpu: &Gpu<D>, staging: u64) -> Result<Slot<D::Pool>, DeviceError> {
+fn new_slot<D: Device + Drop>(gpu: &Gpu<D>, staging: u64) -> Result<Slot<D>, DeviceError> {
     Ok(Slot { pools: Pools::new(), staging: Staging::new(gpu, staging)?, end: Signalled::NONE })
 }
 
@@ -291,7 +282,7 @@ fn values_of(signalled: Signalled) -> [u64; 3]
 }
 
 /// Takes back the memory of a frame that the GPU is done with.
-fn reuse<D: Device>(device: &D, slot: &mut Slot<D::Pool>) -> Result<(), DeviceError>
+fn reuse<D: Device + Drop>(device: &D, slot: &mut Slot<D>) -> Result<(), DeviceError>
     requires { specs.AllPassed (D-Device.Passed device.now) slot.old.end }
 {
     slot.pools.reset(device)?;

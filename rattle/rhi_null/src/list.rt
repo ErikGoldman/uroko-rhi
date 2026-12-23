@@ -12,6 +12,7 @@ use rhi_model::{Command, Queue};
 
 ghost { from Rattle.rhi.specs use Touches, buffer_use, touched, view_use };
 ghost { from Rattle.rhi.types use CopySrc };
+ghost { from Rattle.rhi_semantics.specs use queue };
 
 #[derive(Drop)]
 pub struct NullList {
@@ -22,7 +23,7 @@ pub struct NullList {
 
 impl NullList {
     pub(crate) fn new(queue: Queue) -> NullList
-        ensures { result.commands ≡ [] }
+        ensures { (result.commands ≡ []) × (result.queue ≡ queue) }
     {
         NullList { queue, commands: Vec::new(), indices: None }
     }
@@ -88,7 +89,7 @@ fn whole_buffer(range: BufferRange) -> ResourceRange
 }
 
 impl CommandList for NullList {
-    ghost Fresh = { λ list. list.commands ≡ [] };
+    ghost Fresh = { λ on list. (list.commands ≡ []) × (list.queue ≡ queue on) };
     ghost Adds = { specs.Adds };
 
     fn begin_rendering(&mut self, desc: &RenderingDesc) {

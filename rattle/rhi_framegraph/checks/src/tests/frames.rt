@@ -5,7 +5,7 @@ use std::vec::Vec;
 use rhi::backend::{Backend, Device, NativeWindow, QueueKind, SurfaceError, WindowSystem, OpenOptions};
 use rhi::command::{Access, CommandList, LoadOp, Use};
 use rhi::resource::{Buffer, BufferDesc, BufferRange, Handle, ResourceRange, Texture, TextureRange};
-use rhi_framegraph::{Alive, FrameError, Frames, Gpu, HostError, Object, Pass, PassList, PlanError, Recorder, UploadError, UsedPipelines};
+use rhi_framegraph::{Alive, FrameError, Frames, Gpu, HostError, Object, Outline, Pass, PassList, PlanError, Recorded, Recorder, UploadError, UsedPipelines};
 use rhi_null::{Null, NullDevice, NullList};
 
 const DESC: BufferDesc = BufferDesc { size: 64, host_visible: false };
@@ -273,4 +273,72 @@ fn used_pipelines_last_from_run_to_run() {
     let again = UsedPipelines::from_bytes(&bytes);
     again.note(5);
     assert!(again.names() == [3, 5, 7, u64::MAX]);
+}
+
+#[unconfined]
+fn begin_and_record(frames: &mut Frames<NullDevice>, copies: &Copies) -> (Vec<Recorded<NullDevice>>, Outline<NullDevice>) {
+    let passes = [copy_pass(copies), copy_pass(copies)];
+    let Ok((groups, outline)) = frames.begin(&passes, 1) else { panic!("the frame is valid") };
+    let mut recorded = Vec::new();
+    for group in groups {
+        recorded.push(group.record(&mut Copies { from: copies.from, to: copies.to }));
+    }
+    (recorded, outline)
+}
+
+/// Two frames of the same passes, recorded but not submitted.
+struct TwoFrames {
+    gpu: Arc<Gpu<NullDevice>>,
+    frames: Frames<NullDevice>,
+    first: Vec<Recorded<NullDevice>>,
+    first_outline: Outline<NullDevice>,
+    second: Vec<Recorded<NullDevice>>,
+    second_outline: Outline<NullDevice>,
+}
+
+impl TwoFrames {
+    #[unconfined]
+    fn new() -> TwoFrames {
+        let gpu = new_gpu();
+        let copies = Copies { from: new_buffer(&gpu, true), to: new_buffer(&gpu, false) };
+        let Ok(mut frames) = Frames::new(gpu.clone(), 1, 256) else { panic!("the null device never fails") };
+        let (first, first_outline) = begin_and_record(&mut frames, &copies);
+        let (second, second_outline) = begin_and_record(&mut frames, &copies);
+        TwoFrames { gpu, frames, first, first_outline, second, second_outline }
+    }
+
+    #[unconfined]
+    fn submit(self) {
+        let TwoFrames { gpu, mut frames, first, first_outline, second, second_outline } = self;
+        assert!(frames.submit(first_outline, first).is_ok());
+        assert!(frames.submit(second_outline, second).is_ok());
+        assert!(gpu.device().violations().is_empty());
+    }
+}
+
+#[test]
+#[unconfined]
+fn groups_are_submitted_from_any_order() {
+    let mut both = TwoFrames::new();
+    both.first.reverse();
+    both.second.reverse();
+    both.submit();
+}
+
+#[test]
+#[unconfined]
+#[should_panic]
+fn a_group_of_another_frame_is_refused() {
+    let mut both = TwoFrames::new();
+    std::mem::swap(&mut both.first, &mut both.second);
+    both.submit();
+}
+
+#[test]
+#[unconfined]
+#[should_panic]
+fn a_missing_group_is_noticed() {
+    let mut both = TwoFrames::new();
+    both.first.pop();
+    both.submit();
 }

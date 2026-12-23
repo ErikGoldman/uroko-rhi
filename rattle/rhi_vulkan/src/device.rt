@@ -13,9 +13,10 @@ use rhi::resource::{BufferDesc, Format, SamplerDesc, TextureDesc, TextureKind};
 use crate::list::{VulkanList, VulkanPool};
 use crate::lowering;
 use crate::shim::{
-    self, check, check_surface, ImageDesc, NativeAdapter, NativeBuffer, NativeCapabilities, NativeImage, SemaphorePoint,
+    self, check, check_surface, ImageDesc, NativeAdapter, NativeBuffer, NativeCapabilities, NativeImage, Object,
     SurfaceImage, TableSizes,
 };
+use crate::submission::NativeSubmission;
 use crate::table::Table;
 
 /// How many resources of each kind there can be at once.
@@ -86,6 +87,44 @@ pub struct Shared {
     pub graphics_pipelines: Table<u64>,
     samplers: Table<u64>,
     timelines: Table<u64>,
+}
+
+/// What gives each handle its slot. That a table has under a slot what was made for it is read here and not proved,
+/// since no contract sees what a lock holds.
+impl Shared {
+    pub fn buffer(&self, slot: u32) -> (Object, Buffer)
+        ensures { (result.0).slot ≡ slot }
+    {
+        let buffer = self.buffers.get(slot);
+        (Object::found(buffer.native.buffer, slot), buffer)
+    }
+
+    pub fn texture(&self, slot: u32) -> (Object, Texture)
+        ensures { (result.0).slot ≡ slot }
+    {
+        let texture = self.textures.get(slot);
+        (Object::found(texture.native.image, slot), texture)
+    }
+
+    pub fn timeline(&self, slot: u32) -> Object
+        ensures { result.slot ≡ slot }
+    {
+        Object::found(self.timelines.get(slot), slot)
+    }
+
+    /// What says that the window is done with a texture of its surface.
+    pub fn acquired(&self, slot: u32) -> Object
+        ensures { result.slot ≡ slot }
+    {
+        Object::found(presentation_of(&self.textures.get(slot)).acquired, slot)
+    }
+
+    /// What tells the window that the GPU is done with it.
+    pub fn drawn(&self, slot: u32) -> Object
+        ensures { result.slot ≡ slot }
+    {
+        Object::found(presentation_of(&self.textures.get(slot)).drawn, slot)
+    }
 }
 
 impl Drop for Shared {
@@ -297,7 +336,9 @@ fn message_of(device: u64) -> String {
     String::from_utf8_lossy(&text[..length]).into_owned()
 }
 
-fn queue_index(queue: QueueKind) -> u32 {
+fn queue_index(queue: QueueKind) -> u32
+    ensures { result ≡ specs.queue_index queue }
+{
     match queue {
         QueueKind::Graphics => 0,
         QueueKind::AsyncCompute => 1,
@@ -322,11 +363,6 @@ fn presentation_of(texture: &Texture) -> Presentation {
     }
 }
 
-/// A binary semaphore between the GPU's work and the window.
-fn everything(semaphore: u64) -> SemaphorePoint {
-    SemaphorePoint { semaphore, value: 0, stages: lowering::semaphore_stages(rhi_model::stage::ALL) }
-}
-
 pub struct VulkanSurface {
     shared: Arc<Shared>,
     surface: u64,
@@ -346,6 +382,7 @@ impl Device for VulkanDevice {
     // No contract says what Vulkan's semaphores do, so that they count is trusted, as all of the shim is.
     ghost Passed = { λ _ _ _. ⊤ };
     ghost Described = { λ _ _ _. ⊤ };
+    ghost Serves = { λ queue pool. pool.queue ≡ specs.queue_index queue };
 
     fn capabilities(&self) -> Capabilities {
         self.shared.can
@@ -526,32 +563,7 @@ impl Device for VulkanDevice {
     }
 
     fn submit(&self, queue: QueueKind, submission: Submission<VulkanList>) -> Result<(), DeviceError> {
-        let mut lists = Vec::new();
-        for list in &submission.lists {
-            lists.push(list.finish()?);
-        }
-        let mut waits = Vec::new();
-        for wait in &submission.waits {
-            waits.push(SemaphorePoint {
-                semaphore: self.shared.timelines.get(wait.timeline),
-                value: wait.value,
-                stages: lowering::semaphore_stages(rhi_semantics::wait_stages(wait.scope)),
-            });
-        }
-        for slot in &submission.acquired {
-            waits.push(everything(presentation_of(&self.shared.textures.get(*slot)).acquired));
-        }
-        let mut signals = Vec::new();
-        for slot in &submission.presented {
-            signals.push(everything(presentation_of(&self.shared.textures.get(*slot)).drawn));
-        }
-        for signal in &submission.signals {
-            signals.push(SemaphorePoint {
-                semaphore: self.shared.timelines.get(signal.timeline),
-                value: signal.value,
-                stages: lowering::semaphore_stages(rhi_model::stage::ALL),
-            });
-        }
+        let NativeSubmission { lists, waits, signals } = NativeSubmission::of(&self.shared, &submission)?;
         check(shim::shim_submit(self.shared.device, queue_index(queue), &lists, &waits, &signals))
     }
 

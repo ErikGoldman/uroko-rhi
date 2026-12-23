@@ -136,8 +136,8 @@ pub enum IndexFormat {
 pub const PUSH_CONSTANT_BYTES: usize = 128;
 
 pub trait CommandList {
-    /// That nothing is recorded yet.
-    ghost Fresh: { Self → Type 0 };
+    /// That nothing is recorded yet, and that it is for the queue.
+    ghost Fresh: { types.backend-QueueKind → Self → Type 0 };
     /// That recording the steps took the list from the first state to the second.
     ghost Adds: { (before : Self) → List specs.Step → (after : Self) → Type 0 };
 

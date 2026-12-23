@@ -35,7 +35,7 @@ int main(void) {
   EXPECT(shim_begin_list(device, pool, 0, &list) == SHIM_OK);
   shim_copy_buffer(device, list, from.buffer, 4, to.buffer, 0, sizeof sent);
   EXPECT(shim_end_list(device, list) == SHIM_OK);
-  ShimSemaphorePoint done = {timeline, 1, 0x10000 /* all commands */};
+  ShimSemaphorePoint done = {{.handle = timeline}, 1, 0x10000 /* all commands */};
   EXPECT(shim_submit(device, 0, &list, 1, NULL, 0, &done, 1) == SHIM_OK);
   EXPECT(shim_wait_timeline(device, timeline, 1, 5000000000) == SHIM_OK);
   uint64_t value = 0;

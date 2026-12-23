@@ -1,0 +1,85 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use [], ◌++◌, ◌≡◌, ◌∷◌
+from Rattle.rhi_vulkan.crate.given use
+    commands-extended-given, commands-impl-CommandBuffer-barriers-given, commands-impl-CommandBuffer-begin-given,
+    commands-impl-CommandBuffer-copy_buffer-given, commands-impl-CommandBuffer-copy_buffer_to_image-given,
+    commands-impl-CommandBuffer-copy_image_to_buffer-given, commands-impl-CommandBuffer-note-given,
+    commands-impl-CommandBuffer-note_work-given, list-impl-CommandList-for-VulkanList-barrier-given,
+    submission-impl-NativeSubmission-of-given
+from Rattle.rhi_vulkan.specs.Commands use
+    Begin, CopyBuffer, CopyBufferToImage, CopyImageToBuffer, PipelineBarrier, Work, buffer_told, buffers_wanted,
+    image_told, images_wanted, written
+from Rattle.rhi_vulkan.specs.Submission use everything, handle_of, point_told, signal_wanted, wait_wanted
+from RattleOwnership.Model use listed, unlisted
+from std.List use map
+
+-- ---- What the ghost record becomes
+
+abbrev pub commands-impl-CommandBuffer-begin {𝓁} : commands-impl-CommandBuffer-begin-given {𝓁}
+commands-impl-CommandBuffer-begin = record {
+  new-ghosts = λ args. record { part = listed [ written (Begin args.queue) ] };
+}
+
+abbrev pub commands-extended {𝓁} : (ghosts : _) → commands-extended-given {𝓁} ghosts
+commands-extended ghosts = record {
+  new-ghosts = λ args. record { part = listed (unlisted args.recorded.part ++ [ written ghosts.command ]) };
+}
+
+abbrev pub commands-impl-CommandBuffer-note {𝓁} : (ghosts : _) → commands-impl-CommandBuffer-note-given {𝓁} ghosts
+commands-impl-CommandBuffer-note ghosts = record {
+  -- What stands in for the record while it is out, which nothing reads.
+  new-ghosts = record { part = listed [] };
+  extended-recorded-ghosts = record { command = ghosts.command };
+}
+
+abbrev pub commands-impl-CommandBuffer-note_work {𝓁} : commands-impl-CommandBuffer-note_work-given {𝓁}
+commands-impl-CommandBuffer-note_work = record { note-ghosts = record { command = Work } }
+
+abbrev pub commands-impl-CommandBuffer-barriers {𝓁} : commands-impl-CommandBuffer-barriers-given {𝓁}
+commands-impl-CommandBuffer-barriers = record {
+  note-ghosts = λ args. record { command = PipelineBarrier args.buffers args.images };
+}
+
+abbrev pub commands-impl-CommandBuffer-copy_buffer {𝓁} : commands-impl-CommandBuffer-copy_buffer-given {𝓁}
+commands-impl-CommandBuffer-copy_buffer = record {
+  note-ghosts = λ args. record { command = CopyBuffer args.copy };
+}
+
+abbrev pub commands-impl-CommandBuffer-copy_buffer_to_image {𝓁}
+    : commands-impl-CommandBuffer-copy_buffer_to_image-given {𝓁}
+commands-impl-CommandBuffer-copy_buffer_to_image = record {
+  note-ghosts = λ args. record { command = CopyBufferToImage args.copy };
+}
+
+abbrev pub commands-impl-CommandBuffer-copy_image_to_buffer {𝓁}
+    : commands-impl-CommandBuffer-copy_image_to_buffer-given {𝓁}
+commands-impl-CommandBuffer-copy_image_to_buffer = record {
+  note-ghosts = λ args. record { command = CopyImageToBuffer args.copy };
+}
+
+-- ---- Loops
+
+abbrev pub list-impl-CommandList-for-VulkanList-barrier {𝓁} : list-impl-CommandList-for-VulkanList-barrier-given {𝓁, _}
+list-impl-CommandList-for-VulkanList-barrier = record {
+  loop-barrier = λ now.
+    (map buffer_told now.buffers ++ buffers_wanted now.barrier-iterator ≡ buffers_wanted now.args.barriers.now)
+    × (map image_told now.images ++ images_wanted now.barrier-iterator ≡ images_wanted now.args.barriers.now);
+}
+
+abbrev pub submission-impl-NativeSubmission-of {𝓁} : submission-impl-NativeSubmission-of-given {𝓁, _}
+submission-impl-NativeSubmission-of = record {
+  loop-list = λ now. now.lists ++ map handle_of now.list-iterator ≡ map handle_of now.args.submission.now.lists;
+  loop-wait = λ now.
+    map point_told now.waits ++ map wait_wanted now.wait-iterator ≡ map wait_wanted now.args.submission.now.waits;
+  loop-slot = λ now.
+    map point_told now.waits ++ map everything now.slot-iterator
+    ≡ map wait_wanted now.args.submission.now.waits ++ map everything now.args.submission.now.acquired;
+  loop-slot-2 = λ now.
+    map point_told now.signals ++ map everything now.slot-iterator
+    ≡ map everything now.args.submission.now.presented;
+  loop-signal = λ now.
+    map point_told now.signals ++ map signal_wanted now.signal-iterator
+    ≡ map everything now.args.submission.now.presented ++ map signal_wanted now.args.submission.now.signals;
+}

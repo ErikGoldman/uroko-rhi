@@ -2,4 +2,63 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Lowering
-pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+pub mod Commands
+pub mod Written
+from RattleGenerated.Prelude use [], refl, ◌∷◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.rhi_vulkan.crate.needs use
+    list-impl-CommandList-for-VulkanList-barrier-returns-goal,
+    list-impl-CommandList-for-VulkanList-copy_buffer-returns-goal,
+    list-impl-CommandList-for-VulkanList-copy_buffer_to_texture-returns-goal,
+    list-impl-CommandList-for-VulkanList-copy_texture_to_buffer-returns-goal
+from Rattle.rhi_vulkan.crate.proofs.Commands use read_back, untouched, worked
+from Rattle.rhi_vulkan.specs.Commands use
+    CopyBuffer, CopyBufferToImage, CopyImageToBuffer, PipelineBarrier, barriers, buffer_copy, buffer_told, image_told,
+    readback, upload
+from std.List use append-nil, append_assoc, map, map-append
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc, map-append, read_back, worked, untouched)
+
+pub list-impl-CommandList-for-VulkanList-copy_buffer-returns {𝓁}
+    : list-impl-CommandList-for-VulkanList-copy_buffer-returns-goal {𝓁}
+list-impl-CommandList-for-VulkanList-copy_buffer-returns known = record {
+  added = [ CopyBuffer (record {
+    source = known.buffer.result;
+    source_offset = known.args.source.offset;
+    destination = known.buffer-2.result;
+    destination_offset = known.args.destination.offset;
+    size = known.args.source.size;
+  }) ];
+  says = buffer_copy known.buffer.ensures.value known.buffer-2.ensures.value;
+  grew = grind only (known.copy_buffer.ensures.value, known.end-self);
+}
+
+pub list-impl-CommandList-for-VulkanList-copy_buffer_to_texture-returns {𝓁}
+    : list-impl-CommandList-for-VulkanList-copy_buffer_to_texture-returns-goal {𝓁}
+list-impl-CommandList-for-VulkanList-copy_buffer_to_texture-returns known =
+    let copy = known.image_copy.ensures.value in
+    record {
+      added = [ CopyBufferToImage known.image_copy.result ];
+      says = upload copy.buffer_is (copy.image_is, copy.mip_is, refl, copy.layer_is, refl);
+      grew = grind only (known.copy_buffer_to_image.ensures.value, known.end-self);
+    }
+
+pub list-impl-CommandList-for-VulkanList-copy_texture_to_buffer-returns {𝓁}
+    : list-impl-CommandList-for-VulkanList-copy_texture_to_buffer-returns-goal {𝓁}
+list-impl-CommandList-for-VulkanList-copy_texture_to_buffer-returns known =
+    let copy = known.image_copy.ensures.value in
+    record {
+      added = [ CopyImageToBuffer known.image_copy.result ];
+      says = readback (copy.image_is, copy.mip_is, refl, copy.layer_is, refl) copy.buffer_is;
+      grew = grind only (known.copy_image_to_buffer.ensures.value, known.end-self);
+    }
+
+pub list-impl-CommandList-for-VulkanList-barrier-returns {𝓁}
+    : list-impl-CommandList-for-VulkanList-barrier-returns-goal {𝓁}
+list-impl-CommandList-for-VulkanList-barrier-returns known = record {
+  added = [ PipelineBarrier known.loop-barrier.buffers known.loop-barrier.images ];
+  says = barriers
+    (grind (append-nil (map buffer_told known.loop-barrier.buffers)))
+    (grind (append-nil (map image_told known.loop-barrier.images)));
+  grew = grind only (known.barriers.ensures.value, known.end-self);
+}

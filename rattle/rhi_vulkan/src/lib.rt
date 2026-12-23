@@ -3,10 +3,12 @@
 //! The Vulkan backend. It calls Vulkan through `vk_shim`, whose contracts are trusted.
 
 pub mod cache;
+mod commands;
 mod device;
 mod list;
 mod lowering;
 mod shim;
+mod submission;
 mod table;
 
 use std::env;

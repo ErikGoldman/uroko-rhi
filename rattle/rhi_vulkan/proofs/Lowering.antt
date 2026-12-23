@@ -6,7 +6,9 @@ from RattleGenerated.Prelude use
 use Rattle.rhi.types as types
 from Rattle.rhi.types use command-Access as Access
 from Rattle.rhi_semantics.specs use meaning
-from Rattle.rhi_vulkan.specs use IsOfImages, NamesStage, access_bit, accesses, flags_of_stages, layout, meets, permits, stage_bit, stages
+from Rattle.rhi_vulkan.specs use
+    IsOfImages, NamesStage, access_bit, accesses, flags_of_stages, layout, meets, permits, semaphore_stages, stage_bit,
+    stages
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
 from native.Bits use bit_and-two-pow, two-pow-pos, test_bit, test_bit-bit_or
 from std.Path use ap, subst, sym, ◌∙◌
@@ -53,6 +55,16 @@ stages_are_kept mask stage below has = go (eqb mask 1023) refl
       | inl host ↦ inl (subst (λ s. test_bit (bit_or 65536 16384) (stage_bit s) ≡ true) (sym host) refl)
       | inr other ↦ inr (refl, other)
     ]
+
+-- A semaphore can't wait in the host's stage, which is the last.
+pub semaphore_stages_are_kept : (mask stage : ℕ) → stage < 9 → test_bit mask stage ≡ true
+    → NamesStage (semaphore_stages mask) stage
+unfolding test_bit
+semaphore_stages_are_kept mask stage below has = go (eqb mask 1023) refl
+  where
+    go : (b : Bool) → eqb mask 1023 ≡ b → NamesStage (cond b 65536 (stages mask)) stage
+    go false _ = stages_are_kept mask stage (omega only below) has
+    go true _ = inr (refl, λ is. absurd (omega only (is, below)))
 
 pub accesses_are_kept : (mask access : ℕ) → access < 12 → test_bit mask access ≡ true
     → test_bit (accesses mask) (access_bit access) ≡ true
