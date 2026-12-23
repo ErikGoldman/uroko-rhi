@@ -1,5 +1,5 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary")
-load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//bazel:vulkan_test.bzl", "vulkan_test")
 
 # Shows a changing color, in a window or in none.
 rattle_binary(
@@ -20,19 +20,13 @@ rattle_binary(
     ],
 )
 
-# Needs a Vulkan driver, so it isn't part of `//...`.
-sh_test(
+vulkan_test(
     name = "presenting_headless_test",
     size = "small",
-    srcs = ["run.sh"],
     args = [
         "$(rootpath :presenting)",
         "headless",
         "60",
     ],
     data = [":presenting"],
-    tags = [
-        "local",
-        "manual",
-    ],
 )

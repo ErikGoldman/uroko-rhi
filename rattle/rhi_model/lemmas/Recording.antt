@@ -2,11 +2,11 @@
 
 from RattleGenerated.Prelude use
     Bool, List, Some, [], bit_and, bit_or, cond, eqb, false, inl, inr, not, refl, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌-◌, ◌^◌, ◌||◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌⊎◌
-from Rattle.rhi_model.crate.proofs.Masks use
+from Rattle.rhi_model.specs.Lemmas.Masks use
     both, contains_has, either, has_and, has_none, has_or, in_added, not_zero, now_on, or_left, or_right, same_queue_is,
     some_bit, still_on
-from Rattle.rhi_model.crate.proofs.Memory use Every, IsShown, Recalls, every_map, every_pushed, memory_keeps_event
-from Rattle.rhi_model.crate.proofs.Tracking use Tracks
+from Rattle.rhi_model.specs.Lemmas.Memory use Every, IsShown, Recalls, every_map, every_pushed, memory_keeps_event
+from Rattle.rhi_model.specs.Lemmas.Tracking use Tracks
 from Rattle.rhi_model.specs.Ordering use
     Available, Event, Extends, Follows, Has, History, InFirstScope, StartsAvailable, Visible, Writes, accesses, orders,
     queue_of, transitions

@@ -1,0 +1,371 @@
+//! What the planner remembers of a whole resource, and what a use of some of its parts needs.
+
+use std::vec::Vec;
+
+use rhi::backend::{DeviceError, QueueKind, Wait, WaitScope};
+use rhi::command::{Access, Barrier};
+use rhi::resource::{ResourceRange, TextureDesc, TextureKind, TextureRange};
+use rhi::slots::Key;
+
+use crate::part::{Part, Place, Source, Step};
+use crate::planner::{timeline_of, Signalled};
+
+/// What a texture was made for, beyond being sampled and copied.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Role {
+    pub color_target: bool,
+    pub depth_target: bool,
+    pub storage: bool,
+    /// Whether it is a surface's, which can only be drawn or copied to, and presented.
+    pub is_surface: bool,
+}
+
+impl Role {
+    pub const BUFFER: Role = Role { color_target: false, depth_target: false, storage: true, is_surface: false };
+    pub const SURFACE: Role = Role { color_target: true, depth_target: false, storage: false, is_surface: true };
+
+    pub fn of(desc: &TextureDesc) -> Role {
+        let is_target = !desc.format.is_compressed() && desc.kind != TextureKind::Volume;
+        Role {
+            color_target: is_target && !desc.format.is_depth(),
+            depth_target: is_target && desc.format.is_depth(),
+            storage: desc.storage,
+            is_surface: false,
+        }
+    }
+
+    pub fn allows(&self, access: Access) -> bool {
+        match access {
+            Access::RenderTarget(_) => self.color_target,
+            Access::DepthWrite(_) | Access::DepthRead => self.depth_target,
+            Access::ShaderWrite(_) | Access::ShaderReadWrite(_) => self.storage,
+            Access::Present => self.is_surface,
+            Access::ShaderRead(_) | Access::CopySrc => !self.is_surface,
+            _ => true,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Tracked {
+    pub key: Key,
+    pub is_image: bool,
+    /// Whether the CPU can map it.
+    pub host_visible: bool,
+    pub role: Role,
+    /// Whether it is a surface's texture that no submission has waited for yet.
+    pub is_acquired: bool,
+    pub mips: u32,
+    /// By layer and then by mip. A buffer has one part.
+    pub layers: Vec<Vec<Part>>,
+}
+
+/// Some mips of some layers, up to the ends.
+#[derive(Clone, Copy)]
+pub struct Window {
+    pub first_mip: u32,
+    pub end_mip: u32,
+    pub first_layer: u32,
+    pub end_layer: u32,
+}
+
+pub fn new_parts(layers: u32, mips: u32) -> Vec<Vec<Part>>
+    ensures { result ≡ specs.new_parts layers mips }
+{
+    let mut parts = Vec::new();
+    for _layer in 0..layers {
+        parts.push(new_row(mips));
+    }
+    parts
+}
+
+fn new_row(mips: u32) -> Vec<Part>
+    ensures { result ≡ specs.new_row mips }
+{
+    let mut row = Vec::new();
+    for _mip in 0..mips {
+        row.push(Part::new());
+    }
+    row
+}
+
+/// The parts of the range, unless it is empty or its ends are beyond any.
+pub fn window_of(range: ResourceRange) -> Option<Window>
+    ensures { (window : _) → result ≡ Some window → specs.IsWindow range window }
+{
+    let range = rhi_semantics::range(range);
+    let Some(end_mip) = range.first_mip.checked_add(range.mips) else { return None };
+    let Some(end_layer) = range.first_layer.checked_add(range.layers) else { return None };
+    if range.mips == 0 || range.layers == 0 {
+        return None;
+    }
+    Some(Window { first_mip: range.first_mip, end_mip, first_layer: range.first_layer, end_layer })
+}
+
+fn within(first: u32, end: u32, index: usize) -> bool
+    ensures { result ≡ specs.within first end index }
+{
+    first as usize <= index && index < end as usize
+}
+
+impl Tracked {
+    /// The first part of the window that can't have the access.
+    pub fn refusing(&self, window: Window, access: Access) -> Option<Part>
+        ensures { result ≡ None → specs.no_layer_refuses window access 0 self.now.layers ≡ true }
+    {
+        let mut layer = 0;
+        for row in &self.layers {
+            if within(window.first_layer, window.end_layer, layer) {
+                if let Some(part) = refusing_in(row, window, access) {
+                    return Some(part);
+                }
+            }
+            layer += 1;
+        }
+        None
+    }
+
+    /// Makes the submission wait for each other queue's that has used a part of the window.
+    pub fn await_parts(&self, waits: &mut Vec<Wait>, window: Window, queue: QueueKind)
+        ensures { waits.new ≡ specs.layer_waits window queue 0 self.now.layers waits.old }
+    {
+        let mut layer = 0;
+        for row in &self.layers {
+            if within(window.first_layer, window.end_layer, layer) {
+                await_row(waits, row, window, queue);
+            }
+            layer += 1;
+        }
+    }
+
+    /// The barriers that the use needs: one if all of the parts need the same, or else one for each.
+    pub fn barriers(&self, resource: ResourceRange, window: Window, step: &Step) -> Vec<Barrier>
+        ensures { specs.Barriers resource window step.now self.now.layers result }
+    {
+        let mut barriers = Vec::new();
+        let mut layer = 0;
+        for row in &self.layers {
+            if within(window.first_layer, window.end_layer, layer) {
+                row_barriers(&mut barriers, row, resource, window, layer as u32, step);
+            }
+            layer += 1;
+        }
+        let Some(first) = barriers.first() else { return barriers };
+        let source = Source { before: first.before, is_waited_for: first.is_waited_for };
+        if !self.all_have(window, step, source) {
+            return barriers;
+        }
+        let mut one = Vec::new();
+        one.push(barrier(resource, source, step.after));
+        one
+    }
+
+    fn all_have(&self, window: Window, step: &Step, source: Source) -> bool
+        ensures { result ≡ true → specs.LayersHave window step.now source 0 self.now.layers }
+    {
+        let mut layer = 0;
+        for row in &self.layers {
+            if within(window.first_layer, window.end_layer, layer) && !row_has(row, window, step, source) {
+                return false;
+            }
+            layer += 1;
+        }
+        true
+    }
+
+    /// The resource once the use is planned.
+    pub fn after(&self, window: Window, step: &Step) -> Tracked
+        ensures { result ≡ specs.tracked_after window step.now self.now }
+    {
+        let mut layers = Vec::new();
+        let mut layer = 0;
+        for row in &self.layers {
+            layers.push(row_after(row, within(window.first_layer, window.end_layer, layer), window, step));
+            layer += 1;
+        }
+        Tracked {
+            key: self.key,
+            is_image: self.is_image,
+            host_visible: self.host_visible,
+            role: self.role,
+            is_acquired: false,
+            mips: self.mips,
+            layers,
+        }
+    }
+}
+
+/// What the CPU does to a buffer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HostAccess {
+    Read,
+    Write,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HostError {
+    /// The buffer was destroyed, or the CPU can't map it.
+    Unknown,
+    /// The GPU may still use the buffer, or wrote it with no pass after that has it as `Access::HostRead`.
+    InUse,
+    /// Nothing has written the buffer.
+    Undefined,
+    Device(DeviceError),
+}
+
+impl Tracked {
+    /// The buffer once the CPU has touched it.
+    pub fn after_host(&self, access: HostAccess, waited: &Signalled) -> Result<Tracked, HostError>
+        ensures { (after : _) → result ≡ Ok after → specs.HostUse access waited.now self.now after }
+    {
+        if !self.host_visible || self.layers.len() != 1 || self.layers[0].len() != 1 {
+            return Err(HostError::Unknown);
+        }
+        let part = self.layers[0][0];
+        if !part.is_hosts(waited) {
+            return Err(HostError::InUse);
+        }
+        if access == HostAccess::Read && !part.is_filled {
+            return Err(HostError::Undefined);
+        }
+        let mut row = Vec::new();
+        row.push(Part { is_filled: true, ..part });
+        let mut layers = Vec::new();
+        layers.push(row);
+        Ok(Tracked {
+            key: self.key,
+            is_image: self.is_image,
+            host_visible: self.host_visible,
+            role: self.role,
+            is_acquired: self.is_acquired,
+            mips: self.mips,
+            layers,
+        })
+    }
+}
+
+fn refusing_in(row: &Vec<Part>, window: Window, access: Access) -> Option<Part>
+    ensures { result ≡ None → specs.no_part_refuses window access 0 row.now ≡ true }
+{
+    let mut mip = 0;
+    for part in row {
+        if within(window.first_mip, window.end_mip, mip) && part.refuses(access) {
+            return Some(*part);
+        }
+        mip += 1;
+    }
+    None
+}
+
+fn await_row(waits: &mut Vec<Wait>, row: &Vec<Part>, window: Window, queue: QueueKind)
+    ensures { waits.new ≡ specs.row_waits window queue 0 row.now waits.old }
+{
+    let mut mip = 0;
+    for part in row {
+        if within(window.first_mip, window.end_mip, mip) {
+            await_part(waits, part.awaited(queue));
+        }
+        mip += 1;
+    }
+}
+
+fn await_part(waits: &mut Vec<Wait>, awaited: Option<Place>)
+    ensures { waits.new ≡ specs.waits_with awaited waits.old }
+{
+    let Some(place) = awaited else { return };
+    let needed = Wait { timeline: timeline_of(place.queue), value: place.value, scope: WaitScope::Everything };
+    if !is_waited_for(waits, needed) {
+        waits.push(needed);
+    }
+}
+
+/// Whether some wait does for this one. A wait for a value is also one for each lower value.
+fn is_waited_for(waits: &Vec<Wait>, needed: Wait) -> bool
+    ensures { result ≡ specs.is_waited_for waits.now needed }
+{
+    for wait in waits {
+        if wait.timeline == needed.timeline && needed.value <= wait.value && holds_everything(wait.scope) {
+            return true;
+        }
+    }
+    false
+}
+
+fn holds_everything(scope: WaitScope) -> bool
+    ensures { result ≡ specs.holds_everything scope }
+{
+    scope == WaitScope::Everything
+}
+
+fn row_barriers(
+    barriers: &mut Vec<Barrier>,
+    row: &Vec<Part>,
+    resource: ResourceRange,
+    window: Window,
+    layer: u32,
+    step: &Step,
+)
+    ensures { barriers.new ≡ barriers.old ++ specs.row_barriers resource window step.now layer 0 row.now }
+{
+    let mut mip = 0;
+    for part in row {
+        if within(window.first_mip, window.end_mip, mip) {
+            if let Some(source) = part.source(step) {
+                barriers.push(barrier(part_of(resource, layer, mip as u32), source, step.after));
+            }
+        }
+        mip += 1;
+    }
+}
+
+fn barrier(resource: ResourceRange, source: Source, after: Access) -> Barrier
+    ensures { result ≡ specs.barrier_after resource source after }
+{
+    Barrier { resource, before: source.before, after, is_waited_for: source.is_waited_for }
+}
+
+fn part_of(resource: ResourceRange, layer: u32, mip: u32) -> ResourceRange
+    ensures { result ≡ specs.part_of resource layer mip }
+{
+    match resource {
+        ResourceRange::Buffer(buffer) => ResourceRange::Buffer(buffer),
+        ResourceRange::Texture(range) => ResourceRange::Texture(TextureRange {
+            texture: range.texture,
+            first_mip: mip,
+            mips: 1,
+            first_layer: layer,
+            layers: 1,
+        }),
+    }
+}
+
+fn row_has(row: &Vec<Part>, window: Window, step: &Step, source: Source) -> bool
+    ensures { result ≡ true → specs.RowHas window step.now source 0 row.now }
+{
+    let mut mip = 0;
+    for part in row {
+        if within(window.first_mip, window.end_mip, mip) && !is_source(part.source(step), source) {
+            return false;
+        }
+        mip += 1;
+    }
+    true
+}
+
+fn is_source(found: Option<Source>, source: Source) -> bool
+    ensures { result ≡ true → found ≡ Some source }
+{
+    found == Some(source)
+}
+
+fn row_after(row: &Vec<Part>, is_used: bool, window: Window, step: &Step) -> Vec<Part>
+    ensures { result ≡ specs.row_after is_used window step.now 0 row.now }
+{
+    let mut after = Vec::new();
+    let mut mip = 0;
+    for part in row {
+        after.push(if is_used && within(window.first_mip, window.end_mip, mip) { part.after(step) } else { *part });
+        mip += 1;
+    }
+    after
+}

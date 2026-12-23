@@ -1,0 +1,573 @@
+-- What the planner's tests on accesses say of the model's masks.
+
+from RattleGenerated.Prelude use Bool, bit_and, bit_or, cond, eqb, false, inl, inr, not, refl, true, ℕ, ◌&&◌, ◌||◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from Rattle.rhi.types use
+    AsyncCompute, Clear, CopyDst, CopySrc, DepthRead, DepthWrite, Discard, Graphics, HostRead, IndexRead, IndirectArgs,
+    Load, Present, RenderTarget, ShaderRead, ShaderReadWrite, ShaderWrite, Transfer, Undefined,
+    backend-QueueKind as QueueKind, command-Access as Access, command-Stages as Stages
+from Rattle.rhi_framegraph.specs.Parts use
+    Widens, covers, covers_stages, gpu_writes, has_stages, is_present, is_supported, reads, same_queue
+from Rattle.rhi_framegraph.specs.Streams use is_handover, use_of
+from Rattle.rhi_model.specs.Planning use OnlyReads
+from Rattle.rhi_model.specs.State use ALL_ACCESS, ALL_STAGES, READ_ACCESS, contains, is_host, meets, same_layout
+use Rattle.rhi_model.types as model
+from Rattle.rhi_semantics.specs use meaning, queue, shader_stages
+from native.Bits use bit_and_self
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev mask : (vertex fragment compute : Bool) → ℕ
+mask vertex fragment compute = bit_or (bit_or (cond vertex 4 0) (cond fragment 16 0)) (cond compute 128 0)
+
+mask_contains : (v f c v' f' c' : Bool) → ((v || not v') && ((f || not f') && (c || not c'))) ≡ true
+    → contains (mask v f c) (mask v' f' c') ≡ true
+mask_contains false false false false false false _ = refl
+mask_contains false false false false false true is = absurd (grind only is)
+mask_contains false false false false true false is = absurd (grind only is)
+mask_contains false false false false true true is = absurd (grind only is)
+mask_contains false false false true false false is = absurd (grind only is)
+mask_contains false false false true false true is = absurd (grind only is)
+mask_contains false false false true true false is = absurd (grind only is)
+mask_contains false false false true true true is = absurd (grind only is)
+mask_contains false false true false false false _ = refl
+mask_contains false false true false false true _ = refl
+mask_contains false false true false true false is = absurd (grind only is)
+mask_contains false false true false true true is = absurd (grind only is)
+mask_contains false false true true false false is = absurd (grind only is)
+mask_contains false false true true false true is = absurd (grind only is)
+mask_contains false false true true true false is = absurd (grind only is)
+mask_contains false false true true true true is = absurd (grind only is)
+mask_contains false true false false false false _ = refl
+mask_contains false true false false false true is = absurd (grind only is)
+mask_contains false true false false true false _ = refl
+mask_contains false true false false true true is = absurd (grind only is)
+mask_contains false true false true false false is = absurd (grind only is)
+mask_contains false true false true false true is = absurd (grind only is)
+mask_contains false true false true true false is = absurd (grind only is)
+mask_contains false true false true true true is = absurd (grind only is)
+mask_contains false true true false false false _ = refl
+mask_contains false true true false false true _ = refl
+mask_contains false true true false true false _ = refl
+mask_contains false true true false true true _ = refl
+mask_contains false true true true false false is = absurd (grind only is)
+mask_contains false true true true false true is = absurd (grind only is)
+mask_contains false true true true true false is = absurd (grind only is)
+mask_contains false true true true true true is = absurd (grind only is)
+mask_contains true false false false false false _ = refl
+mask_contains true false false false false true is = absurd (grind only is)
+mask_contains true false false false true false is = absurd (grind only is)
+mask_contains true false false false true true is = absurd (grind only is)
+mask_contains true false false true false false _ = refl
+mask_contains true false false true false true is = absurd (grind only is)
+mask_contains true false false true true false is = absurd (grind only is)
+mask_contains true false false true true true is = absurd (grind only is)
+mask_contains true false true false false false _ = refl
+mask_contains true false true false false true _ = refl
+mask_contains true false true false true false is = absurd (grind only is)
+mask_contains true false true false true true is = absurd (grind only is)
+mask_contains true false true true false false _ = refl
+mask_contains true false true true false true _ = refl
+mask_contains true false true true true false is = absurd (grind only is)
+mask_contains true false true true true true is = absurd (grind only is)
+mask_contains true true false false false false _ = refl
+mask_contains true true false false false true is = absurd (grind only is)
+mask_contains true true false false true false _ = refl
+mask_contains true true false false true true is = absurd (grind only is)
+mask_contains true true false true false false _ = refl
+mask_contains true true false true false true is = absurd (grind only is)
+mask_contains true true false true true false _ = refl
+mask_contains true true false true true true is = absurd (grind only is)
+mask_contains true true true false false false _ = refl
+mask_contains true true true false false true _ = refl
+mask_contains true true true false true false _ = refl
+mask_contains true true true false true true _ = refl
+mask_contains true true true true false false _ = refl
+mask_contains true true true true false true _ = refl
+mask_contains true true true true true false _ = refl
+mask_contains true true true true true true _ = refl
+
+mask_within : (v f c : Bool) → contains ALL_STAGES (mask v f c) ≡ true
+mask_within false false false = refl
+mask_within false false true = refl
+mask_within false true false = refl
+mask_within false true true = refl
+mask_within true false false = refl
+mask_within true false true = refl
+mask_within true true false = refl
+mask_within true true true = refl
+
+mask_some : (v f c : Bool) → (v || (f || c)) ≡ true → mask v f c ≢ 0
+mask_some false false false is _ = absurd (grind only is)
+mask_some false false true _ none = absurd (grind only none)
+mask_some false true false _ none = absurd (grind only none)
+mask_some false true true _ none = absurd (grind only none)
+mask_some true false false _ none = absurd (grind only none)
+mask_some true false true _ none = absurd (grind only none)
+mask_some true true false _ none = absurd (grind only none)
+mask_some true true true _ none = absurd (grind only none)
+
+pub not_host : (on : QueueKind) → is_host (queue on) ≡ false
+not_host Graphics = refl
+not_host AsyncCompute = refl
+not_host Transfer = refl
+
+pub has_some : (on : QueueKind) (stages : Stages) → has_stages on stages ≡ true → shader_stages stages ≢ 0
+has_some Graphics stages is = mask_some stages.vertex stages.fragment stages.compute is
+has_some AsyncCompute stages is = mask_some stages.vertex stages.fragment stages.compute (grind only is)
+has_some Transfer _ never = absurd (grind only never)
+
+pub supported_stages : (on : QueueKind) (image mapped : Bool) (access : Access)
+    → is_supported on image mapped access ≡ true → is_present access ≡ false → (use_of access).stages ≢ 0
+supported_stages _ _ _ Undefined never _ = absurd (grind only never)
+supported_stages _ _ _ (RenderTarget Load) _ _ = λ none. absurd (omega only none)
+supported_stages _ _ _ (RenderTarget Clear) _ _ = λ none. absurd (omega only none)
+supported_stages _ _ _ (RenderTarget Discard) _ _ = λ none. absurd (omega only none)
+supported_stages _ _ _ (DepthWrite Load) _ _ = λ none. absurd (omega only none)
+supported_stages _ _ _ (DepthWrite Clear) _ _ = λ none. absurd (omega only none)
+supported_stages _ _ _ (DepthWrite Discard) _ _ = λ none. absurd (omega only none)
+supported_stages _ _ _ DepthRead _ _ = λ none. absurd (omega only none)
+supported_stages on _ _ (ShaderRead s) is _ = has_some on s is
+supported_stages on _ _ (ShaderWrite s) is _ = has_some on s is
+supported_stages on _ _ (ShaderReadWrite s) is _ = has_some on s is
+supported_stages _ _ _ IndexRead _ _ = λ none. absurd (omega only none)
+supported_stages _ _ _ IndirectArgs _ _ = λ none. absurd (omega only none)
+supported_stages _ _ _ CopySrc _ _ = λ none. absurd (omega only none)
+supported_stages _ _ _ CopyDst _ _ = λ none. absurd (omega only none)
+supported_stages _ _ _ Present _ never = absurd (grind only never)
+supported_stages _ _ _ HostRead _ _ = λ none. absurd (omega only none)
+
+pub within_stages : (access : Access) → contains ALL_STAGES (use_of access).stages ≡ true
+within_stages Undefined = refl
+within_stages (RenderTarget Load) = refl
+within_stages (RenderTarget Clear) = refl
+within_stages (RenderTarget Discard) = refl
+within_stages (DepthWrite Load) = refl
+within_stages (DepthWrite Clear) = refl
+within_stages (DepthWrite Discard) = refl
+within_stages DepthRead = refl
+within_stages (ShaderRead s) = mask_within s.vertex s.fragment s.compute
+within_stages (ShaderWrite s) = mask_within s.vertex s.fragment s.compute
+within_stages (ShaderReadWrite s) = mask_within s.vertex s.fragment s.compute
+within_stages IndexRead = refl
+within_stages IndirectArgs = refl
+within_stages CopySrc = refl
+within_stages CopyDst = refl
+within_stages Present = refl
+within_stages HostRead = refl
+
+pub within_access : (access : Access) → contains ALL_ACCESS (use_of access).access ≡ true
+within_access Undefined = refl
+within_access (RenderTarget Load) = refl
+within_access (RenderTarget Clear) = refl
+within_access (RenderTarget Discard) = refl
+within_access (DepthWrite Load) = refl
+within_access (DepthWrite Clear) = refl
+within_access (DepthWrite Discard) = refl
+within_access DepthRead = refl
+within_access (ShaderRead s) = refl
+within_access (ShaderWrite s) = refl
+within_access (ShaderReadWrite s) = refl
+within_access IndexRead = refl
+within_access IndirectArgs = refl
+within_access CopySrc = refl
+within_access CopyDst = refl
+within_access Present = refl
+within_access HostRead = refl
+
+pub only_reads : (access : Access) → gpu_writes access ≡ false → is_handover access ≡ false → OnlyReads (use_of access)
+only_reads Undefined _ never = absurd (grind only never)
+only_reads (RenderTarget Load) never _ = absurd (grind only never)
+only_reads (RenderTarget Clear) never _ = absurd (grind only never)
+only_reads (RenderTarget Discard) never _ = absurd (grind only never)
+only_reads (DepthWrite Load) never _ = absurd (grind only never)
+only_reads (DepthWrite Clear) never _ = absurd (grind only never)
+only_reads (DepthWrite Discard) never _ = absurd (grind only never)
+only_reads DepthRead _ _ = refl
+only_reads (ShaderRead s) _ _ = refl
+only_reads (ShaderWrite s) never _ = absurd (grind only never)
+only_reads (ShaderReadWrite s) never _ = absurd (grind only never)
+only_reads IndexRead _ _ = refl
+only_reads IndirectArgs _ _ = refl
+only_reads CopySrc _ _ = refl
+only_reads CopyDst never _ = absurd (grind only never)
+only_reads Present _ never = absurd (grind only never)
+only_reads HostRead _ never = absurd (grind only never)
+
+pub keeps_layout : (on : QueueKind) (image mapped : Bool) (access : Access) → is_supported on image mapped access ≡ true
+    → same_layout (use_of access).layout model.Undefined ≡ false
+keeps_layout _ _ _ Undefined never = absurd (grind only never)
+keeps_layout _ _ _ (RenderTarget Load) _ = refl
+keeps_layout _ _ _ (RenderTarget Clear) _ = refl
+keeps_layout _ _ _ (RenderTarget Discard) _ = refl
+keeps_layout _ _ _ (DepthWrite Load) _ = refl
+keeps_layout _ _ _ (DepthWrite Clear) _ = refl
+keeps_layout _ _ _ (DepthWrite Discard) _ = refl
+keeps_layout _ _ _ DepthRead _ = refl
+keeps_layout _ _ _ (ShaderRead s) _ = refl
+keeps_layout _ _ _ (ShaderWrite s) _ = refl
+keeps_layout _ _ _ (ShaderReadWrite s) _ = refl
+keeps_layout _ _ _ IndexRead _ = refl
+keeps_layout _ _ _ IndirectArgs _ = refl
+keeps_layout _ _ _ CopySrc _ = refl
+keeps_layout _ _ _ CopyDst _ = refl
+keeps_layout _ _ _ Present _ = refl
+keeps_layout _ _ _ HostRead _ = refl
+
+pub reads_if_meant : (access : Access) → gpu_writes access ≡ true → meets (use_of access).access READ_ACCESS ≡ true
+    → reads access ≡ true
+reads_if_meant Undefined never _ = absurd (grind only never)
+reads_if_meant (RenderTarget Load) _ _ = refl
+reads_if_meant (RenderTarget Clear) _ never = absurd (grind only never)
+reads_if_meant (RenderTarget Discard) _ never = absurd (grind only never)
+reads_if_meant (DepthWrite Load) _ _ = refl
+reads_if_meant (DepthWrite Clear) _ never = absurd (grind only never)
+reads_if_meant (DepthWrite Discard) _ never = absurd (grind only never)
+reads_if_meant DepthRead never _ = absurd (grind only never)
+reads_if_meant (ShaderRead s) never _ = absurd (grind only never)
+reads_if_meant (ShaderWrite s) _ never = absurd (grind only never)
+reads_if_meant (ShaderReadWrite s) _ _ = refl
+reads_if_meant IndexRead never _ = absurd (grind only never)
+reads_if_meant IndirectArgs never _ = absurd (grind only never)
+reads_if_meant CopySrc never _ = absurd (grind only never)
+reads_if_meant CopyDst _ never = absurd (grind only never)
+reads_if_meant Present never _ = absurd (grind only never)
+reads_if_meant HostRead never _ = absurd (grind only never)
+
+-- A use that needs no barrier, or that a wider barrier makes way for, is a part of the other.
+pub record Includes (large small : Access) : Type 0 where
+  pub stages : contains (use_of large).stages (use_of small).stages ≡ true
+  pub access : contains (use_of large).access (use_of small).access ≡ true
+  pub layout : (use_of small).layout ≡ (use_of large).layout
+  pub same_writes : gpu_writes large ≡ gpu_writes small
+  pub same_handover : is_handover large ≡ is_handover small
+  pub same_present : is_present large ≡ is_present small
+
+shader_includes : (all some : Stages) → covers_stages all some ≡ true → Includes (ShaderRead all) (ShaderRead some)
+shader_includes all some is = record {
+  stages = mask_contains all.vertex all.fragment all.compute some.vertex some.fragment some.compute is;
+  access = refl; layout = refl; same_writes = refl; same_handover = refl; same_present = refl;
+}
+
+itself : (access : Access) → contains (use_of access).stages (use_of access).stages ≡ true → Includes access access
+itself access stages = record {
+  stages = stages;
+  access = grind only (bit_and_self (use_of access).access);
+  layout = refl; same_writes = refl; same_handover = refl; same_present = refl;
+}
+
+pub includes_itself : (access : Access) → Includes access access
+includes_itself access = itself access (grind only (bit_and_self (use_of access).stages))
+
+pub covers_reader : (now next : Access) → covers now next ≡ true
+    → Includes now next × (gpu_writes next ≡ false) × (is_handover next ≡ false) × (reads next ≡ true)
+covers_reader Undefined Undefined never = absurd (grind only never)
+covers_reader Undefined (RenderTarget _) never = absurd (grind only never)
+covers_reader Undefined (DepthWrite _) never = absurd (grind only never)
+covers_reader Undefined DepthRead never = absurd (grind only never)
+covers_reader Undefined (ShaderRead _) never = absurd (grind only never)
+covers_reader Undefined (ShaderWrite _) never = absurd (grind only never)
+covers_reader Undefined (ShaderReadWrite _) never = absurd (grind only never)
+covers_reader Undefined IndexRead never = absurd (grind only never)
+covers_reader Undefined IndirectArgs never = absurd (grind only never)
+covers_reader Undefined CopySrc never = absurd (grind only never)
+covers_reader Undefined CopyDst never = absurd (grind only never)
+covers_reader Undefined Present never = absurd (grind only never)
+covers_reader Undefined HostRead never = absurd (grind only never)
+covers_reader (RenderTarget _) Undefined never = absurd (grind only never)
+covers_reader (RenderTarget _) (RenderTarget _) never = absurd (grind only never)
+covers_reader (RenderTarget _) (DepthWrite _) never = absurd (grind only never)
+covers_reader (RenderTarget _) DepthRead never = absurd (grind only never)
+covers_reader (RenderTarget _) (ShaderRead _) never = absurd (grind only never)
+covers_reader (RenderTarget _) (ShaderWrite _) never = absurd (grind only never)
+covers_reader (RenderTarget _) (ShaderReadWrite _) never = absurd (grind only never)
+covers_reader (RenderTarget _) IndexRead never = absurd (grind only never)
+covers_reader (RenderTarget _) IndirectArgs never = absurd (grind only never)
+covers_reader (RenderTarget _) CopySrc never = absurd (grind only never)
+covers_reader (RenderTarget _) CopyDst never = absurd (grind only never)
+covers_reader (RenderTarget _) Present never = absurd (grind only never)
+covers_reader (RenderTarget _) HostRead never = absurd (grind only never)
+covers_reader (DepthWrite _) Undefined never = absurd (grind only never)
+covers_reader (DepthWrite _) (RenderTarget _) never = absurd (grind only never)
+covers_reader (DepthWrite _) (DepthWrite _) never = absurd (grind only never)
+covers_reader (DepthWrite _) DepthRead never = absurd (grind only never)
+covers_reader (DepthWrite _) (ShaderRead _) never = absurd (grind only never)
+covers_reader (DepthWrite _) (ShaderWrite _) never = absurd (grind only never)
+covers_reader (DepthWrite _) (ShaderReadWrite _) never = absurd (grind only never)
+covers_reader (DepthWrite _) IndexRead never = absurd (grind only never)
+covers_reader (DepthWrite _) IndirectArgs never = absurd (grind only never)
+covers_reader (DepthWrite _) CopySrc never = absurd (grind only never)
+covers_reader (DepthWrite _) CopyDst never = absurd (grind only never)
+covers_reader (DepthWrite _) Present never = absurd (grind only never)
+covers_reader (DepthWrite _) HostRead never = absurd (grind only never)
+covers_reader DepthRead Undefined never = absurd (grind only never)
+covers_reader DepthRead (RenderTarget _) never = absurd (grind only never)
+covers_reader DepthRead (DepthWrite _) never = absurd (grind only never)
+covers_reader DepthRead DepthRead _ = (includes_itself DepthRead, refl, refl, refl)
+covers_reader DepthRead (ShaderRead _) never = absurd (grind only never)
+covers_reader DepthRead (ShaderWrite _) never = absurd (grind only never)
+covers_reader DepthRead (ShaderReadWrite _) never = absurd (grind only never)
+covers_reader DepthRead IndexRead never = absurd (grind only never)
+covers_reader DepthRead IndirectArgs never = absurd (grind only never)
+covers_reader DepthRead CopySrc never = absurd (grind only never)
+covers_reader DepthRead CopyDst never = absurd (grind only never)
+covers_reader DepthRead Present never = absurd (grind only never)
+covers_reader DepthRead HostRead never = absurd (grind only never)
+covers_reader (ShaderRead _) Undefined never = absurd (grind only never)
+covers_reader (ShaderRead _) (RenderTarget _) never = absurd (grind only never)
+covers_reader (ShaderRead _) (DepthWrite _) never = absurd (grind only never)
+covers_reader (ShaderRead _) DepthRead never = absurd (grind only never)
+covers_reader (ShaderRead all) (ShaderRead some) is = (shader_includes all some is, refl, refl, refl)
+covers_reader (ShaderRead _) (ShaderWrite _) never = absurd (grind only never)
+covers_reader (ShaderRead _) (ShaderReadWrite _) never = absurd (grind only never)
+covers_reader (ShaderRead _) IndexRead never = absurd (grind only never)
+covers_reader (ShaderRead _) IndirectArgs never = absurd (grind only never)
+covers_reader (ShaderRead _) CopySrc never = absurd (grind only never)
+covers_reader (ShaderRead _) CopyDst never = absurd (grind only never)
+covers_reader (ShaderRead _) Present never = absurd (grind only never)
+covers_reader (ShaderRead _) HostRead never = absurd (grind only never)
+covers_reader (ShaderWrite _) Undefined never = absurd (grind only never)
+covers_reader (ShaderWrite _) (RenderTarget _) never = absurd (grind only never)
+covers_reader (ShaderWrite _) (DepthWrite _) never = absurd (grind only never)
+covers_reader (ShaderWrite _) DepthRead never = absurd (grind only never)
+covers_reader (ShaderWrite _) (ShaderRead _) never = absurd (grind only never)
+covers_reader (ShaderWrite _) (ShaderWrite _) never = absurd (grind only never)
+covers_reader (ShaderWrite _) (ShaderReadWrite _) never = absurd (grind only never)
+covers_reader (ShaderWrite _) IndexRead never = absurd (grind only never)
+covers_reader (ShaderWrite _) IndirectArgs never = absurd (grind only never)
+covers_reader (ShaderWrite _) CopySrc never = absurd (grind only never)
+covers_reader (ShaderWrite _) CopyDst never = absurd (grind only never)
+covers_reader (ShaderWrite _) Present never = absurd (grind only never)
+covers_reader (ShaderWrite _) HostRead never = absurd (grind only never)
+covers_reader (ShaderReadWrite _) Undefined never = absurd (grind only never)
+covers_reader (ShaderReadWrite _) (RenderTarget _) never = absurd (grind only never)
+covers_reader (ShaderReadWrite _) (DepthWrite _) never = absurd (grind only never)
+covers_reader (ShaderReadWrite _) DepthRead never = absurd (grind only never)
+covers_reader (ShaderReadWrite _) (ShaderRead _) never = absurd (grind only never)
+covers_reader (ShaderReadWrite _) (ShaderWrite _) never = absurd (grind only never)
+covers_reader (ShaderReadWrite _) (ShaderReadWrite _) never = absurd (grind only never)
+covers_reader (ShaderReadWrite _) IndexRead never = absurd (grind only never)
+covers_reader (ShaderReadWrite _) IndirectArgs never = absurd (grind only never)
+covers_reader (ShaderReadWrite _) CopySrc never = absurd (grind only never)
+covers_reader (ShaderReadWrite _) CopyDst never = absurd (grind only never)
+covers_reader (ShaderReadWrite _) Present never = absurd (grind only never)
+covers_reader (ShaderReadWrite _) HostRead never = absurd (grind only never)
+covers_reader IndexRead Undefined never = absurd (grind only never)
+covers_reader IndexRead (RenderTarget _) never = absurd (grind only never)
+covers_reader IndexRead (DepthWrite _) never = absurd (grind only never)
+covers_reader IndexRead DepthRead never = absurd (grind only never)
+covers_reader IndexRead (ShaderRead _) never = absurd (grind only never)
+covers_reader IndexRead (ShaderWrite _) never = absurd (grind only never)
+covers_reader IndexRead (ShaderReadWrite _) never = absurd (grind only never)
+covers_reader IndexRead IndexRead _ = (includes_itself IndexRead, refl, refl, refl)
+covers_reader IndexRead IndirectArgs never = absurd (grind only never)
+covers_reader IndexRead CopySrc never = absurd (grind only never)
+covers_reader IndexRead CopyDst never = absurd (grind only never)
+covers_reader IndexRead Present never = absurd (grind only never)
+covers_reader IndexRead HostRead never = absurd (grind only never)
+covers_reader IndirectArgs Undefined never = absurd (grind only never)
+covers_reader IndirectArgs (RenderTarget _) never = absurd (grind only never)
+covers_reader IndirectArgs (DepthWrite _) never = absurd (grind only never)
+covers_reader IndirectArgs DepthRead never = absurd (grind only never)
+covers_reader IndirectArgs (ShaderRead _) never = absurd (grind only never)
+covers_reader IndirectArgs (ShaderWrite _) never = absurd (grind only never)
+covers_reader IndirectArgs (ShaderReadWrite _) never = absurd (grind only never)
+covers_reader IndirectArgs IndexRead never = absurd (grind only never)
+covers_reader IndirectArgs IndirectArgs _ = (includes_itself IndirectArgs, refl, refl, refl)
+covers_reader IndirectArgs CopySrc never = absurd (grind only never)
+covers_reader IndirectArgs CopyDst never = absurd (grind only never)
+covers_reader IndirectArgs Present never = absurd (grind only never)
+covers_reader IndirectArgs HostRead never = absurd (grind only never)
+covers_reader CopySrc Undefined never = absurd (grind only never)
+covers_reader CopySrc (RenderTarget _) never = absurd (grind only never)
+covers_reader CopySrc (DepthWrite _) never = absurd (grind only never)
+covers_reader CopySrc DepthRead never = absurd (grind only never)
+covers_reader CopySrc (ShaderRead _) never = absurd (grind only never)
+covers_reader CopySrc (ShaderWrite _) never = absurd (grind only never)
+covers_reader CopySrc (ShaderReadWrite _) never = absurd (grind only never)
+covers_reader CopySrc IndexRead never = absurd (grind only never)
+covers_reader CopySrc IndirectArgs never = absurd (grind only never)
+covers_reader CopySrc CopySrc _ = (includes_itself CopySrc, refl, refl, refl)
+covers_reader CopySrc CopyDst never = absurd (grind only never)
+covers_reader CopySrc Present never = absurd (grind only never)
+covers_reader CopySrc HostRead never = absurd (grind only never)
+covers_reader CopyDst Undefined never = absurd (grind only never)
+covers_reader CopyDst (RenderTarget _) never = absurd (grind only never)
+covers_reader CopyDst (DepthWrite _) never = absurd (grind only never)
+covers_reader CopyDst DepthRead never = absurd (grind only never)
+covers_reader CopyDst (ShaderRead _) never = absurd (grind only never)
+covers_reader CopyDst (ShaderWrite _) never = absurd (grind only never)
+covers_reader CopyDst (ShaderReadWrite _) never = absurd (grind only never)
+covers_reader CopyDst IndexRead never = absurd (grind only never)
+covers_reader CopyDst IndirectArgs never = absurd (grind only never)
+covers_reader CopyDst CopySrc never = absurd (grind only never)
+covers_reader CopyDst CopyDst never = absurd (grind only never)
+covers_reader CopyDst Present never = absurd (grind only never)
+covers_reader CopyDst HostRead never = absurd (grind only never)
+covers_reader Present Undefined never = absurd (grind only never)
+covers_reader Present (RenderTarget _) never = absurd (grind only never)
+covers_reader Present (DepthWrite _) never = absurd (grind only never)
+covers_reader Present DepthRead never = absurd (grind only never)
+covers_reader Present (ShaderRead _) never = absurd (grind only never)
+covers_reader Present (ShaderWrite _) never = absurd (grind only never)
+covers_reader Present (ShaderReadWrite _) never = absurd (grind only never)
+covers_reader Present IndexRead never = absurd (grind only never)
+covers_reader Present IndirectArgs never = absurd (grind only never)
+covers_reader Present CopySrc never = absurd (grind only never)
+covers_reader Present CopyDst never = absurd (grind only never)
+covers_reader Present Present never = absurd (grind only never)
+covers_reader Present HostRead never = absurd (grind only never)
+covers_reader HostRead Undefined never = absurd (grind only never)
+covers_reader HostRead (RenderTarget _) never = absurd (grind only never)
+covers_reader HostRead (DepthWrite _) never = absurd (grind only never)
+covers_reader HostRead DepthRead never = absurd (grind only never)
+covers_reader HostRead (ShaderRead _) never = absurd (grind only never)
+covers_reader HostRead (ShaderWrite _) never = absurd (grind only never)
+covers_reader HostRead (ShaderReadWrite _) never = absurd (grind only never)
+covers_reader HostRead IndexRead never = absurd (grind only never)
+covers_reader HostRead IndirectArgs never = absurd (grind only never)
+covers_reader HostRead CopySrc never = absurd (grind only never)
+covers_reader HostRead CopyDst never = absurd (grind only never)
+covers_reader HostRead Present never = absurd (grind only never)
+covers_reader HostRead HostRead never = absurd (grind only never)
+
+pub widened : (on : QueueKind) (access after : Access) → Widens on access after → Includes after access
+widened _ Undefined after is = subst (λ a. Includes a Undefined) is (includes_itself Undefined)
+widened _ (RenderTarget x) after is = subst (λ a. Includes a (RenderTarget x)) is (includes_itself (RenderTarget x))
+widened _ (DepthWrite x) after is = subst (λ a. Includes a (DepthWrite x)) is (includes_itself (DepthWrite x))
+widened _ DepthRead after is = subst (λ a. Includes a DepthRead) is (includes_itself DepthRead)
+widened _ (ShaderRead _) Undefined never = absurd (grind only never)
+widened _ (ShaderRead _) (RenderTarget _) never = absurd (grind only never)
+widened _ (ShaderRead _) (DepthWrite _) never = absurd (grind only never)
+widened _ (ShaderRead _) DepthRead never = absurd (grind only never)
+widened _ (ShaderRead some) (ShaderRead all) (is, _) = shader_includes all some is
+widened _ (ShaderRead _) (ShaderWrite _) never = absurd (grind only never)
+widened _ (ShaderRead _) (ShaderReadWrite _) never = absurd (grind only never)
+widened _ (ShaderRead _) IndexRead never = absurd (grind only never)
+widened _ (ShaderRead _) IndirectArgs never = absurd (grind only never)
+widened _ (ShaderRead _) CopySrc never = absurd (grind only never)
+widened _ (ShaderRead _) CopyDst never = absurd (grind only never)
+widened _ (ShaderRead _) Present never = absurd (grind only never)
+widened _ (ShaderRead _) HostRead never = absurd (grind only never)
+widened _ (ShaderWrite x) after is = subst (λ a. Includes a (ShaderWrite x)) is (includes_itself (ShaderWrite x))
+widened _ (ShaderReadWrite x) after is = subst (λ a. Includes a (ShaderReadWrite x)) is (includes_itself (ShaderReadWrite x))
+widened _ IndexRead after is = subst (λ a. Includes a IndexRead) is (includes_itself IndexRead)
+widened _ IndirectArgs after is = subst (λ a. Includes a IndirectArgs) is (includes_itself IndirectArgs)
+widened _ CopySrc after is = subst (λ a. Includes a CopySrc) is (includes_itself CopySrc)
+widened _ CopyDst after is = subst (λ a. Includes a CopyDst) is (includes_itself CopyDst)
+widened _ Present after is = subst (λ a. Includes a Present) is (includes_itself Present)
+widened _ HostRead after is = subst (λ a. Includes a HostRead) is (includes_itself HostRead)
+
+pub widened_is : (on : QueueKind) (access after : Access) → Widens on access after
+    → (gpu_writes access || is_handover access) ≡ true → after ≡ access
+widened_is _ Undefined _ is _ = sym is
+widened_is _ (RenderTarget _) _ is _ = sym is
+widened_is _ (DepthWrite _) _ is _ = sym is
+widened_is _ DepthRead _ is _ = sym is
+widened_is _ (ShaderRead _) _ _ never = absurd (grind only never)
+widened_is _ (ShaderWrite _) _ is _ = sym is
+widened_is _ (ShaderReadWrite _) _ is _ = sym is
+widened_is _ IndexRead _ is _ = sym is
+widened_is _ IndirectArgs _ is _ = sym is
+widened_is _ CopySrc _ is _ = sym is
+widened_is _ CopyDst _ is _ = sym is
+widened_is _ Present _ is _ = sym is
+widened_is _ HostRead _ is _ = sym is
+
+pub widened_supported : (on : QueueKind) (image mapped : Bool) (access after : Access) → Widens on access after
+    → is_supported on image mapped access ≡ true → is_supported on image mapped after ≡ true
+widened_supported on image mapped Undefined after is does = subst (λ a. is_supported on image mapped a ≡ true) is does
+widened_supported on image mapped (RenderTarget x) after is does = subst (λ a. is_supported on image mapped a ≡ true) is does
+widened_supported on image mapped (DepthWrite x) after is does = subst (λ a. is_supported on image mapped a ≡ true) is does
+widened_supported on image mapped DepthRead after is does = subst (λ a. is_supported on image mapped a ≡ true) is does
+widened_supported _ _ _ (ShaderRead _) Undefined never _ = absurd (grind only never)
+widened_supported _ _ _ (ShaderRead _) (RenderTarget _) never _ = absurd (grind only never)
+widened_supported _ _ _ (ShaderRead _) (DepthWrite _) never _ = absurd (grind only never)
+widened_supported _ _ _ (ShaderRead _) DepthRead never _ = absurd (grind only never)
+widened_supported _ _ _ (ShaderRead some) (ShaderRead all) (_, keeps) does = keeps does
+widened_supported _ _ _ (ShaderRead _) (ShaderWrite _) never _ = absurd (grind only never)
+widened_supported _ _ _ (ShaderRead _) (ShaderReadWrite _) never _ = absurd (grind only never)
+widened_supported _ _ _ (ShaderRead _) IndexRead never _ = absurd (grind only never)
+widened_supported _ _ _ (ShaderRead _) IndirectArgs never _ = absurd (grind only never)
+widened_supported _ _ _ (ShaderRead _) CopySrc never _ = absurd (grind only never)
+widened_supported _ _ _ (ShaderRead _) CopyDst never _ = absurd (grind only never)
+widened_supported _ _ _ (ShaderRead _) Present never _ = absurd (grind only never)
+widened_supported _ _ _ (ShaderRead _) HostRead never _ = absurd (grind only never)
+widened_supported on image mapped (ShaderWrite x) after is does = subst (λ a. is_supported on image mapped a ≡ true) is does
+widened_supported on image mapped (ShaderReadWrite x) after is does = subst (λ a. is_supported on image mapped a ≡ true) is does
+widened_supported on image mapped IndexRead after is does = subst (λ a. is_supported on image mapped a ≡ true) is does
+widened_supported on image mapped IndirectArgs after is does = subst (λ a. is_supported on image mapped a ≡ true) is does
+widened_supported on image mapped CopySrc after is does = subst (λ a. is_supported on image mapped a ≡ true) is does
+widened_supported on image mapped CopyDst after is does = subst (λ a. is_supported on image mapped a ≡ true) is does
+widened_supported on image mapped Present after is does = subst (λ a. is_supported on image mapped a ≡ true) is does
+widened_supported on image mapped HostRead after is does = subst (λ a. is_supported on image mapped a ≡ true) is does
+
+pub same_queue_is : (one other : QueueKind) → same_queue one other ≡ true → one ≡ other
+same_queue_is Graphics Graphics _ = refl
+same_queue_is AsyncCompute AsyncCompute _ = refl
+same_queue_is Transfer Transfer _ = refl
+same_queue_is Graphics AsyncCompute never = absurd (grind only never)
+same_queue_is Graphics Transfer never = absurd (grind only never)
+same_queue_is AsyncCompute Graphics never = absurd (grind only never)
+same_queue_is AsyncCompute Transfer never = absurd (grind only never)
+same_queue_is Transfer Graphics never = absurd (grind only never)
+same_queue_is Transfer AsyncCompute never = absurd (grind only never)
+
+pub writes_itself : (access : Access) → gpu_writes access ≡ true → is_handover access ≡ false
+writes_itself Undefined never = absurd (grind only never)
+writes_itself (RenderTarget _) _ = refl
+writes_itself (DepthWrite _) _ = refl
+writes_itself DepthRead never = absurd (grind only never)
+writes_itself (ShaderRead _) never = absurd (grind only never)
+writes_itself (ShaderWrite _) _ = refl
+writes_itself (ShaderReadWrite _) _ = refl
+writes_itself IndexRead never = absurd (grind only never)
+writes_itself IndirectArgs never = absurd (grind only never)
+writes_itself CopySrc never = absurd (grind only never)
+writes_itself CopyDst _ = refl
+writes_itself Present never = absurd (grind only never)
+writes_itself HostRead never = absurd (grind only never)
+
+pub not_presented : (access : Access) → is_handover access ≡ false → is_present access ≡ false
+not_presented Undefined never = absurd (grind only never)
+not_presented (RenderTarget _) _ = refl
+not_presented (DepthWrite _) _ = refl
+not_presented DepthRead _ = refl
+not_presented (ShaderRead _) _ = refl
+not_presented (ShaderWrite _) _ = refl
+not_presented (ShaderReadWrite _) _ = refl
+not_presented IndexRead _ = refl
+not_presented IndirectArgs _ = refl
+not_presented CopySrc _ = refl
+not_presented CopyDst _ = refl
+not_presented Present never = absurd (grind only never)
+not_presented HostRead never = absurd (grind only never)
+
+pub handover_reads : (on : QueueKind) (image mapped : Bool) (access : Access) → is_supported on image mapped access ≡ true
+    → is_handover access ≡ true → reads access ≡ true
+handover_reads _ _ _ Undefined never _ = absurd (grind only never)
+handover_reads _ _ _ (RenderTarget _) _ never = absurd (grind only never)
+handover_reads _ _ _ (DepthWrite _) _ never = absurd (grind only never)
+handover_reads _ _ _ DepthRead _ never = absurd (grind only never)
+handover_reads _ _ _ (ShaderRead _) _ never = absurd (grind only never)
+handover_reads _ _ _ (ShaderWrite _) _ never = absurd (grind only never)
+handover_reads _ _ _ (ShaderReadWrite _) _ never = absurd (grind only never)
+handover_reads _ _ _ IndexRead _ never = absurd (grind only never)
+handover_reads _ _ _ IndirectArgs _ never = absurd (grind only never)
+handover_reads _ _ _ CopySrc _ never = absurd (grind only never)
+handover_reads _ _ _ CopyDst _ never = absurd (grind only never)
+handover_reads _ _ _ Present _ _ = refl
+handover_reads _ _ _ HostRead _ _ = refl
+
+pub reader_reads : (access : Access) → gpu_writes access ≡ false → is_handover access ≡ false → reads access ≡ true
+reader_reads Undefined _ never = absurd (grind only never)
+reader_reads (RenderTarget _) never _ = absurd (grind only never)
+reader_reads (DepthWrite _) never _ = absurd (grind only never)
+reader_reads DepthRead _ _ = refl
+reader_reads (ShaderRead _) _ _ = refl
+reader_reads (ShaderWrite _) never _ = absurd (grind only never)
+reader_reads (ShaderReadWrite _) never _ = absurd (grind only never)
+reader_reads IndexRead _ _ = refl
+reader_reads IndirectArgs _ _ = refl
+reader_reads CopySrc _ _ = refl
+reader_reads CopyDst never _ = absurd (grind only never)
+reader_reads Present _ never = absurd (grind only never)
+reader_reads HostRead _ never = absurd (grind only never)

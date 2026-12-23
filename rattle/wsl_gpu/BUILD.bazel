@@ -1,0 +1,58 @@
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# The GPUs of a Windows host, for lack of a Linux machine with the same ones. The driver isn't conformant, and Direct3D
+# stands between it and the GPU, so this says less than a run on the GPU's own Vulkan driver would.
+#
+#   bazel test //wsl_gpu:adapter_0 //wsl_gpu:adapter_1
+
+cc_binary(
+    name = "libicd.so",
+    srcs = ["icd.c"],
+    linkopts = ["-ldl"],
+    linkshared = True,
+    deps = ["@vulkan_headers"],
+)
+
+LIBRARIES = [
+    "@arch_dzn//:usr/lib/libvulkan_dzn.so",
+    "@arch_display_info//:usr/lib/libdisplay-info.so.4",
+    "@arch_spirv_tools//:usr/lib/libSPIRV-Tools.so",
+    "@arch_xcb//:usr/lib/libxcb.so.1",
+    "@arch_wayland//:usr/lib/libwayland-client.so.0",
+]
+
+MANIFEST = "@vulkan_validation//:usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json"
+
+LAYER = "@vulkan_validation//:usr/lib/x86_64-linux-gnu/libVkLayer_khronos_validation.so"
+
+# Each program with its arguments, and the shaders that come after the first.
+PROGRAMS = {
+    "differential": ("//differential", [], ["//differential:copy"]),
+    "features": ("//features", ["vulkan"], ["//features:paint", "//features:corner", "//features:fill", "//features:probe"]),
+    "gpu_driven": ("//gpu_driven", ["vulkan"], ["//gpu_driven:cull", "//gpu_driven:place", "//gpu_driven:shade"]),
+    "presenting": ("//presenting", ["headless", "60"], []),
+}
+
+[
+    sh_test(
+        name = "%s_%d" % (name, adapter),
+        srcs = ["test.sh"],
+        args = ["$(rootpath :libicd.so)", str(adapter), "$(rootpath %s)" % MANIFEST, "$(rootpath %s)" % LAYER, "$(rootpath %s)" % program] +
+               arguments + ["$(rootpath %s)" % file for file in files] + (["2000"] if name == "differential" else []),
+        data = [":libicd.so", MANIFEST, LAYER, program] + files + LIBRARIES + ["@arch_%s//:libraries" % package for package in ["dzn", "display_info", "spirv_tools", "xcb", "wayland"]],
+        env = {"LIBRARIES": " ".join(["$(rootpath %s)" % library for library in LIBRARIES])},
+        tags = ["local", "manual"],
+    )
+    for name, (program, arguments, files) in PROGRAMS.items()
+    for adapter in [0, 1]
+]
+
+[
+    test_suite(
+        name = "adapter_%d" % adapter,
+        tags = ["manual"],
+        tests = [":%s_%d" % (name, adapter) for name in PROGRAMS],
+    )
+    for adapter in [0, 1]
+]

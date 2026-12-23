@@ -1,0 +1,260 @@
+-- What a use of some parts of a resource does to one of them.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, leb, ltb, not, refl, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌+◌, ◌≡◌, ◌<◌, ◌≤◌, ◌∷◌, ◌⊎◌, ◌||◌
+from Rattle.rhi.types use
+    backend-QueueKind as QueueKind, backend-Wait as Wait, command-Access as Access, command-Barrier as Barrier,
+    resource-ResourceRange as ResourceRange
+from Rattle.rhi_framegraph.specs.Parts use awaited, part_after, refuses
+from Rattle.rhi_framegraph.specs.Resources use
+    is_waited_for, layer_waits, layers_after, no_layer_refuses, no_part_refuses, row_after, row_waits, wait_for,
+    waits_with, within
+from Rattle.rhi_framegraph.types use
+    part-Part as Part, part-Place as Place, part-Step as Step, tracked-Window as Window
+from Rattle.rhi_model.specs.Lemmas.Masks use both
+from native.List use get_elem?
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub part_in : Option (List Part) → (mip : ℕ) → Option Part
+part_in None _ = None
+part_in (Some row) mip = get_elem? row mip
+
+abbrev pub part_at : List (List Part) → (layer mip : ℕ) → Option Part
+part_at layers layer mip = part_in (get_elem? layers layer) mip
+
+abbrev pub in_window : Window → (layer mip : ℕ) → Bool
+in_window window layer mip =
+    within window.first_layer window.end_layer layer && within window.first_mip window.end_mip mip
+
+pub shifted : (i j : ℕ) → (i + 1) + j ≡ i + suc j
+shifted i j = omega
+
+pub from_zero : (j : ℕ) → 0 + j ≡ j
+from_zero j = omega
+
+-- ---- Afterwards
+
+row_after_at : (is_used : Bool) (window : Window) (step : Step) (i : ℕ) (row : List Part) (j : ℕ) {part : Part}
+    → get_elem? row j ≡ Some part → get_elem? (row_after is_used window step i row) j
+      ≡ Some (cond (is_used && within window.first_mip window.end_mip (i + j)) (part_after part step) part)
+row_after_at _ _ _ _ [] _ never = absurd (grind only never)
+row_after_at is_used window step i (first ∷ _) zero {part} is =
+    let same : first ≡ part = grind only is in
+    let here : i ≡ i + 0 = omega in
+    ap (λ p. Some (cond (is_used && within window.first_mip window.end_mip i) (part_after p step) p)) same
+      ∙ ap (λ n. Some (cond (is_used && within window.first_mip window.end_mip n) (part_after part step) part)) here
+row_after_at is_used window step i (_ ∷ rest) (suc j) {part} is =
+    row_after_at is_used window step (i + 1) rest j is
+      ∙ ap (λ n. Some (cond (is_used && within window.first_mip window.end_mip n) (part_after part step) part)) (shifted i j)
+
+layers_after_at : (window : Window) (step : Step) (i : ℕ) (layers : List (List Part)) (j : ℕ) {row : List Part}
+    → get_elem? layers j ≡ Some row → get_elem? (layers_after window step i layers) j
+      ≡ Some (row_after (within window.first_layer window.end_layer (i + j)) window step 0 row)
+layers_after_at _ _ _ [] _ never = absurd (grind only never)
+layers_after_at window step i (first ∷ _) zero {row} is =
+    let same : first ≡ row = grind only is in
+    let here : i ≡ i + 0 = omega in
+    ap (λ r. Some (row_after (within window.first_layer window.end_layer i) window step 0 r)) same
+      ∙ ap (λ n. Some (row_after (within window.first_layer window.end_layer n) window step 0 row)) here
+layers_after_at window step i (_ ∷ rest) (suc j) {row} is =
+    layers_after_at window step (i + 1) rest j is
+      ∙ ap (λ n. Some (row_after (within window.first_layer window.end_layer n) window step 0 row)) (shifted i j)
+
+-- A part is in some row.
+pub row_of : (layers : List (List Part)) (layer mip : ℕ) {part : Part} → part_at layers layer mip ≡ Some part
+    → (row : List Part) × (get_elem? layers layer ≡ Some row) × (get_elem? row mip ≡ Some part)
+row_of layers layer mip {part} is = go (get_elem? layers layer) refl is
+  where
+    go : (found : Option (List Part)) → get_elem? layers layer ≡ found → part_in found mip ≡ Some part
+        → (row : List Part) × (get_elem? layers layer ≡ Some row) × (get_elem? row mip ≡ Some part)
+    go None _ never = absurd (grind only never)
+    go (Some row) found is = (row, found, is)
+
+pub part_after_at : (window : Window) (step : Step) (layers : List (List Part)) (layer mip : ℕ) {part : Part}
+    → part_at layers layer mip ≡ Some part → part_at (layers_after window step 0 layers) layer mip
+      ≡ Some (cond (in_window window layer mip) (part_after part step) part)
+part_after_at window step layers layer mip {part} is =
+    let (row, found, at_mip) = row_of layers layer mip is in
+    ap (λ r. part_in r mip) (layers_after_at window step 0 layers layer found
+        ∙ ap (λ n. Some (row_after (within window.first_layer window.end_layer n) window step 0 row)) (from_zero layer))
+      ∙ row_after_at (within window.first_layer window.end_layer layer) window step 0 row mip at_mip
+      ∙ ap (λ n. Some (cond (within window.first_layer window.end_layer layer && within window.first_mip window.end_mip n)
+          (part_after part step) part)) (from_zero mip)
+
+-- ---- Refusing
+
+row_accepts : (window : Window) (access : Access) (i : ℕ) (row : List Part) (j : ℕ) {part : Part}
+    → no_part_refuses window access i row ≡ true → get_elem? row j ≡ Some part
+    → within window.first_mip window.end_mip (i + j) ≡ true → refuses part access ≡ false
+row_accepts _ _ _ [] _ _ never _ = absurd (grind only never)
+row_accepts window access i (first ∷ rest) zero {part} accepts is inside =
+    let (here, _) = both {a = not (within window.first_mip window.end_mip i && refuses first access)} accepts in
+    let same : first ≡ part = grind only is in
+    let now : within window.first_mip window.end_mip i ≡ true =
+      ap (within window.first_mip window.end_mip) (let n : i ≡ i + 0 = omega in n) ∙ inside in
+    ap (λ p. refuses p access) (sym same) ∙ go (within window.first_mip window.end_mip i) (refuses first access) here now
+  where
+    go : (one other : Bool) → not (one && other) ≡ true → one ≡ true → other ≡ false
+    go _ false _ _ = refl
+    go true true never _ = absurd (grind only never)
+    go false true _ never = absurd (grind only never)
+row_accepts window access i (first ∷ rest) (suc j) accepts is inside =
+    row_accepts window access (i + 1) rest j
+      (both {a = not (within window.first_mip window.end_mip i && refuses first access)} accepts).1 is
+      (ap (within window.first_mip window.end_mip) (shifted i j) ∙ inside)
+
+layers_accept : (window : Window) (access : Access) (i : ℕ) (layers : List (List Part)) (j : ℕ) {row : List Part}
+    → no_layer_refuses window access i layers ≡ true → get_elem? layers j ≡ Some row
+    → within window.first_layer window.end_layer (i + j) ≡ true → no_part_refuses window access 0 row ≡ true
+layers_accept _ _ _ [] _ _ never _ = absurd (grind only never)
+layers_accept window access i (first ∷ rest) zero {row} accepts is inside =
+    let (here, _) = both
+      {a = not (within window.first_layer window.end_layer i) || no_part_refuses window access 0 first} accepts in
+    let same : first ≡ row = grind only is in
+    let now : within window.first_layer window.end_layer i ≡ true =
+      ap (within window.first_layer window.end_layer) (let n : i ≡ i + 0 = omega in n) ∙ inside in
+    ap (no_part_refuses window access 0) (sym same)
+      ∙ go (within window.first_layer window.end_layer i) (no_part_refuses window access 0 first) here now
+  where
+    go : (one other : Bool) → (not one || other) ≡ true → one ≡ true → other ≡ true
+    go _ true _ _ = refl
+    go true false never _ = absurd (grind only never)
+    go false false _ never = absurd (grind only never)
+layers_accept window access i (first ∷ rest) (suc j) accepts is inside =
+    layers_accept window access (i + 1) rest j
+      (both {a = not (within window.first_layer window.end_layer i) || no_part_refuses window access 0 first} accepts).1 is
+      (ap (within window.first_layer window.end_layer) (shifted i j) ∙ inside)
+
+pub accepts_part : (window : Window) (access : Access) (layers : List (List Part)) (layer mip : ℕ) {part : Part}
+    → no_layer_refuses window access 0 layers ≡ true → part_at layers layer mip ≡ Some part
+    → in_window window layer mip ≡ true → refuses part access ≡ false
+accepts_part window access layers layer mip accepts is inside =
+    let (row, found, at_mip) = row_of layers layer mip is in
+    let (in_layers, in_mips) = both {a = within window.first_layer window.end_layer layer} inside in
+    row_accepts window access 0 row mip
+      (layers_accept window access 0 layers layer accepts found
+        (ap (within window.first_layer window.end_layer) (from_zero layer) ∙ in_layers))
+      at_mip (ap (within window.first_mip window.end_mip) (from_zero mip) ∙ in_mips)
+
+-- ---- Waiting
+
+-- Waits are only ever added.
+abbrev pub Extends : (before after : List Wait) → Type 0
+Extends before after = (more : List Wait) × (after ≡ before ++ more)
+
+pub extends_itself : (waits : List Wait) → Extends waits waits
+extends_itself waits = ([], sym (append-nil waits))
+
+pub extends_twice : {first second third : List Wait} → Extends first second → Extends second third → Extends first third
+extends_twice {first} (more, is) (again, then) =
+    (more ++ again, then ∙ ap (λ l. l ++ again) is ∙ append_assoc first more again)
+
+pub still_waited_for : (waits more : List Wait) (needed : Wait) → is_waited_for waits needed ≡ true
+    → is_waited_for (waits ++ more) needed ≡ true
+still_waited_for [] _ _ never = absurd (grind only never)
+still_waited_for (first ∷ rest) more needed is = grind (is, still_waited_for rest more needed)
+
+pub extends_waited : {before after : List Wait} (needed : Wait) → Extends before after
+    → is_waited_for before needed ≡ true → is_waited_for after needed ≡ true
+extends_waited {before} needed (more, is) found =
+    ap (λ l. is_waited_for l needed) is ∙ still_waited_for before more needed found
+
+waits_for_itself : (waits : List Wait) (place : Place) → is_waited_for (waits ++ [ wait_for place ]) (wait_for place) ≡ true
+waits_for_itself [] place = grind
+waits_for_itself (first ∷ rest) place = grind (waits_for_itself rest place)
+
+extends_with : (wanted : Option Place) (waits : List Wait) → Extends waits (waits_with wanted waits)
+extends_with None waits = extends_itself waits
+extends_with (Some place) waits = go (is_waited_for waits (wait_for place))
+  where
+    go : (b : Bool) → Extends waits (cond b waits (waits ++ [ wait_for place ]))
+    go true = extends_itself waits
+    go false = ([ wait_for place ], refl)
+
+waited_with : (wanted : Option Place) (waits : List Wait) (place : Place) → wanted ≡ Some place
+    → is_waited_for (waits_with wanted waits) (wait_for place) ≡ true
+waited_with None _ _ never = absurd (grind only never)
+waited_with (Some other) waits place is =
+    subst (λ p. is_waited_for (cond (is_waited_for waits (wait_for other)) waits (waits ++ [ wait_for other ])) (wait_for p)
+        ≡ true) (let same : other ≡ place = grind only is in same)
+      (go (is_waited_for waits (wait_for other)) refl)
+  where
+    go : (b : Bool) → is_waited_for waits (wait_for other) ≡ b
+        → is_waited_for (cond b waits (waits ++ [ wait_for other ])) (wait_for other) ≡ true
+    go true found = found
+    go false _ = waits_for_itself waits other
+
+abbrev one_waits : (is_used : Bool) → Option Place → List Wait → List Wait
+one_waits is_used wanted waits = cond is_used (waits_with wanted waits) waits
+
+one_extends : (is_used : Bool) (wanted : Option Place) (waits : List Wait) → Extends waits (one_waits is_used wanted waits)
+one_extends true wanted waits = extends_with wanted waits
+one_extends false _ waits = extends_itself waits
+
+row_extends : (window : Window) (on : QueueKind) (i : ℕ) (row : List Part) (waits : List Wait)
+    → Extends waits (row_waits window on i row waits)
+row_extends _ _ _ [] waits = extends_itself waits
+row_extends window on i (part ∷ rest) waits =
+    extends_twice (one_extends (within window.first_mip window.end_mip i) (awaited part on) waits)
+      (row_extends window on (i + 1) rest (one_waits (within window.first_mip window.end_mip i) (awaited part on) waits))
+
+abbrev whole_row_waits : (is_used : Bool) → Window → QueueKind → List Part → List Wait → List Wait
+whole_row_waits is_used window on row waits = cond is_used (row_waits window on 0 row waits) waits
+
+whole_row_extends : (is_used : Bool) (window : Window) (on : QueueKind) (row : List Part) (waits : List Wait)
+    → Extends waits (whole_row_waits is_used window on row waits)
+whole_row_extends true window on row waits = row_extends window on 0 row waits
+whole_row_extends false _ _ _ waits = extends_itself waits
+
+pub layers_extend : (window : Window) (on : QueueKind) (i : ℕ) (layers : List (List Part)) (waits : List Wait)
+    → Extends waits (layer_waits window on i layers waits)
+layers_extend _ _ _ [] waits = extends_itself waits
+layers_extend window on i (row ∷ rest) waits =
+    extends_twice (whole_row_extends (within window.first_layer window.end_layer i) window on row waits)
+      (layers_extend window on (i + 1) rest (whole_row_waits (within window.first_layer window.end_layer i) window on row waits))
+
+row_awaits : (window : Window) (on : QueueKind) (i : ℕ) (row : List Part) (waits : List Wait) (j : ℕ) {part : Part}
+    (place : Place) → get_elem? row j ≡ Some part → within window.first_mip window.end_mip (i + j) ≡ true
+    → awaited part on ≡ Some place → is_waited_for (row_waits window on i row waits) (wait_for place) ≡ true
+row_awaits _ _ _ [] _ _ _ never _ _ = absurd (grind only never)
+row_awaits window on i (first ∷ rest) waits zero {part} place is inside wanted =
+    let same : first ≡ part = grind only is in
+    let now : within window.first_mip window.end_mip i ≡ true =
+      ap (within window.first_mip window.end_mip) (let n : i ≡ i + 0 = omega in n) ∙ inside in
+    extends_waited (wait_for place)
+      (row_extends window on (i + 1) rest (one_waits (within window.first_mip window.end_mip i) (awaited first on) waits))
+      (ap (λ b. is_waited_for (one_waits b (awaited first on) waits) (wait_for place)) now
+        ∙ waited_with (awaited first on) waits place (ap (λ p. awaited p on) same ∙ wanted))
+row_awaits window on i (first ∷ rest) waits (suc j) place is inside wanted =
+    row_awaits window on (i + 1) rest (one_waits (within window.first_mip window.end_mip i) (awaited first on) waits) j place
+      is (ap (within window.first_mip window.end_mip) (shifted i j) ∙ inside) wanted
+
+layers_await : (window : Window) (on : QueueKind) (i : ℕ) (layers : List (List Part)) (waits : List Wait) (j mip : ℕ)
+    {row : List Part} {part : Part} (place : Place) → get_elem? layers j ≡ Some row → get_elem? row mip ≡ Some part
+    → within window.first_layer window.end_layer (i + j) ≡ true → within window.first_mip window.end_mip mip ≡ true
+    → awaited part on ≡ Some place → is_waited_for (layer_waits window on i layers waits) (wait_for place) ≡ true
+layers_await _ _ _ [] _ _ _ _ never _ _ _ _ = absurd (grind only never)
+layers_await window on i (first ∷ rest) waits zero mip {row} place is at_mip inside in_mips wanted =
+    let same : row ≡ first = grind only is in
+    let now : within window.first_layer window.end_layer i ≡ true =
+      ap (within window.first_layer window.end_layer) (let n : i ≡ i + 0 = omega in n) ∙ inside in
+    extends_waited (wait_for place)
+      (layers_extend window on (i + 1) rest
+        (whole_row_waits (within window.first_layer window.end_layer i) window on first waits))
+      (ap (λ b. is_waited_for (whole_row_waits b window on first waits) (wait_for place)) now
+        ∙ row_awaits window on 0 first waits mip place (ap (λ r. get_elem? r mip) (sym same) ∙ at_mip)
+            (ap (within window.first_mip window.end_mip) (from_zero mip) ∙ in_mips) wanted)
+layers_await window on i (first ∷ rest) waits (suc j) mip place is at_mip inside in_mips wanted =
+    layers_await window on (i + 1) rest (whole_row_waits (within window.first_layer window.end_layer i) window on first waits)
+      j mip place is at_mip (ap (within window.first_layer window.end_layer) (shifted i j) ∙ inside) in_mips wanted
+
+pub awaits_part : (window : Window) (on : QueueKind) (layers : List (List Part)) (waits : List Wait) (layer mip : ℕ)
+    {part : Part} (place : Place) → part_at layers layer mip ≡ Some part → in_window window layer mip ≡ true
+    → awaited part on ≡ Some place → is_waited_for (layer_waits window on 0 layers waits) (wait_for place) ≡ true
+awaits_part window on layers waits layer mip place is inside wanted =
+    let (row, found, at_mip) = row_of layers layer mip is in
+    let (in_layers, in_mips) = both {a = within window.first_layer window.end_layer layer} inside in
+    layers_await window on 0 layers waits layer mip place found at_mip
+      (ap (within window.first_layer window.end_layer) (from_zero layer) ∙ in_layers) in_mips wanted

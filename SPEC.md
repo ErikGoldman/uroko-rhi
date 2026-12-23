@@ -31,6 +31,7 @@ v0 runs on x86-64 Linux only, including Steam Deck. It requires Vulkan 1.3 with 
 - Timeline semaphores
 - Buffer device address
 - Draw indirect count (`drawIndirectCount`), which is optional in Vulkan 1.3
+- Of the older optional features: 64-bit integers, storage writes in vertex and fragment shaders, storage images without a declared format, cube arrays, independent blending and a first instance in indirect draws
 
 v0 checks the device against this list at startup. A device below it fails with a clear error naming the missing feature.
 
@@ -86,7 +87,7 @@ The public interface uses only the RHI’s own types. No `Vk*` type appears in t
 | `Queue` | Accepts submissions | Kinds: `Graphics`, `AsyncCompute`, `Transfer` |
 | `CommandPool` | Owns command memory | One per thread per frame in flight; never shared |
 | `CommandList` | Records commands | `Send`, not `Sync`; recording takes `&mut self` |
-| `Buffer`, `Texture`, `Sampler` | GPU resources | Referred to by `Handle<T>`; textures and samplers also have a bindless index |
+| `Buffer`, `Texture`, `Sampler` | GPU resources. A texture is flat, a cube or a volume, with mips, layers and samples | Referred to by `Handle<T>`; textures and samplers also have a bindless index |
 | `GraphicsPipeline`, `ComputePipeline` | Compiled shader state | Created asynchronously (see Threading) |
 | `Timeline` | A monotonic GPU counter | Vulkan timeline semaphore |
 | `Surface` | Presents to a window | Created from a `NativeWindow`; owns the swapchain (see Window surfaces) |
@@ -102,13 +103,17 @@ impl CommandList {
     fn set_graphics_pipeline(&mut self, p: Handle<GraphicsPipeline>);
     fn set_compute_pipeline(&mut self, p: Handle<ComputePipeline>);
     fn set_index_buffer(&mut self, indices: BufferRange, format: IndexFormat);
-    fn push_constants(&mut self, bytes: &[u8]);           // <= 128 bytes
+    fn push_constants(&mut self, bytes: &[u8]);           // <= 128 bytes, which the caller proves
+    fn set_viewport(&mut self, viewport: &Viewport);
+    fn set_scissor(&mut self, scissor: &Scissor);
+    fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>);
+    fn draw_indexed(&mut self, indices: Range<u32>, base: i32, instances: Range<u32>);
     fn draw_indexed_indirect_count(&mut self, args: BufferRange, count: BufferRange, max: u32);
     fn dispatch(&mut self, groups: [u32; 3]);
     fn dispatch_indirect(&mut self, args: BufferRange);
     fn copy_buffer(&mut self, src: BufferRange, dst: BufferRange);
-    fn copy_buffer_to_texture(&mut self, src: BufferRange, dst: TextureRegion);
-    fn copy_texture_to_buffer(&mut self, src: TextureRegion, dst: BufferRange);
+    fn copy_buffer_to_texture(&mut self, src: BufferRange, dst: &TextureRegion);
+    fn copy_texture_to_buffer(&mut self, src: &TextureRegion, dst: BufferRange);
     fn barrier(&mut self, barriers: &[Barrier]);
     fn declare_shader_access(&mut self, uses: &[Use]);    // emits nothing; see below
 }
@@ -117,7 +122,7 @@ impl CommandList {
 **Barriers are abstract.** A barrier names a resource range and two `Access` values. Each backend lowers them to its own form.
 
 ```rust
-struct Barrier { resource: ResourceRange, before: Access, after: Access }
+struct Barrier { resource: ResourceRange, before: Access, after: Access, is_waited_for: bool }
 
 enum Access {
     Undefined,            // contents may be discarded
@@ -130,6 +135,10 @@ enum Access {
     HostRead,             // CPU reads a readback buffer
 }
 ```
+
+`is_waited_for` says that a semaphore, or the start of the submission, has already ordered everything before. The barrier then names every stage as its source and no access, since the earlier work may have been in stages that this queue doesn't have, which Vulkan forbids naming.
+
+**Uses are checked.** The planner refuses a pass whose queue can't make an access, one that uses a resource in a way that it wasn't made for, and one that reads what nothing wrote. It leaves everything as it was, so the frame can be tried again.
 
 **Shader accesses are declared.** Bindless shaders can reach any resource, so a draw or a dispatch doesn’t show what it touches. The frame graph passes each pass’s declared accesses to `declare_shader_access`, and `rhi-null` puts them in the stream that the model checks. The Vulkan backend ignores them. An access that a pass doesn’t declare is outside every proof, so debug builds rely on Khronos validation to find those.
 
@@ -180,13 +189,15 @@ The RHI owns no worker threads. It is safe to call from the engine’s job syste
 
 **Frames in flight.** v0 uses 2 frames in flight, configurable to 3. Each frame slot owns its command pools, an upload ring region and a deletion queue. A frame timeline counts finished frames. Before frame *F* reuses a slot, the CPU waits until the frame timeline reaches *F* − *N*, where *N* is the number of frames in flight.
 
-**Parallel recording.** The frame graph splits a frame’s passes into groups, and the job system records each group into its own command list on its own thread. The lists are submitted in graph order. Barriers between groups are planned up front, so no thread waits on another while recording.
+**Parallel recording.** `Frames::begin` plans the frame and splits it into groups of passes, each with a command list and a pool of its own. The engine's job system records each group on whatever thread it likes, and gives them all to `Frames::submit`, which puts them back in graph order. So the RHI needs to know nothing of the job system. Barriers between groups are planned up front, so no thread waits on another while recording. The timelines count on a frame that was begun, so its `Outline` is linear: Rattle refuses a program that could drop it without a submission.
 
 **Queues and async compute.** The planner assigns each pass to a queue. A dependency between passes on different queues becomes a timeline signal on one queue and a wait on the other. v0 uses concurrent sharing between queue families, so no ownership transfers are needed. This costs some performance on some GPUs and is revisited in v1.
 
-**Async uploads.** Uploads go through staging memory and the transfer queue. Each frame slot has a staging buffer of its own, which a ring allocator hands out, since the model treats a buffer as a whole: the CPU then never writes a buffer that a frame in flight reads. An upload is a pass like any other, so the planner orders it. `upload_texture` returns at once with a `Handle<Texture>` and an `UploadTicket` holding the timeline value at which the copy completes. The renderer can poll the ticket each frame, or `await` it: an RHI-owned poller wakes the future when the transfer timeline passes the value. The slot’s descriptor is written once, for the real texture, and is never swapped: in-flight frames may be using it, and Vulkan forbids updating a descriptor that a pending command buffer uses. Instead the renderer calls `ticket.texture_or(placeholder)` as it writes each frame’s material data, which gives the placeholder’s handle until the copy completes. The first graphics submission to use the real texture still waits on the ticket’s timeline value. That wait doesn’t block, since the value has passed, but it is what makes the copy visible to the graphics queue.
+**Async uploads.** Uploads go through staging memory and the transfer queue. Each frame slot has a staging buffer of its own, which a ring allocator hands out, since the model treats a buffer as a whole: the CPU then never writes a buffer that a frame in flight reads. An upload is a pass like any other, so the planner orders it. `upload_texture` returns at once with a `Handle<Texture>` and an `UploadTicket` holding the timeline value at which the copy completes. The renderer can poll the ticket each frame, or `await` it: `Frames::next` wakes the future once the transfer timeline has passed the value. The slot’s descriptor is written once, for the real texture, and is never swapped: in-flight frames may be using it, and Vulkan forbids updating a descriptor that a pending command buffer uses. Instead the renderer calls `ticket.texture_or(placeholder)` as it writes each frame’s material data, which gives the placeholder’s handle until the copy completes. The first graphics submission to use the real texture still waits on the ticket’s timeline value. That wait doesn’t block, since the value has passed, but it is what makes the copy visible to the graphics queue.
 
-**Async pipeline compilation.** `create_graphics_pipeline` returns a handle immediately and compiles on the job system, using a pipeline cache persisted to disk. A draw with a pipeline that isn’t ready is skipped or replaced by a fallback pipeline the renderer chooses, so a new pipeline never stalls a frame. To limit skipped draws, pipelines a level is likely to need are precached at load time, from the materials it references and a list recorded in earlier runs.
+**Async pipeline compilation.** `create_graphics_pipeline` returns a handle immediately and compiles on the job system, using a pipeline cache persisted to disk. A draw with a pipeline that isn’t ready is skipped or replaced by a fallback pipeline the renderer chooses, so a new pipeline never stalls a frame. To limit skipped draws, pipelines a level is likely to need are precached at load time, from the materials it references and a list recorded in earlier runs (`UsedPipelines`). A pipeline that is destroyed while a thread compiles it is freed once that thread is done.
+
+**The CPU's own accesses.** `Frames::write_buffer` and `read_buffer` ask the planner first. It refuses while a frame may still use the buffer and, once the GPU has written it, until a pass has used it as `HostRead` and the CPU has waited for that. `rhi` leaves the raw access to the backends, and nothing above the frame loop should call it.
 
 **Deferred destruction.** Dropping or destroying a handle never frees the resource at once. It goes into the current frame’s deletion queue and is freed, and its bindless slot recycled, only after every timeline has passed the value recorded for it.
 
@@ -231,8 +242,8 @@ A slot’s descriptor is therefore written only while the slot is Reserved or, i
 **Debug mode.**
 
 - A slot is pointed at a magenta poison texture as it becomes Free, and never while it is Retired, when in-flight frames may still use it.
-- Shaders bounds-check every bindless index against the table’s live range.
-- A slot table records the creating call site for each live slot, for leak reports at shutdown.
+- Every free slot is poisoned from the start, and shaders compiled with `RHI_CHECKED` bring an index past the table back into it. So any index outside of the live slots shows as magenta.
+- `Gpu::alive` lists the objects that were never destroyed, by the names that `Gpu::name` gave them. Rattle gives a function its caller’s line only in its Rust dialect, so there are no call sites.
 
 ## Backend extensibility
 
@@ -267,7 +278,7 @@ fn main() { engine::run::<rhi_null::Null>() }
 | Indirect draws with count | `vkCmdDrawIndexedIndirectCount` |
 | `set_index_buffer` | `vkCmdBindIndexBuffer` |
 | `Surface` | `VkSurfaceKHR` and `VkSwapchainKHR` |
-| Shaders | Compiled to SPIR-V |
+| Shaders | Slang, compiled to SPIR-V by `slang_shader`. The bindless tables are in `bindless.slang` |
 
 **The C shim.** `vk-shim` exposes Vulkan as a short list of plain C functions, one per operation in the table. Rattle refuses a verdict for imports that use function pointers, so the shim follows these rules:
 
@@ -366,14 +377,25 @@ An older access needs no record, since any new one that conflicts with it is ord
 **How the model is checked against reality.** It is tested, not proved, to match Vulkan.
 
 1. **Against the spec:** every rule above cites the Vulkan specification’s synchronization chapter, and the spec’s published synchronization examples are encoded as test cases.
-2. **Against Khronos validation:** recorded streams are replayed on real devices with synchronization validation enabled. The checker has to report every hazard that the layer does, including in deliberately broken streams. The reverse doesn’t hold: the layer can’t see what a shader reaches through a device address, so it misses hazards on bindless buffers that the checker finds. Each such difference is reviewed by hand.
+2. **Against Khronos validation:** recorded streams are replayed on real devices with synchronization validation enabled. The checker has to report every hazard that the layer does, including in deliberately broken streams. The reverse doesn’t hold: the layer can’t see what a shader reaches through a device address, so it misses hazards on bindless buffers that the checker finds. Each such difference is reviewed by hand. `differential` does this for random streams. One difference in the other direction is known: a write may follow a read of a buffer by a barrier on *another* resource, since Vulkan limits only a barrier's memory dependency to its resource. The layer reports that write anyway. The test accepts such a report only if the checker makes it too once each resource is left with its own barriers. The planner never relies on it.
 3. **Against hardware:** small concurrency test programs, each with a missing barrier, run on AMD, NVIDIA and Intel GPUs. Where hardware shows a bad outcome the model allows, the model is wrong. Hardware that tolerates a missing barrier proves nothing.
+
+**What has run where.** `differential` does the second and the third on each device: it compares the checker with the layer, and if the checker accepts a stream, the GPU has to leave the contents that the copies give one after another.
+
+| Device | Driver | Result for 2,000 streams, over all three queues |
+| --- | --- | --- |
+| NVIDIA RTX 5080 | Mesa's `dzn`, over Direct3D 12 | The checker misses nothing that the layer reports. All 910 streams that it accepts are right, and 37 that it refuses went wrong |
+| AMD Radeon, integrated | The same | The same, but 5 that it refuses went wrong |
+| CPU | Mesa's `llvmpipe` | The same for 300 streams, but a CPU driver reorders little |
+| Intel | | Not run, for want of the hardware |
+
+`dzn` isn't a conformant driver, and turns Vulkan's barriers into Direct3D's before the GPU's own driver sees them. So a run on each vendor's own Vulkan driver is still to do, with `bazel test //:vulkan_tests` on such a machine. That run is put off to M5. The streams copy by commands and by compute shaders. They don't draw, so races with attachments aren't looked for. On these devices the transfer queue is another name for the graphics queue.
 
 **Trusted base.** The driver, the GPU, the driver’s shader compiler, `vk-shim` and the contracts assumed for it, Rattle itself (a research preview with known holes), and the claim that this model matches the Vulkan specification.
 
 ## Proof obligations
 
-v0 must prove the 9 properties in the first table. Together they rule out stale handles, use-after-free on the GPU, missing or wrong barriers, and frame-overlap bugs for every command stream the planner can emit. Every obligation is also checked at runtime by `rhi-model` in CI, so a gap in a proof still shows up as a failing test.
+v0 has to prove the 9 properties in the first table, and does. Together they rule out stale handles, use-after-free on the GPU, missing or wrong barriers, and frame-overlap bugs for every command stream the planner can emit. Every obligation is also checked at runtime by `rhi-model` in CI, so a gap in a proof still shows up as a failing test.
 
 **Required for v0**
 
@@ -388,6 +410,25 @@ v0 must prove the 9 properties in the first table. Together they rule out stale 
 | F1 | The CPU writes a frame slot’s command pools and upload region only after the frame timeline reaches *F* − *N* | Frame scheduler | Proof against the host condition |
 | F2 | Upload ring regions handed out in one frame never overlap regions still in use by in-flight frames | Upload ring | Proof on the ring allocator, with wraparound |
 | Q1 | **Deadlock-freedom:** every timeline wait has a matching signal earlier in the cross-queue dependency order, and signalled values are strictly increasing | Submission planner | Proof that the queue dependency graph of each frame is acyclic, plus monotonic counters |
+
+**Where the proofs are**
+
+| ID | Statement |
+| --- | --- |
+| H1, H2, H3 | The contracts of `SlotTable` in `rhi/src/slots.rt`, and `rhi/proofs/Stale.antt`. `settle_described` in `rhi_framegraph/src/gpu.rt` requires that a slot's descriptor is written before its handle is out |
+| D1 | `freed_only_when_passed` in `rhi/lemmas/Deleting.antt`, and the contracts of `delete_after` and `reached_by` in `rhi_framegraph/src/frames.rt` |
+| B1, B2 | `never_a_hazard` and `always_accepted` in `rhi_framegraph/lemmas/Safety.antt`, for all that `specs/Lives.antt` says can happen to a part of a resource: any plans of any passes, the CPU's waits and the CPU's accesses. The planner's code meets `specs/Planning.antt` by its contract |
+| F1 | `reuse` in `rhi_framegraph/src/frames.rt` requires that the frame's timelines have passed |
+| F2 | `rhi/specs/Ring.antt` |
+| Q1 | `never_deadlocks` in `rhi_framegraph/lemmas/Timing.antt`, for all that `specs/Runs.antt` says can happen |
+| L1, L2 | `rhi_vulkan/proofs/Lowering.antt` |
+
+**What they assume or leave out**
+
+- A pass touches what it says it does, and writes once what it says it writes (`Performs` in `specs/Streams.antt`). Nothing can check that of a bindless shader but validation.
+- `Streams.antt` says which commands a plan stands for. That `recording.rt` records those is read and tested, and only the order of passes within a submission is proved.
+- `Device`'s `Passed` is a promise of the backend. The Vulkan backend trusts the shim for it.
+- The timelines and slots of a whole frame loop are threads' shared state, whose invariants are those of the types behind the locks.
 
 **Required before the Vulkan backend ships**
 
@@ -419,9 +460,10 @@ Build the model and the null backend before any GPU code, so every later milesto
 
 1. **M0, the foundation:** the `rhi` crate’s types and traits, `rhi-null`, and the executable checker `rhi-model`, with the spec’s synchronization examples as tests. M0 also has to show that Rattle gives a verdict for a small program that calls a C shim. If it does not, the plan changes before more is built.
 2. **M1, Vulkan on Linux:** device creation and the hardware-floor check, bindless tables, a window surface, one graphics queue, and a GPU-driven sample scene using indirect draws.
-3. **M2, the frame graph and barrier planner:** planner output checked by `rhi-model` in CI, plus differential testing against Khronos synchronization validation on real GPUs.
+3. **M2, the frame graph and barrier planner:** planner output checked by `rhi-model` in CI, plus differential testing against Khronos synchronization validation on real GPUs. For v0, runs over Direct3D 12 are enough.
 4. **M3, async:** async-compute and transfer queues, timeline semaphores, streaming uploads with `UploadTicket`, async pipeline compilation, and pipeline precaching at load time.
 5. **M4, proofs:** proofs for the v0 obligations H1 to Q1, plus L1 and L2. This completes v0.
+6. **M5, native drivers:** `//:vulkan_tests` on NVIDIA's, AMD's and Intel's own Vulkan drivers. This isn't part of v0.
 
 **v1 priorities**
 
@@ -431,11 +473,11 @@ Build the model and the null backend before any GPU code, so every later milesto
 
 **Open questions**
 
-- [ ] **Rattle maintenance:** Rattle is unmaintained and accepts no contributions. Which commit do we pin, and do we keep a fork for compiler fixes?
+- [ ] **Rattle maintenance:** Rattle is unmaintained and accepts no contributions. The pin is commit `3237c14`. Do we keep a fork for compiler fixes?
 - [ ] **Kernel version:** Rattle’s model assumes Linux 6.18 behavior and an x86-64-v3 processor. Which distributions and SteamOS versions match closely enough to support?
-- [ ] **Frames in flight:** 2 has lower latency, 3 has fewer stalls on slow frames. Measure in M1.
+- [ ] **Frames in flight:** 2 has lower latency, 3 has fewer stalls on slow frames. `Frames::new` takes either. Measure on a GPU.
 - [x] **Shader language:** Slang, compiled to SPIR-V by a build step.
-- [ ] **Windowing library:** SDL3 or GLFW behind `window-shim`? Decide before M1’s sample scene.
+- [x] **Windowing library:** GLFW, for X11. Wayland desktops run it through XWayland, and `rhi_vulkan` takes a Wayland surface from another library.
 - [ ] **Queue sharing:** when do exclusive sharing and ownership transfers pay off enough to add to the model?
 - [ ] **Prototype first?** Build the M1 sample on wgpu, to settle the renderer’s needs before the custom RHI exists?
 - [ ] **Work graphs:** what should the `Capabilities` flag promise, given that support differs by API and vendor? v0 only reserves the flag.

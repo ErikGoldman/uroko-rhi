@@ -3,13 +3,13 @@
 
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, not, refl, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌||◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌⊎◌
-from Rattle.rhi_model.crate.proofs.Masks use both, contains_has, either, meets_has, meets_if, same_queue_is
-from Rattle.rhi_model.crate.proofs.Memory use IsShown, Recalls, TracksWrite, recalls_still, write_follows
-from Rattle.rhi_model.crate.proofs.Recording use
+from Rattle.rhi_model.specs.Lemmas.Masks use both, contains_has, either, meets_has, meets_if, same_queue_is
+from Rattle.rhi_model.specs.Lemmas.Memory use IsShown, Recalls, TracksWrite, recalls_still, write_follows
+from Rattle.rhi_model.specs.Lemmas.Recording use
     Grounded, Precedes, Sees, WellFormed, finds, grounded_follows, grounded_new, grounded_transition, in_needed,
     is_well_formed, new_reaches, recalls_itself, recalls_older, tracks_itself, tracks_older, transition_recalls_itself,
     transition_recalls_older, transition_tracks_itself, transition_tracks_older
-from Rattle.rhi_model.crate.proofs.Tracking use Tracks, chains, event_follows, tracks_still
+from Rattle.rhi_model.specs.Lemmas.Tracking use Tracks, chains, event_follows, tracks_still
 from Rattle.rhi_model.specs.Ordering use
     AfterRead, AfterWrite, Available, BeforeSignal, Event, Extends, Follows, Has, HazardFree, History, IsTransition, Makes, Visible,
     Writes, accesses, orders, queue_of, runs_all, then_runs, transitions

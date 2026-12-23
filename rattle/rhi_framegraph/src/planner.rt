@@ -1,19 +1,18 @@
-//! Plans a frame's barriers and waits.
-//!
-//! The planner remembers one access of each subresource, its current one. All earlier events there are ordered before
-//! the stages of the current access, on its queue. A use that the current access already covers needs nothing. Any other
-//! is ordered after the current access, by a barrier on the same queue, or by a wait and a barrier on another. That
-//! orders it after everything earlier too, and it becomes the current access.
+//! Plans a frame's barriers and waits. `part.rt` has the idea.
 
 use std::vec::Vec;
 
-ghost { from Rattle.rhi.types use Everything };
+use rhi::backend::{QueueKind, Signal, Wait};
+use rhi::command::{Access, Barrier, Stages, Use};
+use rhi::resource::{Buffer, BufferDesc, Handle, ResourceRange, Texture, TextureDesc};
+use rhi::slots::Key;
 
-use rhi::backend::{QueueKind, Signal, Wait, WaitScope};
-use rhi::command::{Access, Barrier, LoadOp, Stages, Use};
-use rhi::resource::{Buffer, BufferDesc, Handle, ResourceRange, Texture, TextureRange};
+use crate::part::{is_supported, same_queue, Place, Step};
+use crate::tracked::{new_parts, window_of, HostAccess, HostError, Role, Tracked};
 
 /// What one pass touches, in any order. Two uses in a pass mustn't overlap.
+///
+/// A pass writes once what it says it writes, since nothing would come between two writes.
 #[derive(Clone, Drop)]
 pub struct Pass {
     pub queue: QueueKind,
@@ -24,12 +23,41 @@ pub struct Pass {
 pub enum PlanError {
     /// The pass uses something that the planner wasn't told of, or that was destroyed.
     Unknown { pass: usize },
+    /// The pass uses mips or layers that the texture doesn't have, or none.
+    OutOfRange { pass: usize },
+    /// The pass's queue can't make the access, or not of this kind of resource, or it wasn't made for that.
+    Unsupported { pass: usize },
     /// Two uses of the pass overlap, so no barrier could order them.
     UsedTwice { pass: usize },
     /// The pass reads what nothing has written.
     ReadsUndefined { pass: usize },
     /// The pass uses a surface's texture after `Access::Present`, which nothing can be ordered after.
     Presented { pass: usize },
+}
+
+impl PlanError {
+    pub fn pass(self) -> usize {
+        match self {
+            PlanError::Unknown { pass }
+            | PlanError::OutOfRange { pass }
+            | PlanError::Unsupported { pass }
+            | PlanError::UsedTwice { pass }
+            | PlanError::ReadsUndefined { pass }
+            | PlanError::Presented { pass } => pass,
+        }
+    }
+
+    /// The same error of another pass.
+    pub fn of(self, pass: usize) -> PlanError {
+        match self {
+            PlanError::Unknown { .. } => PlanError::Unknown { pass },
+            PlanError::OutOfRange { .. } => PlanError::OutOfRange { pass },
+            PlanError::Unsupported { .. } => PlanError::Unsupported { pass },
+            PlanError::UsedTwice { .. } => PlanError::UsedTwice { pass },
+            PlanError::ReadsUndefined { .. } => PlanError::ReadsUndefined { pass },
+            PlanError::Presented { .. } => PlanError::Presented { pass },
+        }
+    }
 }
 
 #[derive(Drop)]
@@ -57,37 +85,21 @@ pub struct Plan {
     pub batches: Vec<Batch>,
 }
 
-/// The submission that an access is in.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Place {
-    queue: QueueKind,
-    value: u64,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Current {
-    access: Access,
-    /// `None` until the GPU first uses it.
-    place: Option<Place>,
-}
-
-/// One mip of one layer, or a whole buffer.
-#[derive(Clone, Copy)]
-struct Tracked {
-    part: ResourceRange,
-    current: Current,
-    /// Whether the CPU may have filled it, which the planner doesn't see.
-    host_visible: bool,
-    /// Set for a surface's texture until a submission waits for it.
-    is_acquired: bool,
-    /// The last pass of this frame that used it.
-    used_by: Option<usize>,
+/// A resource as it was before a use, to go back to after an error.
+#[derive(Drop)]
+struct Undo {
+    id: usize,
+    before: Option<Tracked>,
 }
 
 #[derive(Drop)]
 pub struct Planner {
-    parts: Vec<Tracked>,
+    /// By the number that `rhi_semantics` gives each.
+    resources: Vec<Option<Tracked>>,
     signalled: Signalled,
+    /// The values that the CPU has waited for.
+    waited: Signalled,
+    ghost behind: { specs.IsBehind waited signalled },
 }
 
 /// The last value that each queue's timeline is to signal.
@@ -99,14 +111,28 @@ pub struct Signalled {
 }
 
 impl Signalled {
-    fn next(&mut self, queue: QueueKind) -> u64 {
-        let last = match queue {
-            QueueKind::Graphics => &mut self.graphics,
-            QueueKind::AsyncCompute => &mut self.async_compute,
-            QueueKind::Transfer => &mut self.transfer,
-        };
-        let Some(next) = last.checked_add(1) else { panic!("the timeline is out of values") };
-        *last = next;
+    pub const NONE: Signalled = Signalled { graphics: 0, async_compute: 0, transfer: 0 };
+
+    pub fn on(&self, queue: QueueKind) -> u64
+        ensures { result ≡ specs.value_on self.now queue }
+    {
+        match queue {
+            QueueKind::Graphics => self.graphics,
+            QueueKind::AsyncCompute => self.async_compute,
+            QueueKind::Transfer => self.transfer,
+        }
+    }
+
+    fn next(&mut self, queue: QueueKind) -> u64
+        ensures value { result ≡ specs.value_on self.old queue + 1 }
+        ensures new { self.new ≡ specs.with_value self.old queue result }
+    {
+        let Some(next) = self.on(queue).checked_add(1) else { panic!("the timeline is out of values") };
+        match queue {
+            QueueKind::Graphics => self.graphics = next,
+            QueueKind::AsyncCompute => self.async_compute = next,
+            QueueKind::Transfer => self.transfer = next,
+        }
         next
     }
 }
@@ -122,299 +148,362 @@ pub fn timeline_of(queue: QueueKind) -> u32
     }
 }
 
-const NEW: Current = Current { access: Access::Undefined, place: None };
-
 impl Planner {
-    pub fn new() -> Planner {
-        Planner { parts: Vec::new(), signalled: Signalled { graphics: 0, async_compute: 0, transfer: 0 } }
+    pub fn new() -> Planner
+        ensures { result ≡ specs.new_planner }
+    {
+        Planner { resources: Vec::new(), signalled: Signalled::NONE, waited: Signalled::NONE }
     }
 
-    pub fn track_buffer(&mut self, buffer: Handle<Buffer>, desc: &BufferDesc) {
-        let part = ResourceRange::Buffer(buffer);
-        self.parts.push(Tracked { part, current: NEW, host_visible: desc.host_visible, is_acquired: false, used_by: None });
+    pub fn track_buffer(&mut self, buffer: Handle<Buffer>, desc: &BufferDesc)
+        ensures { self.new ≡ specs.tracking self.old (buffer.key.index * 2) (specs.new_buffer buffer.key desc.now.host_visible) }
+    {
+        self.track(rhi_semantics::buffer_id(buffer.key.index), Tracked {
+            key: buffer.key,
+            is_image: false,
+            host_visible: desc.host_visible,
+            role: Role::BUFFER,
+            is_acquired: false,
+            mips: 1,
+            layers: new_parts(1, 1),
+        });
     }
 
-    pub fn track_texture(&mut self, texture: Handle<Texture>, mips: u32, layers: u32) {
-        for first_layer in 0..layers {
-            for first_mip in 0..mips {
-                let part = TextureRange { texture, first_mip, mips: 1, first_layer, layers: 1 };
-                let part = ResourceRange::Texture(part);
-                self.parts.push(Tracked { part, current: NEW, host_visible: false, is_acquired: false, used_by: None });
-            }
+    pub fn track_texture(&mut self, texture: Handle<Texture>, desc: &TextureDesc)
+        ensures {
+            (role : _) × (self.new ≡ specs.tracking self.old (texture.key.index * 2 + 1)
+              (specs.new_texture texture.key role false desc.now.mips desc.now.layers))
         }
+    {
+        self.track(rhi_semantics::texture_id(texture.key.index), Tracked {
+            key: texture.key,
+            is_image: true,
+            host_visible: false,
+            role: Role::of(desc),
+            is_acquired: false,
+            mips: desc.mips,
+            layers: new_parts(desc.layers, desc.mips),
+        });
     }
 
     /// Starts anew with a texture that a surface has just given.
-    pub fn track_acquired(&mut self, texture: Handle<Texture>) {
-        let part =
-            ResourceRange::Texture(TextureRange { texture, first_mip: 0, mips: 1, first_layer: 0, layers: 1 });
-        self.forget(part);
-        self.parts.push(Tracked { part, current: NEW, host_visible: false, is_acquired: true, used_by: None });
+    pub fn track_acquired(&mut self, texture: Handle<Texture>)
+        ensures {
+            (role : _) × (self.new ≡ specs.tracking self.old (texture.key.index * 2 + 1)
+              (specs.new_texture texture.key role true 1 1))
+        }
+    {
+        self.track(rhi_semantics::texture_id(texture.key.index), Tracked {
+            key: texture.key,
+            is_image: true,
+            host_visible: false,
+            role: Role::SURFACE,
+            is_acquired: true,
+            mips: 1,
+            layers: new_parts(1, 1),
+        });
     }
 
-    pub fn forget(&mut self, resource: ResourceRange) {
-        self.parts.retain(|tracked| !contains(resource, tracked.part));
+    fn track(&mut self, id: u64, tracked: Tracked)
+        ensures { self.new ≡ specs.tracking self.old id tracked }
+    {
+        let id = id as usize;
+        while self.resources.len() <= id {
+            self.resources.push(None);
+        }
+        self.resources[id] = Some(tracked);
+    }
+
+    pub fn forget_buffer(&mut self, buffer: Handle<Buffer>)
+        ensures { specs.Forgets self.old (buffer.key.index * 2) self.new }
+    {
+        self.forget(rhi_semantics::buffer_id(buffer.key.index), buffer.key);
+    }
+
+    pub fn forget_texture(&mut self, texture: Handle<Texture>)
+        ensures { specs.Forgets self.old (texture.key.index * 2 + 1) self.new }
+    {
+        self.forget(rhi_semantics::texture_id(texture.key.index), texture.key);
+    }
+
+    fn forget(&mut self, id: u64, key: Key)
+        ensures { specs.Forgets self.old id self.new }
+    {
+        let id = id as usize;
+        if id < self.resources.len() && is_named(&self.resources[id], key) {
+            self.resources[id] = None;
+        }
+    }
+
+    /// Tells the planner that the CPU has waited until the timelines reached these values.
+    pub fn note_waited(&mut self, until: Signalled)
+        ensures { self.new ≡ specs.planner_waited self.old until }
+    {
+        if !is_behind(until, self.signalled) {
+            panic!("the CPU can't have waited for what isn't planned");
+        }
+        self.waited = latest(self.waited, until);
+    }
+
+    /// Asks whether the CPU may touch the buffer now, and if so notes that it does.
+    pub fn touch_from_host(&mut self, buffer: Handle<Buffer>, access: HostAccess) -> Result<(), HostError>
+        ensures refused { (error : _) → result ≡ Err error → self.new ≡ self.old }
+        ensures touched { result ≡ Ok tt → specs.HostStep self.old buffer.key.index access self.new }
+    {
+        let id = rhi_semantics::buffer_id(buffer.key.index) as usize;
+        if id >= self.resources.len() {
+            return Err(HostError::Unknown);
+        }
+        let Some(tracked) = &self.resources[id] else { return Err(HostError::Unknown) };
+        if tracked.key != buffer.key {
+            return Err(HostError::Unknown);
+        }
+        let after = tracked.after_host(access, &self.waited)?;
+        self.resources[id] = Some(after);
+        Ok(())
     }
 
     /// What is destroyed now has to wait for these.
-    pub fn assigned(&self) -> Signalled {
+    pub fn assigned(&self) -> Signalled
+        ensures { result ≡ self.now.signalled }
+    {
         self.signalled
     }
 
     /// Plans the passes in the order given, which each queue keeps. After an error, the planner is as it was.
-    pub fn plan(&mut self, passes: &[Pass]) -> Result<Plan, PlanError> {
-        let mut parts = self.parts.clone();
-        for tracked in &mut parts {
-            tracked.used_by = None;
-        }
+    pub fn plan(&mut self, passes: &[Pass]) -> Result<Plan, PlanError>
+        ensures refused { (error : _) → result ≡ Err error → self.new ≡ self.old }
+        ensures planned { (plan : _) → result ≡ Ok plan → specs.Plans self.old passes.now plan self.new }
+    {
+        let mut undo = Vec::new();
         let mut signalled = self.signalled;
-        let mut batches = Vec::new();
-        let mut index = 0;
-        let mut rest = passes;
-        while let Some((pass, later)) = rest.split_first() {
-            let batch = batch_on(&mut batches, &mut signalled, pass.queue);
-            plan_pass(&mut parts, batch, pass, later, index)?;
-            index += 1;
-            rest = later;
+        match plan_passes(&mut self.resources, &mut undo, &mut signalled, passes) {
+            Ok(batches) => {
+                self.signalled = signalled;
+                Ok(Plan { batches })
+            }
+            Err(error) => {
+                restore(&mut self.resources, undo);
+                Err(error)
+            }
         }
-        self.parts = parts;
-        self.signalled = signalled;
-        Ok(Plan { batches })
     }
 }
 
-/// The last submission if it is on this queue, or else a new one.
-fn batch_on<'a>(batches: &'a mut Vec<Batch>, signalled: &mut Signalled, queue: QueueKind) -> &'a mut Batch {
-    let is_new = match batches.last() {
-        Some(batch) => batch.queue != queue,
-        None => true,
-    };
-    if is_new {
-        let signal = Signal { timeline: timeline_of(queue), value: signalled.next(queue) };
-        let (acquired, presented) = (Vec::new(), Vec::new());
-        batches.push(Batch { queue, waits: Vec::new(), passes: Vec::new(), signal, acquired, presented });
+fn is_behind(one: Signalled, other: Signalled) -> bool
+    ensures { result ≡ true → specs.IsBehind one other }
+{
+    one.graphics <= other.graphics && one.async_compute <= other.async_compute && one.transfer <= other.transfer
+}
+
+fn latest(one: Signalled, other: Signalled) -> Signalled
+    ensures { result ≡ specs.latest one other }
+{
+    Signalled {
+        graphics: one.graphics.max(other.graphics),
+        async_compute: one.async_compute.max(other.async_compute),
+        transfer: one.transfer.max(other.transfer),
     }
-    match batches.last_mut() {
-        Some(batch) => batch,
-        None => unreachable!(),
+}
+
+fn is_named(tracked: &Option<Tracked>, key: Key) -> bool {
+    match tracked {
+        Some(tracked) => tracked.key == key,
+        None => false,
     }
+}
+
+/// Undoes the latest first.
+fn restore(resources: &mut Vec<Option<Tracked>>, undo: Vec<Undo>)
+    ensures { resources.new ≡ specs.restored resources.old undo }
+{
+    let mut undo = undo;
+    while let Some(Undo { id, before }) = undo.pop() {
+        if id < resources.len() {
+            resources[id] = before;
+        }
+    }
+}
+
+fn plan_passes(
+    resources: &mut Vec<Option<Tracked>>,
+    undo: &mut Vec<Undo>,
+    signalled: &mut Signalled,
+    passes: &[Pass],
+) -> Result<Vec<Batch>, PlanError>
+    ensures undone { specs.restored resources.new undo.new ≡ specs.restored resources.old undo.old }
+    ensures planned {
+        (batches : _) → result ≡ Ok batches
+          → specs.Planned resources.old signalled.old passes.now resources.new signalled.new batches
+    }
+{
+    let mut batches: Vec<Batch> = Vec::new();
+    let mut index = 0;
+    let mut rest = passes;
+    while let Some((pass, later)) = rest.split_first() {
+        let mut batch = batch_on(&mut batches, signalled, pass.queue);
+        plan_pass(resources, undo, &mut batch, pass, later, index)?;
+        batches.push(batch);
+        index += 1;
+        rest = later;
+    }
+    Ok(batches)
+}
+
+/// Takes the last submission if it is on this queue, or else starts a new one.
+fn batch_on(batches: &mut Vec<Batch>, signalled: &mut Signalled, queue: QueueKind) -> Batch
+    ensures { specs.Opens queue batches.old signalled.old result batches.new signalled.new }
+{
+    if let Some(batch) = batches.pop() {
+        if same_queue(batch.queue, queue) {
+            return batch;
+        }
+        batches.push(batch);
+    }
+    let signal = Signal { timeline: timeline_of(queue), value: signalled.next(queue) };
+    let (acquired, presented) = (Vec::new(), Vec::new());
+    Batch { queue, waits: Vec::new(), passes: Vec::new(), signal, acquired, presented }
 }
 
 fn plan_pass(
-    parts: &mut Vec<Tracked>,
+    resources: &mut Vec<Option<Tracked>>,
+    undo: &mut Vec<Undo>,
     batch: &mut Batch,
     pass: &Pass,
     later: &[Pass],
     index: usize,
-) -> Result<(), PlanError> {
+) -> Result<(), PlanError>
+    requires { batch.old.queue ≡ pass.now.queue }
+    ensures undone { specs.restored resources.new undo.new ≡ specs.restored resources.old undo.old }
+    ensures joins { result ≡ Ok tt → specs.Joins pass.now index resources.old batch.old resources.new batch.new }
+{
+    if any_overlap(&pass.uses) {
+        return Err(PlanError::UsedTwice { pass: index });
+    }
+    let place = Place { queue: batch.queue, value: batch.signal.value };
     let mut barriers = Vec::new();
     for used in &pass.uses {
-        let after = with_later_readers(pass.queue, later, *used);
-        let mut found = false;
-        for tracked in &mut *parts {
-            if !contains(used.resource, tracked.part) {
-                continue;
-            }
-            found = true;
-            if tracked.used_by == Some(index) {
-                return Err(PlanError::UsedTwice { pass: index });
-            }
-            if reads_undefined(tracked, *used) {
-                return Err(PlanError::ReadsUndefined { pass: index });
-            }
-            if tracked.current.access == Access::Present {
-                return Err(PlanError::Presented { pass: index });
-            }
-            tracked.used_by = Some(index);
-            note_surface(tracked, batch, used.access);
-            if let Some(barrier) = use_part(tracked, batch, used.access, after) {
-                add_barrier(&mut barriers, used.resource, barrier);
-            }
-        }
-        if !found {
-            return Err(PlanError::Unknown { pass: index });
-        }
+        let step = Step { place, access: used.access, after: with_later_readers(pass.queue, later, *used) };
+        let mut needed = plan_use(resources, undo, batch, used.resource, &step, index)?;
+        barriers.append(&mut needed);
     }
     batch.passes.push(PlannedPass { pass: index, barriers });
     Ok(())
 }
 
-fn note_surface(tracked: &mut Tracked, batch: &mut Batch, access: Access)
-    ensures { (batch.new.queue ≡ batch.old.queue) × (batch.new.signal ≡ batch.old.signal) }
+/// Gives the barriers before the use.
+fn plan_use(
+    resources: &mut Vec<Option<Tracked>>,
+    undo: &mut Vec<Undo>,
+    batch: &mut Batch,
+    resource: ResourceRange,
+    step: &Step,
+    index: usize,
+) -> Result<Vec<Barrier>, PlanError>
+    ensures undone { specs.restored resources.new undo.new ≡ specs.restored resources.old undo.old }
+    ensures step {
+        (barriers : _) → result ≡ Ok barriers
+          → specs.UseStep step.now resource resources.old batch.old.waits resources.new batch.new.waits barriers
+    }
+    ensures kept {
+        (batch.new.queue ≡ batch.old.queue) × (batch.new.signal ≡ batch.old.signal)
+          × (batch.new.passes ≡ batch.old.passes)
+    }
 {
-    let ResourceRange::Texture(range) = tracked.part else { return };
+    let id = rhi_semantics::range(resource).resource as usize;
+    if id >= resources.len() {
+        return Err(PlanError::Unknown { pass: index });
+    }
+    let before = std::mem::replace(&mut resources[id], None);
+    let planned = use_tracked(&before, batch, resource, step, index);
+    undo.push(Undo { id, before });
+    let (after, barriers) = planned?;
+    resources[id] = Some(after);
+    Ok(barriers)
+}
+
+fn use_tracked(
+    tracked: &Option<Tracked>,
+    batch: &mut Batch,
+    resource: ResourceRange,
+    step: &Step,
+    index: usize,
+) -> Result<(Tracked, Vec<Barrier>), PlanError>
+    ensures used {
+        (planned : _) → result ≡ Ok planned → (it : types.tracked-Tracked) × (tracked.now ≡ Some it)
+          × specs.UseOf step.now resource it batch.old.waits planned.0 batch.new.waits planned.1
+    }
+    ensures kept {
+        (batch.new.queue ≡ batch.old.queue) × (batch.new.signal ≡ batch.old.signal)
+          × (batch.new.passes ≡ batch.old.passes)
+    }
+{
+    let Some(tracked) = tracked else { return Err(PlanError::Unknown { pass: index }) };
+    if tracked.key != key_of(resource) {
+        return Err(PlanError::Unknown { pass: index });
+    }
+    let is_supported = is_supported(step.place.queue, tracked.is_image, tracked.host_visible, step.access);
+    if !is_supported || !tracked.role.allows(step.access) {
+        return Err(PlanError::Unsupported { pass: index });
+    }
+    let Some(window) = window_of(resource) else { return Err(PlanError::OutOfRange { pass: index }) };
+    if window.end_mip > tracked.mips || window.end_layer as usize > tracked.layers.len() {
+        return Err(PlanError::OutOfRange { pass: index });
+    }
+    if let Some(part) = tracked.refusing(window, step.access) {
+        let was_presented = part.access == Access::Present;
+        return Err(if was_presented {
+            PlanError::Presented { pass: index }
+        } else {
+            PlanError::ReadsUndefined { pass: index }
+        });
+    }
+    note_surface(tracked, batch, step.access);
+    tracked.await_parts(&mut batch.waits, window, step.place.queue);
+    Ok((tracked.after(window, step), tracked.barriers(resource, window, step)))
+}
+
+fn note_surface(tracked: &Tracked, batch: &mut Batch, access: Access)
+    ensures {
+        (batch.new.queue ≡ batch.old.queue) × (batch.new.signal ≡ batch.old.signal)
+          × (batch.new.passes ≡ batch.old.passes) × (batch.new.waits ≡ batch.old.waits)
+    }
+{
     if tracked.is_acquired {
-        batch.acquired.push(range.texture.key.index);
-        tracked.is_acquired = false;
+        batch.acquired.push(tracked.key.index);
     }
     if access == Access::Present {
-        batch.presented.push(range.texture.key.index);
+        batch.presented.push(tracked.key.index);
     }
 }
 
-/// Orders the use after the part's current access. A barrier is to `after`, which includes `access`.
-fn use_part(tracked: &mut Tracked, batch: &mut Batch, access: Access, after: Access) -> Option<Barrier>
-    ensures stays {
-        result ≡ None → (specs.covers tracked.old.current.access access ≡ true)
-          × (specs.is_elsewhere tracked.old.current.place batch.old.queue ≡ false)
-          × (tracked.new.current.access ≡ tracked.old.current.access)
-    }
-    ensures moves {
-        (barrier : _) → result ≡ Some barrier → (barrier.resource ≡ tracked.old.part)
-          × (barrier.before ≡ tracked.old.current.access) × (barrier.after ≡ after)
-          × (tracked.new.current.access ≡ after)
-    }
-    ensures place {
-        tracked.new.current.place ≡ Some (record { queue = batch.old.queue; value = batch.old.signal.value })
-    }
-    ensures waits { specs.WaitsFor tracked.old.current.place batch.old.queue batch.new.waits }
-    ensures keeps { (batch.new.queue ≡ batch.old.queue) × (batch.new.signal ≡ batch.old.signal) }
+fn key_of(resource: ResourceRange) -> Key
+    ensures { result ≡ specs.key_of resource }
 {
-    let before = tracked.current;
-    let moved = wait_for(batch, before.place);
-    let place = Some(Place { queue: batch.queue, value: batch.signal.value });
-    if !moved && covers(before.access, access) {
-        tracked.current.place = place;
-        return None;
+    match resource {
+        ResourceRange::Buffer(buffer) => buffer.key,
+        ResourceRange::Texture(range) => range.texture.key,
     }
-    tracked.current = Current { access: after, place };
-    Some(Barrier { resource: tracked.part, before: before.access, after })
-}
-
-/// Makes the submission wait for the earlier one, if that is on another queue. Gives whether it is.
-fn wait_for(batch: &mut Batch, earlier: Option<Place>) -> bool
-    ensures { result ≡ specs.is_elsewhere earlier batch.old.queue }
-    ensures waits { specs.WaitsFor earlier batch.old.queue batch.new.waits }
-    ensures keeps { (batch.new.queue ≡ batch.old.queue) × (batch.new.signal ≡ batch.old.signal) }
-{
-    let Some(earlier) = earlier else { return false };
-    if same_queue(earlier.queue, batch.queue) {
-        return false;
-    }
-    let timeline = timeline_of(earlier.queue);
-    require(&mut batch.waits, Wait { timeline, value: earlier.value, scope: WaitScope::Everything });
-    true
-}
-
-fn same_queue(one: QueueKind, other: QueueKind) -> bool
-    ensures { result ≡ specs.same_queue one other }
-{
-    one == other
-}
-
-fn require(waits: &mut Vec<Wait>, needed: Wait)
-    requires { needed.scope ≡ Everything }
-    ensures { specs.Waits needed.timeline needed.value waits.new }
-{
-    if !is_waited_for(waits, needed) {
-        waits.push(needed);
-    }
-}
-
-/// Whether some wait does for this one. A wait for a value is also one for each lower value.
-fn is_waited_for(waits: &Vec<Wait>, needed: Wait) -> bool
-    ensures { result ≡ true → specs.Waits needed.timeline needed.value waits.now }
-{
-    for wait in waits {
-        if wait.timeline == needed.timeline && wait.value >= needed.value && holds_everything(wait.scope) {
-            return true;
-        }
-    }
-    false
-}
-
-fn holds_everything(scope: WaitScope) -> bool
-    ensures { result ≡ true → scope ≡ Everything }
-{
-    scope == WaitScope::Everything
-}
-
-/// Joins the barrier with the last one if that differs only in its part, and they cover the whole use together.
-fn add_barrier(barriers: &mut Vec<Barrier>, whole: ResourceRange, barrier: Barrier) {
-    barriers.push(barrier);
-    let count = parts_of(whole);
-    if count < 2 || barriers.len() < count {
-        return;
-    }
-    let first = barriers.len() - count;
-    for other in &barriers[first..] {
-        if !contains(whole, other.resource) || other.before != barrier.before || other.after != barrier.after {
-            return;
-        }
-    }
-    barriers.truncate(first);
-    barriers.push(Barrier { resource: whole, ..barrier });
-}
-
-fn parts_of(range: ResourceRange) -> usize {
-    match range {
-        ResourceRange::Buffer(_) => 1,
-        ResourceRange::Texture(range) => range.mips as usize * range.layers as usize,
-    }
-}
-
-/// `part` is one part.
-fn contains(range: ResourceRange, part: ResourceRange) -> bool {
-    match (range, part) {
-        (ResourceRange::Buffer(buffer), ResourceRange::Buffer(other)) => buffer == other,
-        (ResourceRange::Texture(range), ResourceRange::Texture(part)) => {
-            range.texture == part.texture
-                && within(range.first_mip, range.mips, part.first_mip)
-                && within(range.first_layer, range.layers, part.first_layer)
-        }
-        _ => false,
-    }
-}
-
-fn within(first: u32, count: u32, index: u32) -> bool {
-    first <= index && index - first < count
-}
-
-/// Whether a barrier to `current` also orders and shows everything to `next`, and there is no write for it to follow.
-fn covers(current: Access, next: Access) -> bool
-    ensures { result ≡ specs.covers current next }
-{
-    match (current, next) {
-        (Access::ShaderRead(all), Access::ShaderRead(some)) => {
-            (all.vertex || !some.vertex) && (all.fragment || !some.fragment) && (all.compute || !some.compute)
-        }
-        (Access::DepthRead, Access::DepthRead)
-        | (Access::IndexRead, Access::IndexRead)
-        | (Access::IndirectArgs, Access::IndirectArgs)
-        | (Access::CopySrc, Access::CopySrc)
-        | (Access::HostRead, Access::HostRead) => true,
-        _ => false,
-    }
-}
-
-fn reads_undefined(tracked: &Tracked, used: Use) -> bool {
-    let reads = match used.access {
-        Access::ShaderRead(_)
-        | Access::ShaderReadWrite(_)
-        | Access::RenderTarget(LoadOp::Load)
-        | Access::DepthWrite(LoadOp::Load)
-        | Access::DepthRead
-        | Access::IndexRead
-        | Access::IndirectArgs
-        | Access::CopySrc
-        | Access::HostRead
-        | Access::Present => true,
-        _ => false,
-    };
-    reads && !tracked.host_visible && tracked.current.access == Access::Undefined
 }
 
 /// Adds the stages of the shader reads that come next on this queue, so that one barrier does for all of them.
-fn with_later_readers(queue: QueueKind, later: &[Pass], used: Use) -> Access {
+fn with_later_readers(queue: QueueKind, later: &[Pass], used: Use) -> Access
+    ensures { specs.Widens queue used.access result }
+{
     let Access::ShaderRead(stages) = used.access else { return used.access };
     let mut all = stages;
     for pass in later {
         for next in &pass.uses {
-            if !overlaps(next.resource, used.resource) {
+            if !overlap(next.resource, used.resource) {
                 continue;
             }
             match next.access {
-                Access::ShaderRead(more) if pass.queue == queue => all = union(all, more),
+                Access::ShaderRead(more) if is_supported(queue, false, false, next.access) => {
+                    if !same_queue(pass.queue, queue) {
+                        return Access::ShaderRead(all);
+                    }
+                    all = union(all, more);
+                }
                 _ => return Access::ShaderRead(all),
             }
         }
@@ -422,7 +511,9 @@ fn with_later_readers(queue: QueueKind, later: &[Pass], used: Use) -> Access {
     Access::ShaderRead(all)
 }
 
-fn union(some: Stages, more: Stages) -> Stages {
+fn union(some: Stages, more: Stages) -> Stages
+    ensures { result ≡ specs.union some more }
+{
     Stages {
         vertex: some.vertex || more.vertex,
         fragment: some.fragment || more.fragment,
@@ -430,18 +521,41 @@ fn union(some: Stages, more: Stages) -> Stages {
     }
 }
 
-fn overlaps(some: ResourceRange, other: ResourceRange) -> bool {
-    match (some, other) {
-        (ResourceRange::Buffer(buffer), ResourceRange::Buffer(other)) => buffer == other,
-        (ResourceRange::Texture(some), ResourceRange::Texture(other)) => {
-            some.texture == other.texture
-                && meet(some.first_mip, some.mips, other.first_mip, other.mips)
-                && meet(some.first_layer, some.layers, other.first_layer, other.layers)
+fn any_overlap(uses: &Vec<Use>) -> bool
+    ensures { result ≡ specs.any_overlap uses.now }
+{
+    let mut rest = uses.as_slice();
+    while let Some((first, later)) = rest.split_first() {
+        if overlaps_any(first.resource, later) {
+            return true;
         }
-        _ => false,
+        rest = later;
     }
+    false
 }
 
-fn meet(first: u32, count: u32, other: u32, other_count: u32) -> bool {
+fn overlaps_any(resource: ResourceRange, uses: &[Use]) -> bool
+    ensures { result ≡ specs.overlaps_any resource uses.now }
+{
+    for used in uses {
+        if overlap(resource, used.resource) {
+            return true;
+        }
+    }
+    false
+}
+
+fn overlap(one: ResourceRange, other: ResourceRange) -> bool
+    ensures { result ≡ specs.overlap one other }
+{
+    let (one, other) = (rhi_semantics::range(one), rhi_semantics::range(other));
+    one.resource == other.resource
+        && meet(one.first_mip, one.mips, other.first_mip, other.mips)
+        && meet(one.first_layer, one.layers, other.first_layer, other.layers)
+}
+
+fn meet(first: u32, count: u32, other: u32, other_count: u32) -> bool
+    ensures { result ≡ specs.meet first count other other_count }
+{
     if first <= other { other - first < count } else { first - other < other_count }
 }

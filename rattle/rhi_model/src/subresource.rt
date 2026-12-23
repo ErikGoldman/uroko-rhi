@@ -353,6 +353,21 @@ impl State {
         }
     }
 
+    /// Whether all that the barrier makes way for could go ahead without it.
+    pub fn has_no_use_for(&self, barrier: &Barrier) -> bool {
+        if let Some(transition) = barrier.transition {
+            if !same_layout(transition.to, self.layout) {
+                return false;
+            }
+        }
+        let (stages, access) = (barrier.destination_stages, barrier.destination_access);
+        let sees_write = match &self.write {
+            Some(write) => write.is_visible_to(barrier.queue, stages, access),
+            None => true,
+        };
+        sees_write && (!meets(access, access::WRITES) || all_reach(&self.reads, barrier.queue, stages))
+    }
+
     fn follow(&mut self, command: &Command)
         ensures { self.new ≡ specs.following self.old command.now }
     {

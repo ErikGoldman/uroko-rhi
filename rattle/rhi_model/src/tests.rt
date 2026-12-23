@@ -242,3 +242,23 @@ fn a_submission_does_not_show_an_older_gpu_write()
     let show = barrier((stage::HOST, 0), (stage::VERTEX_SHADER, access::SHADER_READ), None);
     assert!(last_result(&[gpu_write, to_host, finish, done, cpu_write, submit, show, read]) == Ok(()));
 }
+
+#[test]
+#[partial]
+fn a_barrier_that_does_nothing_is_redundant()
+    panics_only_if { ⊤ }
+{
+    let to_vertex = barrier(
+        (stage::COMPUTE_SHADER, access::SHADER_WRITE),
+        (stage::VERTEX_SHADER, access::SHADER_READ),
+        None,
+    );
+    let Command::Barrier(it) = to_vertex else { panic!("it is a barrier") };
+    let mut checker = Checker::new();
+    checker.create(IMAGE, 1, 1);
+    assert!(checker.is_redundant(&it));
+    assert!(checker.run(&dispatch_write()).is_ok());
+    assert!(!checker.is_redundant(&it));
+    assert!(checker.run(&to_vertex).is_ok());
+    assert!(checker.is_redundant(&it));
+}

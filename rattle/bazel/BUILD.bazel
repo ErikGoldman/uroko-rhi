@@ -1,0 +1,5 @@
+exports_files([
+    "portable_test.sh",
+    "run.sh",
+    "vulkan_test.sh",
+])

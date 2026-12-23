@@ -1,0 +1,361 @@
+-- The planner's theorem: nothing that can happen to a part of a resource is a hazard, or finds an image in the wrong
+-- layout, or reads what nothing wrote. That is B1 and B2 of SPEC.md, over any number of frames, and with the CPU's
+-- own accesses.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, length, max, not, refl, true, ℕ, ⊤, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌, ◌||◌
+from Rattle.rhi.types use AsyncCompute, Graphics, Transfer, Undefined, backend-QueueKind as QueueKind
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, same_or_not
+from Rattle.rhi_framegraph.specs.Lemmas.Frames use Counted, plan_is_safe
+from Rattle.rhi_framegraph.specs.Lemmas.Meanings use not_host, same_queue_is
+from Rattle.rhi_framegraph.specs.Lemmas.Passes use Tracks
+from Rattle.rhi_framegraph.specs.Lemmas.Quiet use access_elsewhere, host_wait_quiet
+from Rattle.rhi_framegraph.specs.Lemmas.Steps use Between, Shared, hosted_, placed, presented, stays, untouched
+from Rattle.rhi_framegraph.specs.Lemmas.Windows use part_at, part_in
+from Rattle.rhi_framegraph.specs.Lives use IsNew, Lives, Touches, is_odd
+from Rattle.rhi_framegraph.specs.Parts use
+    can_host, is_done, is_host_read, is_hosts, is_present, new_part, same_queue, timeline_of, value_on
+from Rattle.rhi_framegraph.specs.Planning use
+    HostStep, HostUse, IsBehind, Table, latest, padding, planner_waited, tracking
+from Rattle.rhi_framegraph.specs.Resources use new_parts, new_row
+from Rattle.rhi_framegraph.specs.Streams use batches_of, onto, use_of
+from Rattle.rhi_framegraph.types use
+    Read, Write, part-Part as Part, part-Place as Place, planner-Planner as Planner, planner-Signalled as Signalled,
+    tracked-HostAccess as HostAccess, tracked-Tracked as Tracked
+from Rattle.rhi_model.specs.Lemmas.Masks use both, either
+use Rattle.rhi_model.specs.Lemmas.Safety as rules
+from Rattle.rhi_model.specs.Ordering use HazardFree, History, runs_all
+from Rattle.rhi_model.specs.Planning use IsPartOf, Phase, Safe, handed, host_use, hosted, lent, offered
+from Rattle.rhi_model.specs.State use HOST_STAGE, READ_ACCESS, covers, meets, writes
+use Rattle.rhi_model.types as model
+from Rattle.rhi_semantics.specs use queue
+from native.List use get_elem?, length-append, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- A new resource
+
+row_has : (mips mip : ℕ) → mip < mips → get_elem? (new_row mips) mip ≡ Some new_part
+row_has zero _ never = absurd (omega only never)
+row_has (suc _) zero _ = refl
+row_has (suc mips) (suc mip) within = row_has mips mip (let less : mip < mips = omega only within in less)
+
+parts_have : (layers mips layer : ℕ) → layer < layers → get_elem? (new_parts layers mips) layer ≡ Some (new_row mips)
+parts_have zero _ _ never = absurd (omega only never)
+parts_have (suc _) _ zero _ = refl
+parts_have (suc layers) mips (suc layer) within =
+    parts_have layers mips layer (let less : layer < layers = omega only within in less)
+
+padding_length : (more : ℕ) → length (padding more) ≡ more
+padding_length zero = refl
+padding_length (suc more) = ap suc (padding_length more)
+
+tracked_there : (before : Planner) (id : ℕ) (tracked : Tracked)
+    → get_elem? (tracking before id tracked).resources id ≡ Some (Some tracked)
+tracked_there before id tracked =
+    let long : id < length (before.resources ++ padding (id + 1 - length before.resources)) =
+      grind only (length-append before.resources (padding (id + 1 - length before.resources)),
+        padding_length (id + 1 - length before.resources)) in
+    at_set_same (before.resources ++ padding (id + 1 - length before.resources)) id (Some tracked) long
+
+-- ---- Waiting on the CPU
+
+value_latest : (one other : Signalled) (on : QueueKind)
+    → value_on (latest one other) on ≡ max (value_on one on) (value_on other on)
+value_latest _ _ Graphics = refl
+value_latest _ _ AsyncCompute = refl
+value_latest _ _ Transfer = refl
+
+pub behind_on : {one other : Signalled} → IsBehind one other → (on : QueueKind) → value_on one on ≤ value_on other on
+behind_on (graphics, _, _) Graphics = graphics
+behind_on (_, compute, _) AsyncCompute = compute
+behind_on (_, _, transfer) Transfer = transfer
+
+same_queue_refl : (on : QueueKind) → same_queue on on ≡ true
+same_queue_refl Graphics = refl
+same_queue_refl AsyncCompute = refl
+same_queue_refl Transfer = refl
+
+mod _ (at : model.stream-Subresource) (image mapped : Bool) where
+  waits_for_it : {waited : Signalled} {part : Part} {history : History} (on : QueueKind) (until : Signalled)
+      → ((other : QueueKind) → other ≢ on → value_on until other ≡ 0) → Between at image mapped waited part history
+      → Between at image mapped (latest waited until) part
+          (model.HostWait (timeline_of on) (value_on until on) ∷ history)
+  waits_for_it on until _ (untouched unmapped fresh nowhere empty_ safe) = untouched unmapped fresh nowhere empty_
+      λ by purpose no_layout. Safe.elsewhere _ (host_wait_quiet at (timeline_of on) (value_on until on))
+        (safe by purpose no_layout)
+  waits_for_it on until _ (presented is phase safe) =
+      presented is phase (Safe.elsewhere _ (host_wait_quiet at (timeline_of on) (value_on until on)) safe)
+  waits_for_it on until _ (hosted_ buffer handing some safe) =
+      hosted_ buffer handing some (Safe.elsewhere _ (host_wait_quiet at (timeline_of on) (value_on until on)) safe)
+  waits_for_it {waited} {part} {history} on until others (placed place is filled some kept safe shared) =
+      go mapped refl (same_queue place.queue on) refl (leb place.value (value_on until on)) refl (can_host part) refl
+    where
+      still : ((mapped ≡ true) → can_host part ≡ true → value_on (latest waited until) place.queue < place.value)
+          → Between at image mapped (latest waited until) part (model.HostWait (timeline_of on) (value_on until on) ∷ history)
+      still ahead = placed place is filled some kept
+        (Safe.elsewhere _ (host_wait_quiet at (timeline_of on) (value_on until on)) safe) λ mapped_. record {
+          is_buffer = (shared mapped_).is_buffer;
+          lent_ = λ only. Safe.elsewhere _ (host_wait_quiet at (timeline_of on) (value_on until on)) ((shared mapped_).lent_ only);
+          offered_ = λ handing. Safe.elsewhere _ (host_wait_quiet at (timeline_of on) (value_on until on))
+            ((shared mapped_).offered_ handing);
+          is_ahead = ahead mapped_;
+        }
+      go : (is_mapped : Bool) → mapped ≡ is_mapped → (same : Bool) → same_queue place.queue on ≡ same
+          → (done : Bool) → leb place.value (value_on until on) ≡ done → (can : Bool) → can_host part ≡ can
+          → Between at image mapped (latest waited until) part (model.HostWait (timeline_of on) (value_on until on) ∷ history)
+      go false unmapped _ _ _ _ _ _ = still λ mapped_. absurd (grind only (mapped_, unmapped))
+      go true _ false other _ _ _ _ = still λ mapped_ can.
+        let nothing : value_on until place.queue ≡ 0 =
+          others place.queue (λ same. absurd (grind only (other, ap (λ q. same_queue place.queue q) (sym same),
+            same_queue_refl place.queue))) in
+        let ahead = (shared mapped_).is_ahead can in
+        grind only (value_latest waited until place.queue, nothing, ahead)
+      go true _ true it_is false late _ _ = still λ mapped_ can.
+        let on_it : place.queue ≡ on = same_queue_is place.queue on it_is in
+        let later : value_on until place.queue < place.value =
+          grind only (ap (value_on until) on_it, late) in
+        let ahead = (shared mapped_).is_ahead can in
+        grind only (value_latest waited until place.queue, later, ahead)
+      go true _ true _ true _ false cannot = still λ _ can. absurd (grind only (can, cannot))
+      go true mapped_ true it_is true done true can =
+        let on_it : on ≡ place.queue = sym (same_queue_is place.queue on it_is) in
+        let below : place.value ≤ value_on until on = grind only done in
+        hosted_ (shared mapped_).is_buffer
+          (λ not_only. grind only (can, not_only)) some
+          (subst (λ q. Safe at image (hosted part.only_host part.is_filled)
+              (model.HostWait (timeline_of q) (value_on until on) ∷ history)) (sym on_it)
+            (subst (λ b. Safe at image (hosted part.only_host b)
+                (model.HostWait (timeline_of place.queue) (value_on until on) ∷ history)) (sym filled)
+              (taken part.only_host refl below (shared mapped_))))
+        where
+          taken : (only : Bool) → part.only_host ≡ only → place.value ≤ value_on until on
+              → Shared at image mapped waited part place history
+              → Safe at image (hosted part.only_host true)
+                  (model.HostWait (timeline_of place.queue) (value_on until on) ∷ history)
+          taken true only below' with_cpu = subst (λ b. Safe at image (hosted b true)
+              (model.HostWait (timeline_of place.queue) (value_on until on) ∷ history)) (sym only)
+            (Safe.takes_back (value_on until on) below' safe (with_cpu.lent_ only))
+          taken false not_only below' with_cpu = subst (λ b. Safe at image (hosted b true)
+              (model.HostWait (timeline_of place.queue) (value_on until on) ∷ history)) (sym not_only)
+            (Safe.accepts_offer (value_on until on) below' (with_cpu.offered_ (grind only (can, not_only))))
+
+  -- ---- The CPU's accesses
+
+  touched : {waited : Signalled} {part : Part} {history : History} (kind : HostAccess) (access : model.stream-Access)
+      → mapped ≡ true → is_hosts part waited ≡ true → (kind ≡ Read → part.is_filled ≡ true)
+      → IsPartOf at false model.Host host_use access → access.stages ≡ HOST_STAGE
+      → (kind ≡ Read → writes access ≡ false)
+      → (kind ≡ Write → (writes access ≡ true) × (meets access.access READ_ACCESS ≡ false))
+      → Between at image mapped waited part history
+      → Between at image mapped waited (record part { is_filled = true }) (model.Access access ∷ history)
+  touched _ _ mapped_ _ _ _ _ _ _ (untouched unmapped _ _ _ _) = absurd (grind only (mapped_, unmapped))
+  touched {waited} {part} _ _ _ hosts _ _ _ _ _ (presented is _ _) =
+      absurd (grind only (is, both {a = not (is_present part.access)} (both {a = is_done part.place waited} hosts).1))
+  touched {waited} {part} _ _ mapped_ hosts _ _ _ _ _ (placed place is _ _ _ _ shared) =
+      let (done, rest) = both {a = is_done part.place waited} hosts in
+      let can = (both {a = not (is_present part.access)} rest).1 in
+      let ahead = (shared mapped_).is_ahead can in
+      let reached : leb place.value (value_on waited place.queue) ≡ true = ap (λ p. is_done p waited) (sym is) ∙ done in
+      absurd (grind only (ahead, reached))
+  touched {part = part} {history} kind access mapped_ _ filled_ here stage reads writes_
+      (hosted_ buffer handing some safe) =
+      let mine : IsPartOf at image model.Host host_use access =
+        subst (λ i. IsPartOf at i model.Host host_use access) (sym buffer) here in
+      hosted_ buffer handing some (by_kind kind refl mine)
+    where
+      by_kind : (it : HostAccess) → kind ≡ it → IsPartOf at image model.Host host_use access
+          → Safe at image (hosted part.only_host true) (model.Access access ∷ history)
+      by_kind Read is mine = Safe.cpu_reads access (reads is) stage mine
+        (subst (λ b. Safe at image (hosted part.only_host b) history) (filled_ is) safe)
+      by_kind Write is mine =
+        let (does, no_read) = writes_ is in
+        Safe.cpu_writes access does (λ read_too. absurd (grind only (read_too, no_read))) stage mine safe
+
+  other_buffer : {waited : Signalled} {part : Part} {history : History} (access : model.stream-Access)
+      → covers access.range at ≡ false → Between at image mapped waited part history
+      → Between at image mapped waited part (model.Access access ∷ history)
+  other_buffer {history = history} access outside between =
+      stays at image mapped [ model.Access access ] history (access_elsewhere at access outside, tt) between
+
+-- ---- A whole life
+
+-- A buffer has only one part.
+only_part : (it : Part) (layer mip : ℕ) {part : Part} → part_at [ [ it ] ] layer mip ≡ Some part
+    → (it ≡ part) × (part_at [ [ record it { is_filled = true } ] ] layer mip ≡ Some (record it { is_filled = true }))
+only_part _ zero zero is = (grind only is, refl)
+only_part _ zero (suc _) never = absurd (grind only never)
+only_part _ (suc _) _ never = absurd (grind only never)
+
+-- What the planner's memory of the part says of everything that has happened to it.
+pub record Known (at : model.stream-Subresource) (planner : Planner) (history : History) : Type 0 where
+  pub mapped : Bool
+  pub buffer : mapped ≡ true → is_odd at.resource ≡ false
+  pub part : Part
+  pub tracks : Tracks at (is_odd at.resource) mapped planner.resources part
+  pub between : Between at (is_odd at.resource) mapped planner.waited part history
+  pub counted : Counted planner.signalled history
+  pub behind : (on : QueueKind) → value_on planner.waited on ≤ value_on planner.signalled on
+
+known : {at : model.stream-Subresource} {planner : Planner} {history : History} → Lives at planner history
+    → Known at planner history
+known {at} (Lives.begins {before = before} tracked new behind) = record {
+  mapped = tracked.host_visible;
+  buffer = λ mapped_. sym new.image_is ∙ new.only_buffers mapped_;
+  part = new_part;
+  tracks = record {
+    tracked = tracked;
+    found = tracked_there before at.resource tracked;
+    is_part = ap (λ l. part_at l at.layer at.mip) new.layers_are
+      ∙ ap (λ r. part_in r at.mip) (parts_have new.layers new.mips at.layer new.in_layers)
+      ∙ row_has new.mips at.mip new.in_mips;
+    image_is = new.image_is;
+    mapped_is = refl;
+  };
+  between = go tracked.host_visible refl;
+  counted = λ _. tt;
+  behind = behind_on behind;
+}
+  where
+    go : (b : Bool) → tracked.host_visible ≡ b
+        → Between at (is_odd at.resource) tracked.host_visible before.waited new_part []
+    go false unmapped = untouched unmapped refl refl refl λ on purpose no_layout.
+      Safe.begins (queue on) purpose (not_host on) no_layout
+    go true mapped_ =
+      let is_buffer = sym new.image_is ∙ new.only_buffers mapped_ in
+      hosted_ is_buffer (λ never. absurd (grind only never)) (λ none. absurd (omega only none)) (Safe.starts_hosted is_buffer)
+known {at} {planner} {history} (Lives.others keeps signalled_ waited_ lives) =
+    let so = known lives in
+    record {
+      mapped = so.mapped;
+      buffer = so.buffer;
+      part = so.part;
+      tracks = record {
+        tracked = so.tracks.tracked;
+        found = keeps so.tracks.tracked so.tracks.found;
+        is_part = so.tracks.is_part;
+        image_is = so.tracks.image_is;
+        mapped_is = so.tracks.mapped_is;
+      };
+      between = subst (λ w. Between at (is_odd at.resource) so.mapped w so.part history) (sym waited_) so.between;
+      counted = subst (λ s. Counted s history) (sym signalled_) so.counted;
+      behind = subst (λ s. (on : QueueKind) → value_on planner.waited on ≤ value_on s on) (sym signalled_)
+        (subst (λ w. (on : QueueKind) → value_on w on ≤ value_on _ on) (sym waited_) so.behind);
+    }
+known {at} {planner} (Lives.plans {history = history} {plan = plan} made (planned, waited_) performs lives) =
+    let so = known lives in
+    let (part, tracks, between, counted, behind) = plan_is_safe at (is_odd at.resource) so.mapped refl so.buffer _ made
+      so.tracks so.between so.counted so.behind performs planned in
+    record {
+      mapped = so.mapped;
+      buffer = so.buffer;
+      part = part;
+      tracks = tracks;
+      between = subst (λ w. Between at (is_odd at.resource) so.mapped w part (onto (batches_of made plan.batches) history))
+        (sym waited_) between;
+      counted = counted;
+      behind = subst (λ w. (on : QueueKind) → value_on w on ≤ value_on planner.signalled on) (sym waited_) behind;
+    }
+known {at} (Lives.waits {before = before} on until within others lives) =
+    let so = known lives in
+    record {
+      mapped = so.mapped;
+      buffer = so.buffer;
+      part = so.part;
+      tracks = so.tracks;
+      between = waits_for_it at (is_odd at.resource) so.mapped on until others so.between;
+      counted = so.counted;
+      behind = λ by. bounded by (same_queue by on) refl (so.behind by);
+    }
+  where
+    bounded : (by : QueueKind) (same : Bool) → same_queue by on ≡ same
+        → value_on before.waited by ≤ value_on before.signalled by
+        → value_on (latest before.waited until) by ≤ value_on before.signalled by
+    bounded by true it_is so =
+      let on_it : by ≡ on = same_queue_is by on it_is in
+      let less : value_on until by ≤ value_on before.signalled by =
+        subst (λ q. value_on until q ≤ value_on before.signalled q) (sym on_it) within in
+      grind only (value_latest before.waited until by, less, so)
+    bounded by false other so =
+      let nothing : value_on until by ≡ 0 = others by (λ same. absurd (grind only (other,
+        ap (λ q. same_queue by q) (sym same), same_queue_refl by))) in
+      grind only (value_latest before.waited until by, nothing, so)
+known {at} {planner} (Lives.touches {before = before} {history = history} slot kind access step touching lives) =
+    let so = known lives in
+    let signalled_ = ap (λ p. p.signalled) step.after_is in
+    let waited_ = ap (λ p. p.waited) step.after_is in
+    elim (same_or_not at.resource (slot * 2)) [
+      | inr other ↦ record {
+          mapped = so.mapped;
+          buffer = so.buffer;
+          part = so.part;
+          tracks = record {
+            tracked = so.tracks.tracked;
+            found = ap (λ p. get_elem? p.resources at.resource) step.after_is
+              ∙ at_set_other before.resources (slot * 2) at.resource (Some step.next) other ∙ so.tracks.found;
+            is_part = so.tracks.is_part;
+            image_is = so.tracks.image_is;
+            mapped_is = so.tracks.mapped_is;
+          };
+          between = subst (λ w. Between at (is_odd at.resource) so.mapped w so.part (model.Access access ∷ history))
+            (sym waited_) (other_buffer at (is_odd at.resource) so.mapped access
+              (touching.elsewhere (λ same. absurd (other (sym same)))) so.between);
+          counted = subst (λ s. Counted s (model.Access access ∷ history)) (sym signalled_) so.counted;
+          behind = subst (λ p. (on : QueueKind) → value_on p.waited on ≤ value_on p.signalled on) (sym step.after_is) so.behind;
+        }
+      | inl same ↦
+          let it : step.tracked ≡ so.tracks.tracked =
+            grind only (step.found, so.tracks.found, ap (get_elem? before.resources) same) in
+          let use_ = step.use_ in
+          let only : part_at [ [ use_.part ] ] at.layer at.mip ≡ Some so.part =
+            ap (λ l. part_at l at.layer at.mip) (sym use_.layers_are) ∙ ap (λ t. part_at t.layers at.layer at.mip) it
+              ∙ so.tracks.is_part in
+          let (part_is, filled_there) = only_part use_.part at.layer at.mip only in
+          record {
+            mapped = so.mapped;
+            buffer = so.buffer;
+            part = record so.part { is_filled = true };
+            tracks = record {
+              tracked = step.next;
+              found = ap (λ p. get_elem? p.resources at.resource) step.after_is
+                ∙ ap (get_elem? (set before.resources (slot * 2) (Some step.next))) same
+                ∙ at_set_same before.resources (slot * 2) (Some step.next) (at_bound before.resources (slot * 2) step.found);
+              is_part = ap (λ t. part_at t.layers at.layer at.mip) use_.after_is ∙ filled_there
+                ∙ ap (λ p. Some (record p { is_filled = true })) part_is;
+              image_is = ap (λ t. t.is_image) use_.after_is ∙ ap (λ t. t.is_image) it ∙ so.tracks.image_is;
+              mapped_is = ap (λ t. t.host_visible) use_.after_is ∙ ap (λ t. t.host_visible) it ∙ so.tracks.mapped_is;
+            };
+            between = subst (λ w. Between at (is_odd at.resource) so.mapped w (record so.part { is_filled = true })
+                (model.Access access ∷ history)) (sym waited_)
+              (touched at (is_odd at.resource) so.mapped kind access
+                (sym (ap (λ t. t.host_visible) it ∙ so.tracks.mapped_is) ∙ use_.mapped)
+                (ap (λ p. is_hosts p before.waited) (sym part_is) ∙ use_.hosts)
+                (λ reads. ap (λ p. p.is_filled) (sym part_is) ∙ use_.filled reads)
+                (touching.here (sym same)) touching.stage touching.reads touching.writes_only so.between);
+            counted = subst (λ s. Counted s (model.Access access ∷ history)) (sym signalled_) so.counted;
+            behind = subst (λ p. (on : QueueKind) → value_on p.waited on ≤ value_on p.signalled on) (sym step.after_is)
+              so.behind;
+          }
+    ]
+
+-- What the planner accepts is safe, by the model's rules.
+some_phase : {at : model.stream-Subresource} {image mapped : Bool} {waited : Signalled} {part : Part} {history : History}
+    → Between at image mapped waited part history → (phase : Phase) × Safe at image phase history
+some_phase (untouched _ _ _ _ safe) = (_, safe Graphics (record { stages = 0; access = 0; layout = model.Undefined }) refl)
+some_phase (presented _ phase safe) = (phase, safe)
+some_phase (placed _ _ _ _ _ safe _) = (_, safe)
+some_phase (hosted_ _ _ _ safe) = (_, safe)
+
+-- B1: no two events there conflict without a dependency between them.
+pub never_a_hazard : {at : model.stream-Subresource} {planner : Planner} {history : History} → Lives at planner history
+    → HazardFree at history
+never_a_hazard {at} {history = history} lives =
+    let (phase, safe) = some_phase (known lives).between in
+    rules.safe_is_hazard_free at (is_odd at.resource) phase history safe
+
+-- B2: the model's checker accepts the history, which it does only if every access finds its layout and contents.
+pub always_accepted : {at : model.stream-Subresource} {planner : Planner} {history : History} → Lives at planner history
+    → (state : model.subresource-State) × (runs_all at history ≡ Some state)
+always_accepted {at} {history = history} lives =
+    let (phase, safe) = some_phase (known lives).between in
+    rules.safe_is_accepted at (is_odd at.resource) phase history safe

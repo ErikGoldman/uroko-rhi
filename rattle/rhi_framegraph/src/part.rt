@@ -1,0 +1,187 @@
+//! What the planner remembers of the smallest things that it synchronizes.
+//!
+//! It remembers one use of each part, its current one. All earlier events there are ordered before the stages of the
+//! current use, on its queue. A use that the current one already covers needs nothing. Any other is ordered after the
+//! current one, by a barrier on the same queue, or by a wait and a barrier on another. That orders it after everything
+//! earlier too, and it becomes the current one.
+
+use rhi::backend::QueueKind;
+use rhi::command::{Access, LoadOp, Stages};
+
+use crate::planner::Signalled;
+
+/// The submission that a use is in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Place {
+    pub queue: QueueKind,
+    pub value: u64,
+}
+
+/// One mip of one layer, or a whole buffer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Part {
+    pub access: Access,
+    /// `None` until the GPU first uses it.
+    pub place: Option<Place>,
+    /// Whether something was written, by the GPU or the CPU.
+    pub is_filled: bool,
+    /// Whether the GPU has never written it.
+    pub only_host: bool,
+}
+
+/// A use, on its way into a submission.
+#[derive(Clone, Copy)]
+pub struct Step {
+    pub place: Place,
+    pub access: Access,
+    /// What a barrier makes way for: the access, and those of later passes that it can serve too.
+    pub after: Access,
+}
+
+/// What a barrier follows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Source {
+    pub before: Access,
+    pub is_waited_for: bool,
+}
+
+impl Part {
+    pub fn new() -> Part
+        ensures { result ≡ specs.new_part }
+    {
+        Part { access: Access::Undefined, place: None, is_filled: false, only_host: true }
+    }
+
+    /// The submission that the queue has to wait for before it may use the part.
+    pub fn awaited(&self, queue: QueueKind) -> Option<Place>
+        ensures { result ≡ specs.awaited self.now queue }
+    {
+        match self.place {
+            Some(place) if !same_queue(place.queue, queue) => Some(place),
+            _ => None,
+        }
+    }
+
+    /// What the use needs a barrier after, if it needs one.
+    pub fn source(&self, step: &Step) -> Option<Source>
+        ensures { result ≡ specs.source_of self.now step.now }
+    {
+        let is_waited_for = match self.place {
+            Some(place) => !same_queue(place.queue, step.place.queue),
+            None => true,
+        };
+        if !is_waited_for && covers(self.access, step.access) {
+            return None;
+        }
+        Some(Source { before: self.access, is_waited_for })
+    }
+
+    /// The part once the use is planned.
+    pub fn after(&self, step: &Step) -> Part
+        ensures { result ≡ specs.part_after self.now step.now }
+    {
+        Part {
+            access: if self.source(step).is_some() { step.after } else { self.access },
+            place: Some(step.place),
+            is_filled: true,
+            only_host: self.only_host && !gpu_writes(step.access),
+        }
+    }
+
+    /// Whether the CPU has a buffer to itself, given the values that it has waited for. After the GPU wrote the buffer,
+    /// that takes a use as `Access::HostRead`.
+    pub fn is_hosts(&self, waited: &Signalled) -> bool
+        ensures { result ≡ specs.is_hosts self.now waited.now }
+    {
+        let is_done = match self.place {
+            Some(place) => place.value <= waited.on(place.queue),
+            None => true,
+        };
+        is_done && self.access != Access::Present && (self.only_host || self.access == Access::HostRead)
+    }
+
+    /// Whether the use can't follow the current one, whatever is put between them.
+    pub fn refuses(&self, access: Access) -> bool
+        ensures { result ≡ specs.refuses self.now access }
+    {
+        self.access == Access::Present || (reads(access) && !self.is_filled)
+    }
+}
+
+pub fn same_queue(one: QueueKind, other: QueueKind) -> bool
+    ensures { result ≡ specs.same_queue one other }
+{
+    one == other
+}
+
+/// Whether a barrier to `current` also orders and shows everything to `next`, and there is no write for it to follow.
+///
+/// `HostRead` always takes a new barrier, since only a signal right after one hands the buffer to the CPU.
+fn covers(current: Access, next: Access) -> bool
+    ensures { result ≡ specs.covers current next }
+{
+    match (current, next) {
+        (Access::ShaderRead(all), Access::ShaderRead(some)) => {
+            (all.vertex || !some.vertex) && (all.fragment || !some.fragment) && (all.compute || !some.compute)
+        }
+        (Access::DepthRead, Access::DepthRead)
+        | (Access::IndexRead, Access::IndexRead)
+        | (Access::IndirectArgs, Access::IndirectArgs)
+        | (Access::CopySrc, Access::CopySrc) => true,
+        _ => false,
+    }
+}
+
+fn gpu_writes(access: Access) -> bool
+    ensures { result ≡ specs.gpu_writes access }
+{
+    match access {
+        Access::RenderTarget(_)
+        | Access::DepthWrite(_)
+        | Access::ShaderWrite(_)
+        | Access::ShaderReadWrite(_)
+        | Access::CopyDst => true,
+        _ => false,
+    }
+}
+
+/// Whether the use needs contents.
+fn reads(access: Access) -> bool
+    ensures { result ≡ specs.reads access }
+{
+    match access {
+        Access::RenderTarget(load) | Access::DepthWrite(load) => load == LoadOp::Load,
+        Access::Undefined | Access::ShaderWrite(_) | Access::CopyDst => false,
+        _ => true,
+    }
+}
+
+/// Whether the queue can make the access of an image, or else of a buffer.
+pub fn is_supported(queue: QueueKind, is_image: bool, host_visible: bool, access: Access) -> bool
+    ensures { result ≡ specs.is_supported queue is_image host_visible access }
+{
+    let is_graphics = same_queue(queue, QueueKind::Graphics);
+    match access {
+        Access::Undefined => false,
+        Access::RenderTarget(_) | Access::DepthWrite(_) | Access::DepthRead | Access::Present => {
+            is_image && is_graphics
+        }
+        Access::ShaderRead(stages) | Access::ShaderWrite(stages) | Access::ShaderReadWrite(stages) => {
+            has_stages(queue, stages)
+        }
+        Access::IndexRead => !is_image && is_graphics,
+        Access::IndirectArgs => !is_image && !same_queue(queue, QueueKind::Transfer),
+        Access::CopySrc | Access::CopyDst => true,
+        Access::HostRead => host_visible && !is_image,
+    }
+}
+
+fn has_stages(queue: QueueKind, stages: Stages) -> bool
+    ensures { result ≡ specs.has_stages queue stages }
+{
+    match queue {
+        QueueKind::Graphics => stages.vertex || stages.fragment || stages.compute,
+        QueueKind::AsyncCompute => stages.compute && !stages.vertex && !stages.fragment,
+        QueueKind::Transfer => false,
+    }
+}

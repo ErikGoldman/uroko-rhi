@@ -1,0 +1,410 @@
+-- What a whole pass does to one part.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, ltb, not, refl, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌, ◌||◌
+from Rattle.rhi.types use
+    backend-QueueKind as QueueKind, backend-Wait as Wait, command-Access as Access, command-Barrier as Barrier,
+    command-Use as Use, resource-ResourceRange as ResourceRange
+use Rattle.rhi.types as rhi
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, same_or_not
+from Rattle.rhi_framegraph.specs.Lemmas.Quiet use
+    Quiet, accesses_quiet, barriers_append, onto_append, passes_by, quiet_append
+from Rattle.rhi_framegraph.specs.Lemmas.Serving use
+    barriers_quiet, barriers_serve, serves_after, serves_before, window_covers
+from Rattle.rhi_framegraph.specs.Lemmas.Steps use
+    Awaits, Between, Busy, Serves, Usable, stays, step_is_safe
+from Rattle.rhi_framegraph.specs.Lemmas.Windows use
+    Extends, accepts_part, awaits_part, extends_itself, extends_twice, extends_waited, in_window, layers_extend, part_after_at,
+    part_at
+from Rattle.rhi_framegraph.specs.Lives use is_odd
+from Rattle.rhi_framegraph.specs.Parts use
+    Widens, awaited, awaited_at, is_present, is_supported, is_waited_for_at, part_after, reads, refuses, same_queue, source_of
+from Rattle.rhi_framegraph.specs.Planning use
+    Table, UseOf, UseStep, Uses, another, any_overlap, meet, none, overlap, overlaps_any
+from Rattle.rhi_framegraph.specs.Resources use is_waited_for, wait_for
+from Rattle.rhi_framegraph.specs.Streams use
+    EachFollows, Follows, Performs, accesses_of, barriers_of, covers_any, onto, use_of
+from Rattle.rhi_framegraph.types use
+    part-Part as Part, part-Place as Place, part-Step as Step, planner-Pass as Pass, planner-Signalled as Signalled,
+    tracked-Tracked as Tracked
+from Rattle.rhi_model.specs.Lemmas.Masks use both, either
+from Rattle.rhi_model.specs.Ordering use History
+from Rattle.rhi_model.specs.Planning use Safe, lent, ready
+from Rattle.rhi_model.specs.State use covers
+use Rattle.rhi_model.specs.State as state
+use Rattle.rhi_model.types as model
+from Rattle.rhi_semantics.specs use is_image, queue, range
+from native.List use get_elem?, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+kind_is : (resource : ResourceRange) → is_image resource ≡ is_odd (range resource).resource
+kind_is (rhi.Buffer buffer) = let even : buffer.key.index * 2 % 2 ≡ 0 = omega in grind only even
+kind_is (rhi.Texture range_) = let odd : (range_.texture.key.index * 2 + 1) % 2 ≡ 1 = omega in grind only odd
+
+-- ---- Uses that don't overlap
+
+meets_in : (first count other other_count index : ℕ) → state.within first count index ≡ true
+    → state.within other other_count index ≡ true → meet first count other other_count ≡ true
+meets_in first count other other_count index one two = grind
+
+pub overlap_if_shared : (one other : ResourceRange) (at : model.stream-Subresource) → covers (range one) at ≡ true
+    → covers (range other) at ≡ true → overlap one other ≡ true
+overlap_if_shared one other at here there =
+    let (id, rest) = both {a = eqb (range one).resource at.resource} here in
+    let (mips_, layers_) = both {a = state.within (range one).first_mip (range one).mips at.mip} rest in
+    let (id', rest') = both {a = eqb (range other).resource at.resource} there in
+    let (mips', layers') = both {a = state.within (range other).first_mip (range other).mips at.mip} rest' in
+    let same : eqb (range one).resource (range other).resource ≡ true = grind only (id, id') in
+    grind only (same,
+      meets_in (range one).first_mip (range one).mips (range other).first_mip (range other).mips at.mip mips_ mips',
+      meets_in (range one).first_layer (range one).layers (range other).first_layer (range other).layers at.layer layers_ layers')
+
+abbrev pub IsIn : Use → List Use → Type 0
+IsIn _ [] = ⊥
+IsIn it (first ∷ rest) = (it ≡ first) ⊎ IsIn it rest
+
+is_last : (it : Use) (done : List Use) → IsIn it (done ++ [ it ])
+is_last _ [] = inl refl
+is_last it (_ ∷ rest) = inr (is_last it rest)
+
+still_in : (it : Use) (done : List Use) (more : Use) → IsIn it done → IsIn it (done ++ [ more ])
+still_in _ [] _ never = elim never [ ]
+still_in _ (_ ∷ _) _ (inl here) = inl here
+still_in it (_ ∷ rest) more (inr later) = inr (still_in it rest more later)
+
+none_with : (resource : ResourceRange) (done : List Use) (more : Use) → overlaps_any resource (done ++ [ more ]) ≡ false
+    → overlap resource more.resource ≡ false
+none_with resource [] more is = grind only is
+none_with resource (first ∷ rest) more is =
+    none_with resource rest more (grind only is)
+
+apart : (it : Use) (done : List Use) (more : Use) → IsIn it done → any_overlap (done ++ [ more ]) ≡ false
+    → overlap it.resource more.resource ≡ false
+apart _ [] _ never _ = elim never [ ]
+apart it (first ∷ rest) more (inl here) is =
+    ap (λ u. overlap u.resource more.resource) here ∙ none_with first.resource rest more (grind only is)
+apart it (_ ∷ rest) more (inr later) is = apart it rest more later (grind only is)
+
+before_overlap : (resource : ResourceRange) (done : List Use) (more : Use)
+    → overlaps_any resource (done ++ [ more ]) ≡ false → overlaps_any resource done ≡ false
+before_overlap _ [] _ _ = refl
+before_overlap resource (first ∷ rest) more is = grind only (is, before_overlap resource rest more (grind only is))
+
+before_any : (done : List Use) (more : Use) → any_overlap (done ++ [ more ]) ≡ false → any_overlap done ≡ false
+before_any [] _ _ = refl
+before_any (first ∷ rest) more is =
+    grind only (before_overlap first.resource rest more (grind only is), before_any rest more (grind only is))
+
+covers_more : (done : List Use) (more : Use) (at : model.stream-Subresource)
+    → covers_any (done ++ [ more ]) at ≡ cond (covers_any done at) true (covers (range more.resource) at)
+covers_more [] more at = go (covers (range more.resource) at)
+  where
+    go : (b : Bool) → cond b true false ≡ b
+    go true = refl
+    go false = refl
+covers_more (first ∷ rest) more at = go (covers (range first.resource) at) (covers_more rest more at)
+  where
+    go : (b : Bool) → covers_any (rest ++ [ more ]) at ≡ cond (covers_any rest at) true (covers (range more.resource) at)
+        → cond b true (covers_any (rest ++ [ more ]) at)
+          ≡ cond (cond b true (covers_any rest at)) true (covers (range more.resource) at)
+    go true _ = refl
+    go false is = is
+
+follows_of : (at : model.stream-Subresource) (on : QueueKind) (it : Use) (uses : List Use) (made : List model.stream-Access)
+    → IsIn it uses → covers (range it.resource) at ≡ true → EachFollows at on uses made → Follows at on it made
+follows_of _ _ _ [] _ never _ _ = elim never [ ]
+follows_of at on it (first ∷ _) made (inl here) covered (this, _) =
+    subst (λ u. Follows at on u made) (sym here) (this (ap (λ u. covers (range u.resource) at) (sym here) ∙ covered))
+follows_of at on it (_ ∷ rest) made (inr later) covered (_, others) = follows_of at on it rest made later covered others
+
+-- ---- Where the planner remembers a part
+
+pub record Tracks (at : model.stream-Subresource) (image mapped : Bool) (table : Table) (part : Part) : Type 0 where
+  pub tracked : Tracked
+  pub found : get_elem? table at.resource ≡ Some (Some tracked)
+  pub is_part : part_at tracked.layers at.layer at.mip ≡ Some part
+  pub image_is : tracked.is_image ≡ image
+  pub mapped_is : tracked.host_visible ≡ mapped
+
+pub same_queue_refl : (on : QueueKind) → same_queue on on ≡ true
+same_queue_refl rhi.Graphics = refl
+same_queue_refl rhi.AsyncCompute = refl
+same_queue_refl rhi.Transfer = refl
+
+mod _ (at : model.stream-Subresource) (image mapped : Bool) (odd : is_odd at.resource ≡ image)
+    (buffer : mapped ≡ true → image ≡ false) (place : Place) where
+  -- What the uses of a pass so far have done.
+  pub record Touched (part : Part) (done : List Use) (now : Table) (waits : List Wait) (barriers : List Barrier)
+      : Type 0 where
+    pub used : Use
+    pub after : Access
+    pub in_pass : IsIn used done
+    pub covered : covers (range used.resource) at ≡ true
+    pub image_is : is_image used.resource ≡ image
+    pub supported : is_supported place.queue image mapped used.access ≡ true
+    pub widens : Widens place.queue used.access after
+    pub accepted : refuses part used.access ≡ false
+    pub tracks : Tracks at image mapped now
+      (part_after part (record { place = place; access = used.access; after = after }))
+    pub awaits : Awaits at image mapped waits part place.queue
+    pub serves : Serves at image mapped place.queue
+      (source_of part (record { place = place; access = used.access; after = after })) after
+      (barriers_of place.queue barriers)
+
+  abbrev pub SoFar : Part → List Use → Table → List Wait → List Barrier → Type 0
+  SoFar part done now waits barriers =
+      ((covers_any done at ≡ false) × Tracks at image mapped now part × Quiet at (barriers_of place.queue barriers))
+        ⊎ Touched part done now waits barriers
+
+  -- A use of other parts leaves this one.
+  passes_over : {part : Part} {before after : Table} {waits waits' : List Wait} {barriers : List Barrier} (step : Step)
+      (resource : ResourceRange) → covers (range resource) at ≡ false → Tracks at image mapped before part
+      → UseStep step resource before waits after waits' barriers
+      → Tracks at image mapped after part × Quiet at (barriers_of place.queue barriers)
+  passes_over {part} {before} {after} step resource outside tracks used_ =
+      (elim (same_or_not at.resource (range resource).resource) [
+        | inr other ↦ record {
+            tracked = tracks.tracked;
+            found = ap (λ t. get_elem? t at.resource) used_.after_is
+              ∙ at_set_other before (range resource).resource at.resource (Some used_.next) other ∙ tracks.found;
+            is_part = tracks.is_part; image_is = tracks.image_is; mapped_is = tracks.mapped_is;
+          }
+        | inl same ↦
+            let it : used_.tracked ≡ tracks.tracked =
+              grind only (used_.found, tracks.found, ap (get_elem? before) same) in
+            let window = used_.use_.window in
+            let not_here : in_window used_.use_.window at.layer at.mip ≡ false =
+              sym (window_covers resource used_.use_.window at used_.use_.window_is (sym same)) ∙ outside in
+            record {
+              tracked = used_.next;
+              found = ap (λ t. get_elem? t at.resource) used_.after_is
+                ∙ ap (get_elem? (set before (range resource).resource (Some used_.next))) same
+                ∙ at_set_same before (range resource).resource (Some used_.next)
+                    (at_bound before (range resource).resource used_.found);
+              is_part = ap (λ t. part_at t.layers at.layer at.mip) used_.use_.after_is
+                ∙ part_after_at used_.use_.window step used_.tracked.layers at.layer at.mip
+                    (ap (λ t. part_at t.layers at.layer at.mip) it ∙ tracks.is_part)
+                ∙ ap (λ b. Some (cond b (part_after part step) part)) not_here;
+              image_is = ap (λ t. t.is_image) used_.use_.after_is ∙ ap (λ t. t.is_image) it ∙ tracks.image_is;
+              mapped_is = ap (λ t. t.host_visible) used_.use_.after_is ∙ ap (λ t. t.host_visible) it ∙ tracks.mapped_is;
+            }
+      ],
+      barriers_quiet at image mapped place.queue resource used_.use_.window step used_.use_.window_is used_.tracked.layers _
+        used_.use_.barriers_are outside)
+
+  -- The use of this part.
+  touches : {part : Part} {before after : Table} {waits waits' : List Wait} {more : List Barrier} (done : List Use)
+      (used : Use) (step : Step) (barriers : List Barrier) → step.place ≡ place → step.access ≡ used.access
+      → Widens place.queue used.access step.after → covers (range used.resource) at ≡ true
+      → Quiet at (barriers_of place.queue barriers) → Tracks at image mapped before part
+      → UseStep step used.resource before waits after waits' more
+      → Touched part (done ++ [ used ]) after waits' (barriers ++ more)
+  touches {part} {before} {after} {waits} {waits'} {more} done used step barriers at_place access_is widens inside quiet
+      tracks used_ =
+      let same : (range used.resource).resource ≡ at.resource =
+        grind only (both {a = eqb (range used.resource).resource at.resource} inside).0 in
+      let it : used_.tracked ≡ tracks.tracked =
+        grind only (used_.found, tracks.found, ap (get_elem? before) same) in
+      let here : in_window used_.use_.window at.layer at.mip ≡ true =
+        sym (window_covers used.resource used_.use_.window at used_.use_.window_is same) ∙ inside in
+      let is_part_ : part_at used_.tracked.layers at.layer at.mip ≡ Some part =
+        ap (λ t. part_at t.layers at.layer at.mip) it ∙ tracks.is_part in
+      let image_ : is_image used.resource ≡ image = kind_is used.resource ∙ ap is_odd same ∙ odd in
+      let step_is : step ≡ record { place = place; access = used.access; after = step.after } =
+        ap (λ p. record step { place = p }) at_place
+          ∙ ap {A = Access} {B = Step} (λ a. record { place = place; access = a; after = step.after }) access_is in
+      record {
+        used = used;
+        after = step.after;
+        in_pass = is_last used done;
+        covered = inside;
+        image_is = image_;
+        supported = ap (λ q. is_supported q image mapped used.access) (sym (ap (λ p. p.queue) at_place))
+          ∙ ap (is_supported step.place.queue image mapped) (sym access_is)
+          ∙ ap (λ b. is_supported step.place.queue b mapped step.access) (sym (ap (λ t. t.is_image) it ∙ tracks.image_is))
+          ∙ ap (λ b. is_supported step.place.queue used_.tracked.is_image b step.access)
+              (sym (ap (λ t. t.host_visible) it ∙ tracks.mapped_is))
+          ∙ used_.use_.supported;
+        widens = widens;
+        accepted = ap (refuses part) (sym access_is)
+          ∙ accepts_part used_.use_.window step.access used_.tracked.layers at.layer at.mip used_.use_.accepted is_part_ here;
+        tracks = record {
+          tracked = used_.next;
+          found = ap (λ t. get_elem? t at.resource) used_.after_is
+            ∙ ap (get_elem? (set before (range used.resource).resource (Some used_.next))) (sym same)
+            ∙ at_set_same before (range used.resource).resource (Some used_.next)
+                (at_bound before (range used.resource).resource used_.found);
+          is_part = ap (λ t. part_at t.layers at.layer at.mip) used_.use_.after_is
+            ∙ part_after_at used_.use_.window step used_.tracked.layers at.layer at.mip is_part_
+            ∙ ap (λ b. Some (cond b (part_after part step) part)) here
+            ∙ ap (λ s. Some (part_after part s)) step_is;
+          image_is = ap (λ t. t.is_image) used_.use_.after_is ∙ ap (λ t. t.is_image) it ∙ tracks.image_is;
+          mapped_is = ap (λ t. t.host_visible) used_.use_.after_is ∙ ap (λ t. t.host_visible) it ∙ tracks.mapped_is;
+        };
+        awaits = λ other wanted. ap (λ l. is_waited_for l (wait_for other)) used_.use_.waits_are
+          ∙ awaits_part used_.use_.window step.place.queue used_.tracked.layers waits at.layer at.mip other is_part_ here
+              (ap (λ p. awaited part p.queue) at_place ∙ wanted);
+        serves = subst (Serves at image mapped place.queue
+            (source_of part (record { place = place; access = used.access; after = step.after })) step.after)
+          (sym (barriers_append place.queue barriers more))
+          (subst (λ s. Serves at image mapped place.queue (source_of part s) step.after
+              (barriers_of place.queue barriers ++ barriers_of place.queue more)) step_is
+            (serves_after at image mapped place.queue (source_of part step) step.after (barriers_of place.queue barriers)
+              (barriers_of place.queue more) quiet
+              (barriers_serve at image mapped place.queue used.resource used_.use_.window step used_.use_.window_is
+                used_.tracked.layers more used_.use_.barriers_are is_part_ image_ same here)));
+      }
+
+  still_touched : {part : Part} {done : List Use} {now after : Table} {waits waits' : List Wait}
+      {barriers more : List Barrier} (used : Use) (step : Step) → any_overlap (done ++ [ used ]) ≡ false
+      → Touched part done now waits barriers → UseStep step used.resource now waits after waits' more
+      → Touched part (done ++ [ used ]) after waits' (barriers ++ more)
+  still_touched {part} {done} {barriers = barriers} {more} used step no_overlap touched used_ =
+      let outside = go (covers (range used.resource) at) refl in
+      let (tracks, quiet) = passes_over step used.resource outside touched.tracks used_ in
+      record {
+        used = touched.used; after = touched.after;
+        in_pass = still_in touched.used done used touched.in_pass;
+        covered = touched.covered; image_is = touched.image_is; supported = touched.supported; widens = touched.widens;
+        accepted = touched.accepted;
+        tracks = tracks;
+        awaits = λ other wanted. extends_waited (wait_for other)
+          (subst (Extends _) (sym used_.use_.waits_are)
+            (layers_extend used_.use_.window step.place.queue 0 used_.tracked.layers _)) (touched.awaits other wanted);
+        serves = subst (Serves at image mapped place.queue
+            (source_of part (record { place = place; access = touched.used.access; after = touched.after })) touched.after)
+          (sym (barriers_append place.queue barriers more))
+          (serves_before at image mapped place.queue
+            (source_of part (record { place = place; access = touched.used.access; after = touched.after })) touched.after
+            (barriers_of place.queue barriers) (barriers_of place.queue more) quiet touched.serves);
+      }
+    where
+      go : (b : Bool) → covers (range used.resource) at ≡ b → covers (range used.resource) at ≡ false
+      go false is = is
+      go true is = absurd (grind only (overlap_if_shared touched.used.resource used.resource at touched.covered is,
+        apart touched.used done used touched.in_pass no_overlap))
+
+  pub uses_do : {part : Part} {before : Table} {waits : List Wait} {now : Table} {waits_now : List Wait} {done : List Use} {barriers : List Barrier}
+      → Tracks at image mapped before part → any_overlap done ≡ false → Uses place before waits done now waits_now barriers
+      → SoFar part done now waits_now barriers × Extends waits waits_now
+  uses_do {waits = waits} tracks _ none = (inl (refl, tracks, tt), extends_itself waits)
+  uses_do {part} tracks no_overlap (another {done = done} {now = middle} {after = final} {waits_now = first_waits} {waits_after = last_waits}
+      {barriers = barriers} {more = more} used step at_place access_is widens uses used_) =
+      let (so_far, extends) = uses_do tracks (before_any done used no_overlap) uses in
+      (go (covers (range used.resource) at) refl so_far,
+       extends_twice extends (subst (Extends _) (sym used_.use_.waits_are)
+         (layers_extend used_.use_.window step.place.queue 0 used_.tracked.layers _)))
+    where
+      go : (b : Bool) → covers (range used.resource) at ≡ b → SoFar part done middle first_waits barriers
+          → SoFar part (done ++ [ used ]) final last_waits (barriers ++ more)
+      go _ _ (inr touched) = inr (still_touched used step no_overlap touched used_)
+      go true inside (inl (_, tracked_, quiet)) =
+        inr (touches done used step barriers at_place access_is widens inside quiet tracked_ used_)
+      go false outside (inl (nothing, tracked_, quiet)) =
+        let (after_, quiet') = passes_over step used.resource outside tracked_ used_ in
+        inl (covers_more done used at ∙ ap (λ b. cond b true (covers (range used.resource) at)) nothing ∙ outside, after_,
+          subst (Quiet at) (sym (barriers_append place.queue barriers more))
+            (quiet_append at (barriers_of place.queue barriers) _ quiet quiet'))
+
+  -- ---- A whole pass
+
+  -- Within the place's submission, which waits for `waits`.
+  abbrev pub InBatch : Signalled → (waits : List Wait) → Part → History → Type 0
+  InBatch waited waits part history =
+      (Between at image mapped waited part history
+        × (is_present part.access ≡ false → Awaits at image mapped waits part place.queue
+          → Usable at image mapped place.queue part history))
+      ⊎ Busy at image mapped place part history
+
+  not_present_state : {part : Part} {history : History} → is_present part.access ≡ false
+      → Busy at image mapped place part history
+      → ((use_of part.access).stages ≢ 0) × Safe at image (ready (queue place.queue) (use_of part.access) true) history
+  not_present_state shown busy = elim busy.state [
+      | inl (is, _, _) ↦ absurd (grind only (is, shown))
+      | inr it ↦ it
+    ]
+
+  busy_is_usable : {part : Part} {history : History} → is_present part.access ≡ false
+      → Busy at image mapped place part history → Usable at image mapped place.queue part history
+  busy_is_usable {part} {history} shown busy =
+      let here : is_waited_for_at part.place place.queue ≡ false =
+        ap (λ p. is_waited_for_at p place.queue) busy.at_place ∙ ap not (same_queue_refl place.queue) in
+      let (some_, safe) = not_present_state shown busy in
+      record {
+        same = λ _. subst (λ b. Safe at image (ready (queue place.queue) (use_of part.access) b) history) (sym busy.filled) safe;
+        waited_ = λ never. absurd (grind only (here, never));
+        lent_ = λ mapped_ only. subst (λ b. Safe at image (lent b) history) (sym busy.filled) (busy.lent_ mapped_ only);
+        some = λ _. some_;
+        kept = busy.kept;
+      }
+
+  usable_now : {waited : Signalled} {part : Part} {history : History} (waits : List Wait) → is_present part.access ≡ false
+      → Awaits at image mapped waits part place.queue → InBatch waited waits part history
+      → Usable at image mapped place.queue part history
+  usable_now _ shown awaits (inl (_, usable)) = usable shown awaits
+  usable_now _ shown _ (inr busy) = busy_is_usable shown busy
+
+  busy_stays : {part : Part} (commands : List model.stream-Command) (history : History) → Quiet at commands
+      → Busy at image mapped place part history → Busy at image mapped place part (onto commands history)
+  busy_stays {part} commands history quiet busy = record {
+    at_place = busy.at_place;
+    filled = busy.filled;
+    kept = busy.kept;
+    state = elim busy.state [
+      | inl (is, phase, safe) ↦ inl (is, phase, passes_by commands history quiet safe)
+      | inr (some_, safe) ↦ inr (some_, passes_by commands history quiet safe)
+    ];
+    lent_ = λ mapped_ only. passes_by commands history quiet (busy.lent_ mapped_ only);
+    handing = λ handing. passes_by commands history quiet (busy.handing handing);
+  }
+
+  pub batch_stays : {waited : Signalled} {part : Part} (waits : List Wait) (commands : List model.stream-Command)
+      (history : History) → Quiet at commands → InBatch waited waits part history
+      → InBatch waited waits part (onto commands history)
+  batch_stays waits commands history quiet (inr busy) = inr (busy_stays commands history quiet busy)
+  batch_stays {part = part} waits commands history quiet (inl (between, usable)) =
+      inl (stays at image mapped commands history quiet between, λ shown awaits.
+        let now = usable shown awaits in
+        record {
+          same = λ here. passes_by commands history quiet (now.same here);
+          waited_ = λ elsewhere_. passes_by commands history quiet (now.waited_ elsewhere_);
+          lent_ = λ mapped_ only. passes_by commands history quiet (now.lent_ mapped_ only);
+          some = now.some;
+          kept = now.kept;
+        })
+
+  not_shown : (part : Part) (access : Access) → refuses part access ≡ false → is_present part.access ≡ false
+  not_shown part access is = go (is_present part.access) (reads access && not part.is_filled) is
+    where
+      go : (one other : Bool) → (one || other) ≡ false → one ≡ false
+      go false _ _ = refl
+      go true _ never = absurd (grind only never)
+
+  -- After the pass's barriers and accesses, whatever else the submission will come to wait for.
+  pub pass_is_safe : {waited : Signalled} {part : Part} {before now : Table} {waits waits_now : List Wait}
+      {barriers : List Barrier} {history : History} (pass : Pass) (made : List model.stream-Access) (final : List Wait)
+      → place.queue ≡ pass.queue → any_overlap pass.uses ≡ false → Performs at pass made
+      → Tracks at image mapped before part → Uses place before waits pass.uses now waits_now barriers
+      → Extends waits_now final → InBatch waited final part history
+      → (part' : Part) × Tracks at image mapped now part'
+        × InBatch waited final part' (onto (barriers_of place.queue barriers ++ accesses_of made) history)
+  pass_is_safe {waited} {part} {now = now} {waits_now = waits_now} {barriers} {history} pass made final on_it no_overlap performs tracks uses
+      extends state =
+      elim (uses_do tracks no_overlap uses).0 [
+        | inl (nothing, tracks', quiet) ↦ (part, tracks',
+            batch_stays final (barriers_of place.queue barriers ++ accesses_of made) history
+              (quiet_append at (barriers_of place.queue barriers) (accesses_of made) quiet
+                (accesses_quiet at made (performs.nothing_else nothing))) state)
+        | inr touched ↦
+            let usable = usable_now final (not_shown part touched.used.access touched.accepted)
+              (λ other wanted. extends_waited (wait_for other) extends (touched.awaits other wanted)) state in
+            (part_after part (record { place = place; access = touched.used.access; after = touched.after }), touched.tracks,
+             inr (subst (Busy at image mapped place
+                 (part_after part (record { place = place; access = touched.used.access; after = touched.after })))
+               (sym (onto_append (barriers_of place.queue barriers) (accesses_of made) history))
+               (step_is_safe at image mapped place touched.used touched.after (barriers_of place.queue barriers) made
+                 touched.image_is buffer touched.supported touched.widens touched.accepted usable touched.serves
+                 (follows_of at place.queue touched.used pass.uses made touched.in_pass touched.covered
+                   (subst (λ q. EachFollows at q pass.uses made) (sym on_it) performs.each)))))
+      ]

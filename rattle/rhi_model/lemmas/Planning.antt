@@ -2,15 +2,15 @@
 
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], bit_and, bit_or, cond, eqb, false, inl, inr, leb, not, refl, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌≤◌, ◌⊎◌
-from Rattle.rhi_model.crate.proofs.Masks use
+from Rattle.rhi_model.specs.Lemmas.Masks use
     both, contains_has, contains_if, contains_trans, either, has_and, has_none, has_or, in_added, meets_has, meets_if,
     not_zero, now_on, same_queue_is, same_queue_refl, some_bit, still_on
-from Rattle.rhi_model.crate.proofs.Memory use memory_keeps_event, same_place
-from Rattle.rhi_model.crate.proofs.Soundness use Among, accepted_is_hazard_free
-from Rattle.rhi_model.crate.proofs.Tracking use signalled_pushed
+from Rattle.rhi_model.specs.Lemmas.Memory use memory_keeps_event, same_place
+from Rattle.rhi_model.specs.Lemmas.Soundness use Among, accepted_is_hazard_free
+from Rattle.rhi_model.specs.Lemmas.Tracking use signalled_pushed
 from Rattle.rhi_model.specs.Ordering use Event, Has, HazardFree, History, Makes, accesses, runs_all, then_runs, transitions
 from Rattle.rhi_model.specs.Planning use
-    AllBelow, IsPartOf, OnlyReads, Phase, Safe, Use, barrier_between, handed, keeps_contents, opened, ready, unused
+    AllBelow, IsPartOf, OnlyReads, Phase, Safe, Use, barrier_between, handed, keeps_contents, opened, ready
 from Rattle.rhi_model.specs.State use
     ALL_ACCESS, ALL_STAGES, HOST_STAGE, READ_ACCESS, WRITE_ACCESS, all_chain, all_reach, allows, available_after,
     before_signal, chains_to, contains, covers, event_after, events_after, following, host_access, in_first_scope, is_by,

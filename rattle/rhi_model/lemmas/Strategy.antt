@@ -2,15 +2,15 @@
 
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], bit_and, cond, eqb, false, inl, inr, leb, not, refl, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌≤◌, ◌⊎◌
-from Rattle.rhi_model.crate.proofs.Masks use
+from Rattle.rhi_model.specs.Lemmas.Masks use
     both, contains_has, contains_if, contains_trans, either, has_and, has_none, meets_has, meets_if, not_zero, now_on,
     same_queue_is, same_queue_refl, some_bit
-from Rattle.rhi_model.crate.proofs.Memory use memory_keeps_event, same_place
-from Rattle.rhi_model.crate.proofs.Planning use
+from Rattle.rhi_model.specs.Lemmas.Memory use memory_keeps_event, same_place
+from Rattle.rhi_model.specs.Lemmas.Planning use
     available_grows, reached_grows, same_access, showing_keeps, showing_shows, signalled_last, signalled_later,
     signalled_more, signals_grow, visible_grows, visible_part
-from Rattle.rhi_model.crate.proofs.Soundness use Among
-from Rattle.rhi_model.crate.proofs.Tracking use signalled_pushed
+from Rattle.rhi_model.specs.Lemmas.Soundness use Among
+from Rattle.rhi_model.specs.Lemmas.Tracking use signalled_pushed
 from Rattle.rhi_model.specs.Ordering use Has, History
 from Rattle.rhi_model.specs.Planning use AllBelow, IsPartOf, OnlyReads, Use, barrier_between
 from Rattle.rhi_model.specs.State use
@@ -174,7 +174,7 @@ makes_available it queue use_ = it.available
 pub record ReadyWrite (queue : Queue) (use_ : Use) (it : Write) : Type 0 where
   pub leads_on : leads it.event queue use_.stages ≡ true
   pub available : makes_available it queue use_ ≡ true
-  pub visible : OnlyReads use_ → visible_to it.visible queue use_.stages use_.access ≡ true
+  pub visible : OnlyReads use_ → use_.access ≢ 0 → visible_to it.visible queue use_.stages use_.access ≡ true
 
 abbrev pub ReadyRead : Queue → Use → Record → Type 0
 ReadyRead queue use_ it = leads it queue use_.stages ≡ true
@@ -199,7 +199,7 @@ ready_grows queue use_ command at it is = record {
         orb_right (memory_after it command at).available
           (ap (λ b. b && contains (bit_and use_.access WRITE_ACCESS) (memory_after it command at).access) first' ∙ access')
   ];
-  visible = λ only. visible_grows it command at queue use_.stages use_.access (is.visible only);
+  visible = λ only some. visible_grows it command at queue use_.stages use_.access (is.visible only some);
 }
   where
     orb_right : (a : Bool) {b : Bool} → b ≡ true → (a || b) ≡ true
@@ -231,7 +231,7 @@ open_is_ready queue use_ it some is = record {
   available = ap (λ b. b || ((same_queue it.event.queue queue
       && (not (eqb it.event.stages 0) && contains use_.stages it.event.stages))
     && contains (bit_and use_.access WRITE_ACCESS) it.access)) is.available;
-  visible = λ _. is.visible;
+  visible = λ _ _. is.visible;
 }
 
 -- ---- Signals

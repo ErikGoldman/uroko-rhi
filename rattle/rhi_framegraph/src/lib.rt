@@ -2,16 +2,22 @@
 
 //! Orders a frame's passes on the queues, and plans the barriers and waits between them.
 
-mod execute;
 mod frames;
 mod gpu;
+mod part;
 mod planner;
+mod precache;
+mod recording;
 mod surface;
+mod tracked;
 mod uploads;
 
-pub use execute::{execute, Recorder};
 pub use frames::{FrameError, Frames};
-pub use gpu::{Gpu, Object};
+pub use gpu::{Alive, Gpu, Object};
+pub use part::Place;
 pub use planner::{Batch, Pass, Plan, PlanError, PlannedPass, Planner, Signalled, timeline_of};
+pub use precache::UsedPipelines;
+pub use recording::{Group, Outline, Recorded, Recorder};
 pub use surface::Surface;
+pub use tracked::{HostAccess, HostError};
 pub use uploads::{UploadDone, UploadError, UploadTicket};

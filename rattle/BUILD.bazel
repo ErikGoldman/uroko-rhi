@@ -1,0 +1,36 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# All of the tests that take a GPU, or a driver that stands for one.
+test_suite(
+    name = "vulkan_tests",
+    tests = [
+        "//differential:differential_test",
+        "//features:features_vulkan_test",
+        "//gpu_driven:gpu_driven_vulkan_test",
+        "//presenting:presenting_headless_test",
+        "//vk_shim:vk_shim_test",
+    ],
+)
+
+# The crates that another graphics API would leave as they are.
+PORTABLE = [
+    "//rhi",
+    "//rhi_framegraph",
+    "//rhi_model",
+    "//rhi_null",
+    "//rhi_semantics",
+]
+
+genquery(
+    name = "portable_deps",
+    expression = " union ".join(["deps(%s)" % crate for crate in PORTABLE]),
+    scope = PORTABLE,
+)
+
+sh_test(
+    name = "portable_test",
+    size = "small",
+    srcs = ["//bazel:portable_test.sh"],
+    args = ["$(rootpath :portable_deps)"],
+    data = [":portable_deps"],
+)

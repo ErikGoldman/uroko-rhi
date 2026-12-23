@@ -1,15 +1,16 @@
 use std::sync::Arc;
 use std::vec::Vec;
 
-use rhi::backend::{Device, DeviceError, GraphicsPipelineDesc, QueueKind};
+use rhi::backend::{Device, DeviceError, QueueKind};
 use rhi::command::{
-    Access, Attachment, CommandList, IndexFormat, LoadOp, RenderingDesc, Stages, StoreOp, TextureView, Use,
+    Access, Attachment, CommandList, IndexFormat, LoadOp, RenderingDesc, Stages, StoreOp, TextureRegion, TextureView, Use,
 };
+use rhi::pipeline::{ColorTarget, GraphicsPipelineDesc};
 use rhi::resource::{
     Buffer, BufferDesc, BufferRange, ComputePipeline, Format, GraphicsPipeline, Handle, ResourceRange, Texture,
     TextureDesc, TextureRange,
 };
-use rhi_framegraph::{FrameError, Frames, Gpu, Pass, Recorder, UploadError};
+use rhi_framegraph::{FrameError, Frames, Gpu, HostError, Pass, Recorder, UploadError};
 
 /// The picture has one pixel for each.
 pub const COLUMNS: u32 = 16;
@@ -29,6 +30,7 @@ pub enum SceneError {
     Device(DeviceError),
     Upload(UploadError),
     Frame(FrameError),
+    Host(HostError),
 }
 
 /// Everything that the scene uses.
@@ -48,7 +50,7 @@ pub fn render<D: Device + Drop>(gpu: &Arc<Gpu<D>>, shaders: &Shaders) -> Result<
     let resources = create_resources(gpu, shaders).map_err(SceneError::Device)?;
     let mut frames = Frames::new(gpu.clone(), 2, 256).map_err(SceneError::Device)?;
     frames.upload_buffer(&[0, 0, 1, 0, 2, 0, 2, 0, 1, 0, 3, 0], resources.indices, 0).map_err(SceneError::Upload)?;
-    let mut scene = Scene { resources, constants: constants(gpu.device(), resources) };
+    let mut scene = Scene { resources, constants: constants(gpu, resources) };
     // A second frame shows that the first leaves everything as the planner thinks.
     for _frame in 0..2 {
         frames.run(&passes(resources), &mut scene).map_err(SceneError::Frame)?;
@@ -58,7 +60,7 @@ pub fn render<D: Device + Drop>(gpu: &Arc<Gpu<D>>, shaders: &Shaders) -> Result<
 
     let mut pixels = Vec::new();
     pixels.resize(PIXEL_BYTES as usize, 0u8);
-    gpu.device().read_buffer(resources.pixels.key.index, 0, &mut pixels).map_err(SceneError::Device)?;
+    frames.read_buffer(resources.pixels, 0, &mut pixels).map_err(SceneError::Host)?;
     Ok(pixels)
 }
 
@@ -69,37 +71,36 @@ fn create_resources<D: Device + Drop>(gpu: &Gpu<D>, shaders: &Shaders) -> Result
     let cull = gpu.declare_compute_pipeline()?;
     gpu.compile_compute(cull, &shaders.cull)?;
     let shade = gpu.declare_graphics_pipeline()?;
-    let desc =
-        GraphicsPipelineDesc { vertex: &shaders.place, fragment: &shaders.shade, colors: &[format], depth: None };
-    gpu.compile_graphics(shade, &desc)?;
+    let colors = [ColorTarget { format, blend: None }];
+    gpu.compile_graphics(shade, &GraphicsPipelineDesc::new(&shaders.place, &shaders.shade, &colors))?;
     Ok(Resources {
         draws: gpu.create_buffer(&gpu_only(COLUMNS as u64 * DRAW_ARGS_BYTES))?,
         count: gpu.create_buffer(&gpu_only(4))?,
         indices: gpu.create_buffer(&gpu_only(12))?,
         pixels: gpu.create_buffer(&shared(PIXEL_BYTES))?,
-        target: gpu.create_texture(&TextureDesc {
-            width: COLUMNS,
-            height: 1,
-            mips: 1,
-            layers: 1,
-            format,
-            storage: false,
-        })?,
+        target: gpu.create_texture(&TextureDesc::flat(COLUMNS, 1, format))?,
         cull,
         shade,
     })
 }
 
 /// `Constants` of scene.slang.
-fn constants<D: Device>(device: &D, resources: Resources) -> Vec<u8>
+fn constants<D: Device + Drop>(gpu: &Gpu<D>, resources: Resources) -> Vec<u8>
     ensures { length result ≤ 128 }
 {
     let mut bytes = Vec::new();
-    bytes.extend_from_slice(&device.buffer_address(resources.draws.key.index).to_le_bytes());
-    bytes.extend_from_slice(&device.buffer_address(resources.count.key.index).to_le_bytes());
+    bytes.extend_from_slice(&address_of(gpu, resources.draws).to_le_bytes());
+    bytes.extend_from_slice(&address_of(gpu, resources.count).to_le_bytes());
     bytes.extend_from_slice(&MASK.to_le_bytes());
     bytes.extend_from_slice(&COLUMNS.to_le_bytes());
     bytes
+}
+
+fn address_of<D: Device + Drop>(gpu: &Gpu<D>, buffer: Handle<Buffer>) -> u64 {
+    match gpu.buffer_address(buffer) {
+        Some(address) => address,
+        None => panic!("the scene's buffers last as long as it does"),
+    }
 }
 
 const CULL: usize = 0;
@@ -158,7 +159,7 @@ impl<L: CommandList> Recorder<L> for Scene {
             DRAW => {
                 let mut colors = Vec::new();
                 let clear = [0.0, 0.0, 1.0, 1.0];
-                colors.push(Attachment { view, load: LoadOp::Clear, store: StoreOp::Store, clear });
+                colors.push(Attachment { view, load: LoadOp::Clear, store: StoreOp::Store, clear, resolve: None });
                 let desc = RenderingDesc { width: COLUMNS, height: 1, colors, depth: None, depth_read_only: false };
                 list.begin_rendering(&desc);
                 list.set_graphics_pipeline(resources.shade);
@@ -168,7 +169,10 @@ impl<L: CommandList> Recorder<L> for Scene {
                 list.draw_indexed_indirect_count(args, whole(resources.count, 4), COLUMNS);
                 list.end_rendering();
             }
-            READ_BACK => list.copy_texture_to_buffer(view, whole(resources.pixels, PIXEL_BYTES)),
+            READ_BACK => {
+                let whole_target = TextureRegion { view, origin: [0, 0, 0], size: [COLUMNS, 1, 1] };
+                list.copy_texture_to_buffer(&whole_target, whole(resources.pixels, PIXEL_BYTES));
+            }
             _ => {}
         }
     }

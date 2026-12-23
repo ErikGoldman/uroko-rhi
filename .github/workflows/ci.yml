@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RATTLE_COMMIT: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+  RATTLE_ARCHIVE_URL: https://github.com/CS21B043/rattle-bench/releases/download/rattle-3237c1496/rattle-3237c1496-x86_64-linux.tar.zst
+  RATTLE_ARCHIVE_SHA256: 05c736b843a8db2713e532f3c047bb35ba4d3f7d05e24341dc5c36dc4b74af8d
+  RATTLE_BINARY_SHA256: f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
+
+jobs:
+  rattle:
+    name: Prove and test the crates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Check out Rattle and install its compiler
+        run: |
+          set -euo pipefail
+          toolchain="$HOME/rattle-toolchain"
+          git clone -q --filter=blob:none https://github.com/anthropics/rattle.git "$toolchain/src"
+          git -C "$toolchain/src" checkout -q "$RATTLE_COMMIT"
+          mkdir -p "$toolchain/download" "$toolchain/unpacked"
+          curl -fsSL -o "$toolchain/download/rattle.tar.zst" "$RATTLE_ARCHIVE_URL"
+          echo "$RATTLE_ARCHIVE_SHA256  $toolchain/download/rattle.tar.zst" | sha256sum -c
+          if tar --zstd -tf "$toolchain/download/rattle.tar.zst" | grep -qE '^/|(^|/)\.\.(/|$)'; then
+            echo "the archive has unsafe paths" && exit 1
+          fi
+          tar --zstd -xf "$toolchain/download/rattle.tar.zst" -C "$toolchain/unpacked"
+          binary="$(find "$toolchain/unpacked" -type f -name rattle)"
+          echo "$RATTLE_BINARY_SHA256  $binary" | sha256sum -c
+          install -D "$binary" "$toolchain/src/rattle/build/rattle"
+          {
+            echo "common --override_module=rattle=$toolchain/src/rattle"
+            echo "build --sandbox_add_mount_pair=$toolchain"
+          } > rattle/user.bazelrc
+
+      # Mesa's driver for the CPU, since the runner has no GPU.
+      - name: Install a Vulkan driver
+        run: sudo apt-get update && sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
+
+      # Proving Rattle's standard library is most of a first build, and its results only change with the compiler.
+      - name: Restore Bazel's disk cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/bazel-disk
+          key: bazel-disk-${{ env.RATTLE_COMMIT }}-${{ hashFiles('rattle/**/BUILD.bazel', 'rattle/MODULE.bazel') }}
+          restore-keys: |
+            bazel-disk-${{ env.RATTLE_COMMIT }}-
+
+      - name: Prove and test
+        working-directory: rattle
+        run: bazel test --disk_cache="$HOME/.cache/bazel-disk" //... //:vulkan_tests

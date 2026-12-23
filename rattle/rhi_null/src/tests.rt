@@ -1,6 +1,6 @@
 use std::vec::Vec;
 
-use rhi::backend::{Backend, Device, QueueKind, Signal, Submission, Wait, WaitScope};
+use rhi::backend::{Backend, Device, QueueKind, Signal, Submission, Wait, WaitScope, OpenOptions};
 use rhi::command::{Access, Barrier, CommandList, Stages, Use};
 use rhi::resource::{Buffer, BufferDesc, BufferRange, Handle, ResourceRange};
 use rhi::slots::Key;
@@ -19,7 +19,7 @@ fn bytes(slot: u32) -> BufferRange {
 }
 
 fn device_with_buffers(count: u32) -> NullDevice {
-    let Ok(device) = Null::open() else { panic!("the null device always opens") };
+    let Ok(device) = Null::open(&OpenOptions::DEFAULT) else { panic!("the null device always opens") };
     for slot in 0..count {
         let _ = device.create_buffer(slot, &BufferDesc { size: 64, host_visible: true });
     }
@@ -57,6 +57,7 @@ fn a_barrier_between_a_copy_and_a_shader_is_checked() {
         resource: ResourceRange::Buffer(buffer(1)),
         before: Access::CopyDst,
         after: Access::ShaderRead(Stages::COMPUTE),
+        is_waited_for: false,
     };
     assert!(copy_then_read(&[barrier]).violations().is_empty());
 

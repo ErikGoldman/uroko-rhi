@@ -1,0 +1,568 @@
+-- Q1: whatever is planned, each wait has a signal before it that satisfies it, and each timeline's values increase.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, not, refl, true, ℕ, ⊤, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from Rattle.rhi.types use
+    AsyncCompute, Everything, Graphics, Transfer, backend-QueueKind as QueueKind, backend-Wait as Wait,
+    command-Barrier as Barrier
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, same_or_not
+from Rattle.rhi_framegraph.specs.Lemmas.Frames use
+    Counted, Unsignalled, accesses_unsignalled, all_below_more, below_after, barriers_unsignalled, batches_append, ends_with, grows, none_at_end,
+    passes_append, same_end, same_timeline, so_far, unsignalled_append, value_with, waits_unsignalled
+from Rattle.rhi_framegraph.specs.Lemmas.Meanings use same_queue_is
+from Rattle.rhi_framegraph.specs.Lemmas.Passes use same_queue_refl
+from Rattle.rhi_framegraph.specs.Lemmas.Quiet use onto_append
+from Rattle.rhi_framegraph.specs.Lemmas.Windows use in_window, part_after_at, part_at, part_in
+from Rattle.rhi_framegraph.specs.Parts use
+    awaited, awaited_at, new_part, part_after, same_queue, timeline_of, value_on
+from Rattle.rhi_framegraph.specs.Planning use
+    HostStep, IsNew, Joins, Planned, Table, UseStep, Uses, another, joins, new_buffer, new_texture, none, nothing, padding,
+    place_of, starts, tracking, with_value
+from Rattle.rhi_framegraph.specs.Resources use
+    layer_waits, layers_after, new_parts, new_row, row_after, row_waits, wait_for, waits_with, within, is_waited_for
+from Rattle.rhi_framegraph.specs.Runs use Runs
+use Rattle.rhi_framegraph.specs.Runs as runs
+from Rattle.rhi_framegraph.specs.Streams use
+    Made, accesses_of, barriers_of, batch_of, batches_of, onto, passes_of, waits_of
+from Rattle.rhi_framegraph.types use
+    part-Part as Part, part-Place as Place, part-Step as Step, planner-Batch as Batch, planner-Pass as Pass,
+    planner-PlannedPass as PlannedPass, planner-Planner as Planner, planner-Signalled as Signalled,
+    tracked-Tracked as Tracked, tracked-Window as Window
+from Rattle.rhi_model.specs.Ordering use History
+from Rattle.rhi_model.specs.Planning use AllBelow
+from Rattle.rhi_model.specs.Timelines use AllLess, Reaches, Timely
+use Rattle.rhi_model.types as model
+from Rattle.rhi_semantics.specs use queue, range
+from native.List use get_elem?, set
+from std.List use append-nil
+from std.Path use Path, ap, subst, sym, ◌∙◌
+
+-- ---- Commands that signal nothing
+
+reaches_after : (timeline value : ℕ) (commands : List model.stream-Command) (history : History) → Unsignalled commands
+    → Reaches timeline value history → Reaches timeline value (onto commands history)
+reaches_after _ _ [] _ _ reaches = reaches
+reaches_after _ _ (model.Signal _ _ _ ∷ _) _ never _ = elim never [ ]
+reaches_after t v (model.Access it ∷ rest) history more reaches = reaches_after t v rest (model.Access it ∷ history) more reaches
+reaches_after t v (model.Barrier it ∷ rest) history more reaches = reaches_after t v rest (model.Barrier it ∷ history) more reaches
+reaches_after t v (model.Submit it ∷ rest) history more reaches = reaches_after t v rest (model.Submit it ∷ history) more reaches
+reaches_after t v (model.Wait a b c d ∷ rest) history more reaches = reaches_after t v rest (model.Wait a b c d ∷ history) more reaches
+reaches_after t v (model.HostWait a b ∷ rest) history more reaches = reaches_after t v rest (model.HostWait a b ∷ history) more reaches
+
+less_if_below : (timeline value more : ℕ) (history : History) → value < more → AllBelow timeline value history
+    → AllLess timeline more history
+less_if_below _ _ _ [] _ _ = tt
+less_if_below t v m (model.Signal _ _ _ ∷ rest) within (here, below) =
+    ((λ same. let it = here same in omega only (it, within)), less_if_below t v m rest within below)
+less_if_below t v m (model.Access _ ∷ rest) within below = less_if_below t v m rest within below
+less_if_below t v m (model.Barrier _ ∷ rest) within below = less_if_below t v m rest within below
+less_if_below t v m (model.Submit _ ∷ rest) within below = less_if_below t v m rest within below
+less_if_below t v m (model.Wait _ _ _ _ ∷ rest) within below = less_if_below t v m rest within below
+less_if_below t v m (model.HostWait _ _ ∷ rest) within below = less_if_below t v m rest within below
+
+-- Neither barriers nor accesses touch a timeline.
+abbrev NoTimeline : List model.stream-Command → Type 0
+NoTimeline [] = ⊤
+NoTimeline (model.Access _ ∷ rest) = NoTimeline rest
+NoTimeline (model.Barrier _ ∷ rest) = NoTimeline rest
+NoTimeline (_ ∷ _) = ⊥
+
+timely_after : (commands : List model.stream-Command) (history : History) → NoTimeline commands → Timely history
+    → Timely (onto commands history)
+timely_after [] _ _ timely = timely
+timely_after (model.Access it ∷ rest) history more timely = timely_after rest (model.Access it ∷ history) more timely
+timely_after (model.Barrier it ∷ rest) history more timely = timely_after rest (model.Barrier it ∷ history) more timely
+timely_after (model.Submit _ ∷ _) _ never _ = elim never [ ]
+timely_after (model.Signal _ _ _ ∷ _) _ never _ = elim never [ ]
+timely_after (model.Wait _ _ _ _ ∷ _) _ never _ = elim never [ ]
+timely_after (model.HostWait _ _ ∷ _) _ never _ = elim never [ ]
+
+pass_has_none : (on : QueueKind) (barriers : List Barrier) (made : List model.stream-Access)
+    (more : List model.stream-Command) → NoTimeline more → NoTimeline ((barriers_of on barriers ++ accesses_of made) ++ more)
+pass_has_none _ [] [] _ more = more
+pass_has_none on [] (_ ∷ rest) commands more = pass_has_none on [] rest commands more
+pass_has_none on (_ ∷ rest) made commands more = pass_has_none on rest made commands more
+
+passes_have_none : (on : QueueKind) (made : Made) (passes : List PlannedPass) → NoTimeline (passes_of on made passes)
+passes_have_none _ _ [] = tt
+passes_have_none on made (first ∷ rest) =
+    pass_has_none on first.barriers (made first.pass) (passes_of on made rest) (passes_have_none on made rest)
+
+unsignalled_if_none : (commands : List model.stream-Command) → NoTimeline commands → Unsignalled commands
+unsignalled_if_none [] _ = tt
+unsignalled_if_none (model.Access _ ∷ rest) more = unsignalled_if_none rest more
+unsignalled_if_none (model.Barrier _ ∷ rest) more = unsignalled_if_none rest more
+unsignalled_if_none (model.Submit _ ∷ _) never = elim never [ ]
+unsignalled_if_none (model.Signal _ _ _ ∷ _) never = elim never [ ]
+unsignalled_if_none (model.Wait _ _ _ _ ∷ _) never = elim never [ ]
+unsignalled_if_none (model.HostWait _ _ ∷ _) never = elim never [ ]
+
+-- ---- What the planner's places say
+
+-- No part was used by a submission that isn't planned.
+abbrev pub Placed : Table → Signalled → Type 0
+Placed table signalled = (id : ℕ) (tracked : Tracked) (layer mip : ℕ) (part : Part) (place : Place)
+    → get_elem? table id ≡ Some (Some tracked) → part_at tracked.layers layer mip ≡ Some part → part.place ≡ Some place
+    → place.value ≤ value_on signalled place.queue
+
+row_after_none : (is_used : Bool) (window : Window) (step : Step) (i : ℕ) (row : List Part) (j : ℕ)
+    → get_elem? row j ≡ None → get_elem? (row_after is_used window step i row) j ≡ None
+row_after_none _ _ _ _ [] _ _ = refl
+row_after_none _ _ _ _ (_ ∷ _) zero never = absurd (grind only never)
+row_after_none is_used window step i (_ ∷ rest) (suc j) is = row_after_none is_used window step (i + 1) rest j is
+
+layers_after_none : (window : Window) (step : Step) (i : ℕ) (layers : List (List Part)) (layer mip : ℕ)
+    → part_at layers layer mip ≡ None → part_at (layers_after window step i layers) layer mip ≡ None
+layers_after_none _ _ _ [] _ _ _ = refl
+layers_after_none window step i (row ∷ _) zero mip is =
+    row_after_none (within window.first_layer window.end_layer i) window step 0 row mip is
+layers_after_none window step i (_ ∷ rest) (suc layer) mip is = layers_after_none window step (i + 1) rest layer mip is
+
+-- A part after a use was the same before it, or was used.
+part_before : (window : Window) (step : Step) (layers : List (List Part)) (layer mip : ℕ) {after : Part}
+    → part_at (layers_after window step 0 layers) layer mip ≡ Some after
+    → (part : Part) × (part_at layers layer mip ≡ Some part) × ((after ≡ part) ⊎ (after ≡ part_after part step))
+part_before window step layers layer mip {after} is = go (part_at layers layer mip) refl
+  where
+    go : (found : Option Part) → part_at layers layer mip ≡ found
+        → (part : Part) × (part_at layers layer mip ≡ Some part) × ((after ≡ part) ⊎ (after ≡ part_after part step))
+    go None nothing_ = absurd (grind only (layers_after_none window step 0 layers layer mip nothing_, is))
+    go (Some part) found =
+      let now : Some after ≡ Some (cond (in_window window layer mip) (part_after part step) part) =
+        sym is ∙ part_after_at window step layers layer mip found in
+      (part, found, by_bool (in_window window layer mip) now)
+      where
+        by_bool : (b : Bool) → Some after ≡ Some (cond b (part_after part step) part)
+            → (after ≡ part) ⊎ (after ≡ part_after part step)
+        by_bool false same = inl (grind only same)
+        by_bool true same = inr (grind only same)
+
+placed_after_use : {before after : Table} {waits waits' : List Wait} {barriers : List Barrier} {signalled : Signalled}
+    (step : Step) (resource : _) → step.place.value ≤ value_on signalled step.place.queue
+    → UseStep step resource before waits after waits' barriers → Placed before signalled → Placed after signalled
+placed_after_use {before} {after} {signalled = signalled} step resource within_ used_ placed id tracked layer mip part place found is_part place_is =
+    elim (same_or_not id (range resource).resource) [
+      | inr other ↦ placed id tracked layer mip part place
+          (sym (at_set_other before (range resource).resource id (Some used_.next) other)
+            ∙ ap (λ t. get_elem? t id) (sym used_.after_is) ∙ found) is_part place_is
+      | inl same ↦
+          let now : Some (Some used_.next) ≡ Some (Some tracked) =
+            sym (at_set_same before (range resource).resource (Some used_.next)
+                (at_bound before (range resource).resource used_.found))
+              ∙ ap (get_elem? (set before (range resource).resource (Some used_.next))) (sym same)
+              ∙ ap (λ t. get_elem? t id) (sym used_.after_is) ∙ found in
+          let it : tracked ≡ used_.next = grind only now in
+          let (old, was, how) = part_before used_.use_.window step used_.tracked.layers layer mip
+            (ap (λ t. part_at t.layers layer mip) (sym used_.use_.after_is) ∙ ap (λ t. part_at t.layers layer mip) (sym it)
+              ∙ is_part) in
+          elim how [
+            | inl kept ↦ placed (range resource).resource used_.tracked layer mip old place used_.found was
+                (ap (λ p. p.place) (sym kept) ∙ place_is)
+            | inr used_now ↦
+                let same_place : step.place ≡ place =
+                  grind only (ap (λ p. p.place) used_now, place_is) in
+                subst (λ p. p.value ≤ value_on signalled p.queue) same_place within_
+          ]
+    ]
+
+-- ---- Waits
+
+-- The wait is for a value that another queue was given.
+abbrev WaitOk : QueueKind → Signalled → Wait → Type 0
+WaitOk on signalled wait =
+    (by : QueueKind) × (by ≢ on) × (wait.timeline ≡ timeline_of by) × (wait.value ≤ value_on signalled by)
+
+abbrev AllOk : QueueKind → Signalled → List Wait → Type 0
+AllOk _ _ [] = ⊤
+AllOk on signalled (wait ∷ rest) = WaitOk on signalled wait × AllOk on signalled rest
+
+ok_pushed : (on : QueueKind) (signalled : Signalled) (waits : List Wait) (last : Wait) → AllOk on signalled waits
+    → WaitOk on signalled last → AllOk on signalled (waits ++ [ last ])
+ok_pushed _ _ [] _ _ ok = (ok, tt)
+ok_pushed on signalled (_ ∷ rest) last (first, later) ok = (first, ok_pushed on signalled rest last later ok)
+
+elsewhere : (on : QueueKind) (found : Option Place) (place : Place) → awaited_at found on ≡ Some place
+    → (found ≡ Some place) × (place.queue ≢ on)
+elsewhere _ None _ never = absurd (grind only never)
+elsewhere on (Some other) place is = go (same_queue other.queue on) refl is
+  where
+    go : (b : Bool) → same_queue other.queue on ≡ b → Path (Option Place) (cond b None (Some other)) (Some place)
+        → (Some other ≡ Some place) × (place.queue ≢ on)
+    go true _ never = absurd (grind only never)
+    go false off same =
+      let it : other ≡ place = grind only same in
+      (same, λ on_it. absurd (grind only (off, ap (λ p. same_queue p.queue on) it, ap (λ q. same_queue q on) on_it,
+        same_queue_refl on)))
+
+ok_with : (on : QueueKind) (signalled : Signalled) (part : Part) (waits : List Wait)
+    → ((place : Place) → part.place ≡ Some place → place.value ≤ value_on signalled place.queue)
+    → AllOk on signalled waits → AllOk on signalled (waits_with (awaited part on) waits)
+ok_with on signalled part waits placed ok = go (awaited part on) refl
+  where
+    go : (wanted : Option Place) → awaited part on ≡ wanted → AllOk on signalled (waits_with wanted waits)
+    go None _ = ok
+    go (Some place) is = by_bool (is_waited_for waits (wait_for place))
+      where
+        by_bool : (b : Bool) → AllOk on signalled (cond b waits (waits ++ [ wait_for place ]))
+        by_bool true = ok
+        by_bool false =
+          let (there, other) = elsewhere on part.place place is in
+          ok_pushed on signalled waits (wait_for place) ok (place.queue, other, refl, placed place there)
+
+row_ok : (window : Window) (on : QueueKind) (signalled : Signalled) (i : ℕ) (row : List Part) (waits : List Wait)
+    → ((j : ℕ) (part : Part) (place : Place) → get_elem? row j ≡ Some part → part.place ≡ Some place
+      → place.value ≤ value_on signalled place.queue)
+    → AllOk on signalled waits → AllOk on signalled (row_waits window on i row waits)
+row_ok _ _ _ _ [] _ _ ok = ok
+row_ok window on signalled i (part ∷ rest) waits placed ok =
+    row_ok window on signalled (i + 1) rest _ (λ j. placed (suc j)) (go (within window.first_mip window.end_mip i))
+  where
+    go : (b : Bool) → AllOk on signalled (cond b (waits_with (awaited part on) waits) waits)
+    go false = ok
+    go true = ok_with on signalled part waits (λ place. placed 0 part place refl) ok
+
+layers_ok : (window : Window) (on : QueueKind) (signalled : Signalled) (i : ℕ) (layers : List (List Part))
+    (waits : List Wait)
+    → ((layer mip : ℕ) (part : Part) (place : Place) → part_at layers layer mip ≡ Some part → part.place ≡ Some place
+      → place.value ≤ value_on signalled place.queue)
+    → AllOk on signalled waits → AllOk on signalled (layer_waits window on i layers waits)
+layers_ok _ _ _ _ [] _ _ ok = ok
+layers_ok window on signalled i (row ∷ rest) waits placed ok =
+    layers_ok window on signalled (i + 1) rest _ (λ layer. placed (suc layer))
+      (go (within window.first_layer window.end_layer i))
+  where
+    go : (b : Bool) → AllOk on signalled (cond b (row_waits window on 0 row waits) waits)
+    go false = ok
+    go true = row_ok window on signalled 0 row waits (placed 0) ok
+
+uses_ok : {place : Place} {before : Table} {waits : List Wait} {signalled : Signalled} {done : List _} {now : Table}
+    {waits_now : List Wait} {barriers : List Barrier} → place.value ≤ value_on signalled place.queue
+    → Placed before signalled → AllOk place.queue signalled waits → Uses place before waits done now waits_now barriers
+    → Placed now signalled × AllOk place.queue signalled waits_now
+uses_ok _ placed ok none = (placed, ok)
+uses_ok {place} {signalled = signalled} within_ placed ok
+    (another {now = middle} {waits_now = first_waits} used step at_place _ _ uses used_) =
+    let (placed', ok') = uses_ok within_ placed ok uses in
+    (placed_after_use step used.resource
+       (subst (λ p. p.value ≤ value_on signalled p.queue) (sym at_place) within_) used_ placed',
+     subst (AllOk place.queue signalled) (sym used_.use_.waits_are)
+       (subst (λ p. AllOk place.queue signalled (layer_waits used_.use_.window p.queue 0 used_.tracked.layers first_waits))
+         (sym at_place)
+         (layers_ok used_.use_.window place.queue signalled 0 used_.tracked.layers first_waits
+           (λ layer mip part other. placed' (range used.resource).resource used_.tracked layer mip part other used_.found) ok')))
+
+-- ---- Submissions
+
+pub record Settled (signalled : Signalled) (history : History) : Type 0 where
+  pub timely : Timely history
+  pub reached : (on : QueueKind) → Reaches (timeline_of on) (value_on signalled on) history
+  pub counted : Counted signalled history
+
+reaches_less : (timeline value less : ℕ) (history : History) → less ≤ value → Reaches timeline value history
+    → Reaches timeline less history
+reaches_less _ _ _ [] within_ is = omega only (within_, is)
+reaches_less t v l (model.Signal _ _ _ ∷ rest) within_ (inl (same, below)) = inl (same, omega only (below, within_))
+reaches_less t v l (model.Signal _ _ _ ∷ rest) within_ (inr later) = inr (reaches_less t v l rest within_ later)
+reaches_less t v l (model.Access _ ∷ rest) within_ is = reaches_less t v l rest within_ is
+reaches_less t v l (model.Barrier _ ∷ rest) within_ is = reaches_less t v l rest within_ is
+reaches_less t v l (model.Submit _ ∷ rest) within_ is = reaches_less t v l rest within_ is
+reaches_less t v l (model.Wait _ _ _ _ ∷ rest) within_ is = reaches_less t v l rest within_ is
+reaches_less t v l (model.HostWait _ _ ∷ rest) within_ is = reaches_less t v l rest within_ is
+
+waits_timely : (on : QueueKind) (signalled : Signalled) (waits : List Wait) (history : History) → AllOk on signalled waits
+    → ((by : QueueKind) → by ≢ on → Reaches (timeline_of by) (value_on signalled by) history) → Timely history
+    → Timely (onto (waits_of on waits) history)
+waits_timely _ _ [] _ _ _ timely = timely
+waits_timely on signalled (wait ∷ rest) history ((by, other, timeline_, within_), later) reached timely =
+    waits_timely on signalled rest _ later reached
+      (subst (λ t. Reaches t wait.value history) (sym timeline_)
+        (reaches_less (timeline_of by) (value_on signalled by) wait.value history within_ (reached by other)), timely)
+
+value_kept : (signalled : Signalled) (by : QueueKind) (value : ℕ) (on : QueueKind) → on ≢ by
+    → value_on (with_value signalled by value) on ≡ value_on signalled on
+value_kept _ Graphics _ Graphics other = absurd (other refl)
+value_kept _ AsyncCompute _ AsyncCompute other = absurd (other refl)
+value_kept _ Transfer _ Transfer other = absurd (other refl)
+value_kept _ Graphics _ AsyncCompute _ = refl
+value_kept _ Graphics _ Transfer _ = refl
+value_kept _ AsyncCompute _ Graphics _ = refl
+value_kept _ AsyncCompute _ Transfer _ = refl
+value_kept _ Transfer _ Graphics _ = refl
+value_kept _ Transfer _ AsyncCompute _ = refl
+
+batch_below : (made : Made) (last : Batch) (timeline value : ℕ) (history : History) → AllBelow timeline value history
+    → AllBelow timeline value (so_far made last last.waits history)
+batch_below made last timeline value history below =
+    below_after timeline value (passes_of last.queue made last.passes)
+      (onto (waits_of last.queue last.waits) (model.Submit (queue last.queue) ∷ history))
+      (unsignalled_if_none (passes_of last.queue made last.passes) (passes_have_none last.queue made last.passes))
+      (below_after timeline value (waits_of last.queue last.waits) (model.Submit (queue last.queue) ∷ history)
+        (waits_unsignalled last.queue last.waits) below)
+
+batch_reaches : (made : Made) (last : Batch) (timeline value : ℕ) (history : History) → Reaches timeline value history
+    → Reaches timeline value (so_far made last last.waits history)
+batch_reaches made last timeline value history reaches =
+    reaches_after timeline value (passes_of last.queue made last.passes)
+      (onto (waits_of last.queue last.waits) (model.Submit (queue last.queue) ∷ history))
+      (unsignalled_if_none (passes_of last.queue made last.passes) (passes_have_none last.queue made last.passes))
+      (reaches_after timeline value (waits_of last.queue last.waits) (model.Submit (queue last.queue) ∷ history)
+        (waits_unsignalled last.queue last.waits) reaches)
+
+mod _ (made : Made) (start : History) where
+  -- The last submission, whose signal is not yet in the history.
+  record Pending (last : Batch) (signalled : Signalled) (history : History) : Type 0 where
+    earlier : Signalled
+    settled : Settled earlier history
+    now_is : signalled ≡ with_value earlier last.queue last.signal.value
+    timeline_is : last.signal.timeline ≡ timeline_of last.queue
+    value_is : last.signal.value ≡ value_on earlier last.queue + 1
+    waits_ok : AllOk last.queue signalled last.waits
+
+  Timing : Signalled → List Batch → Type 0
+  Timing signalled batches = ((batches ≡ []) × Settled signalled start)
+      ⊎ ((init : List Batch) × (last : Batch) × (batches ≡ init ++ [ last ])
+        × Pending last signalled (onto (batches_of made init) start))
+
+  settles : {signalled : Signalled} {batches : List Batch} → Timing signalled batches
+      → Settled signalled (onto (batches_of made batches) start)
+  unfolding Timing
+  settles {signalled} {batches} (inl (nothing_, settled)) =
+      subst (λ l. Settled signalled (onto (batches_of made l) start)) (sym nothing_) settled
+  settles {signalled} {batches} (inr (init, last, is, pending)) =
+      let before = onto (batches_of made init) start in
+      let settled = pending.settled in
+      let commands = passes_have_none last.queue made last.passes in
+      let reached = λ (by : QueueKind) (other : by ≢ last.queue).
+        subst (λ v. Reaches (timeline_of by) v (model.Submit (queue last.queue) ∷ onto (batches_of made init) start))
+          (sym (ap (λ s. value_on s by) pending.now_is ∙ value_kept pending.earlier last.queue last.signal.value by other))
+          (settled.reached by) in
+      let whole = ends_with made batches init last start is in
+      subst (Settled signalled) (sym whole) (record {
+        timely =
+          (subst (λ t. AllLess t last.signal.value (so_far made last last.waits (onto (batches_of made init) start)))
+             (sym pending.timeline_is)
+             (less_if_below (timeline_of last.queue) (value_on pending.earlier last.queue) last.signal.value
+               (so_far made last last.waits (onto (batches_of made init) start))
+               (let more : value_on pending.earlier last.queue < last.signal.value = omega only pending.value_is in more)
+               (batch_below made last (timeline_of last.queue) (value_on pending.earlier last.queue)
+                 (onto (batches_of made init) start) (settled.counted last.queue))),
+           timely_after (passes_of last.queue made last.passes) _ commands
+             (waits_timely last.queue signalled last.waits (model.Submit (queue last.queue) ∷ onto (batches_of made init) start)
+               pending.waits_ok reached settled.timely));
+        reached = λ on. at_queue on (same_queue on last.queue) refl;
+        counted = λ on.
+          ((λ same.
+             let on_it = same_timeline last.queue on (sym pending.timeline_is ∙ same) in
+             let value_ : value_on signalled on ≡ last.signal.value =
+               ap (λ s. value_on s on) pending.now_is ∙ ap (value_on (with_value pending.earlier last.queue last.signal.value)) (sym on_it)
+                 ∙ value_with pending.earlier last.queue last.signal.value in
+             omega only value_),
+           batch_below made last (timeline_of on) (value_on signalled on) (onto (batches_of made init) start)
+               (all_below_more (timeline_of on) (value_on pending.earlier on) (value_on signalled on)
+                 (onto (batches_of made init) start)
+                 (subst (λ s. value_on pending.earlier on ≤ value_on s on) (sym pending.now_is)
+                   (grows pending.earlier last.queue last.signal.value
+                     (let more : value_on pending.earlier last.queue ≤ last.signal.value = omega only pending.value_is in more) on))
+                 (settled.counted on)));
+      })
+    where
+      at_queue : (on : QueueKind) (b : Bool) → same_queue on last.queue ≡ b → Reaches (timeline_of on) (value_on signalled on)
+          (model.Signal (queue last.queue) last.signal.timeline last.signal.value
+            ∷ so_far made last last.waits (onto (batches_of made init) start))
+      at_queue on true is_same =
+        let on_it = same_queue_is on last.queue is_same in
+        let value_ : value_on signalled on ≡ last.signal.value =
+          ap (λ s. value_on s on) pending.now_is
+            ∙ ap (value_on (with_value pending.earlier last.queue last.signal.value)) on_it
+            ∙ value_with pending.earlier last.queue last.signal.value in
+        inl (pending.timeline_is ∙ ap timeline_of (sym on_it), omega only value_)
+      at_queue on false off =
+        let other : on ≢ last.queue = λ on_it. absurd (grind only (off, ap (same_queue on) (sym on_it), same_queue_refl on)) in
+        inr (batch_reaches made last (timeline_of on) (value_on signalled on) (onto (batches_of made init) start)
+            (subst (λ v. Reaches (timeline_of on) v (onto (batches_of made init) start))
+              (sym (ap (λ s. value_on s on) pending.now_is ∙ value_kept pending.earlier last.queue last.signal.value on other))
+              (pending.settled.reached on)))
+
+  joins_in : {before after : Table} {batch batch' : Batch} {signalled : Signalled} {history : History} (pass : Pass)
+      (index : ℕ) → Placed before signalled → Pending batch signalled history → Joins pass index before batch after batch'
+      → Placed after signalled × Pending batch' signalled history
+  joins_in {batch = batch} {batch'} {signalled} pass index placed pending join =
+      let at_value : batch.signal.value ≡ value_on signalled batch.queue =
+        sym (ap (λ s. value_on s batch.queue) pending.now_is ∙ value_with pending.earlier batch.queue batch.signal.value) in
+      let (placed', ok) = uses_ok (let within_ : batch.signal.value ≤ value_on signalled batch.queue = omega only at_value in within_)
+        placed pending.waits_ok join.uses in
+      (placed', record {
+        earlier = pending.earlier;
+        settled = pending.settled;
+        now_is = pending.now_is ∙ ap (λ q. with_value pending.earlier q batch.signal.value) (sym join.queue_kept)
+          ∙ ap (λ s. with_value pending.earlier batch'.queue s.value) (sym join.signal_kept);
+        timeline_is = ap (λ s. s.timeline) join.signal_kept ∙ pending.timeline_is ∙ ap timeline_of (sym join.queue_kept);
+        value_is = ap (λ s. s.value) join.signal_kept ∙ pending.value_is
+          ∙ ap (λ q. value_on pending.earlier q + 1) (sym join.queue_kept);
+        waits_ok = subst (λ q. AllOk q signalled batch'.waits) (sym join.queue_kept) ok;
+      })
+
+  planned_timing : {table : Table} {first : Signalled} {done : List Pass} {now : Table} {signalled : Signalled}
+      {batches : List Batch} → Placed table first → Settled first start → Planned table first done now signalled batches
+      → Placed now signalled × Timing signalled batches
+  unfolding Timing
+  planned_timing placed settled nothing = (placed, inl (refl, settled))
+  planned_timing placed settled (joins {done = done} {signalled_now = signalled} {batches = batches} {batch} {batch'} pass planned join) =
+      let (placed', timing) = planned_timing placed settled planned in
+      elim timing [
+        | inl (never, _) ↦ absurd (none_at_end batches batch never)
+        | inr (init, last, is, pending) ↦
+            let (same_init, same_last) = same_end batches init is in
+            let (placed'', pending') = joins_in pass (length done) placed'
+              (subst (λ b. Pending b signalled (onto (batches_of made init) start)) (sym same_last) pending) join in
+            (placed'', inr (batches, batch', refl,
+              subst (λ l. Pending batch' signalled (onto (batches_of made l) start)) (sym same_init) pending'))
+      ]
+  planned_timing placed settled
+      (starts {done = done} {signalled_now = signalled} {batches = batches} {batch} {batch'} pass planned new _ join) =
+      let (placed', timing) = planned_timing placed settled planned in
+      let grown = grows signalled pass.queue batch.signal.value
+        (let more : value_on signalled pass.queue ≤ batch.signal.value = omega only new.value_is in more) in
+      let (placed'', pending) = joins_in pass (length done)
+        (λ id tracked layer mip part place found is_part place_is.
+          let old = placed' id tracked layer mip part place found is_part place_is in
+          let up = grown place.queue in
+          omega only (old, up))
+        (record {
+          earlier = signalled;
+          settled = settles timing;
+          now_is = ap (λ q. with_value signalled q batch.signal.value) (sym new.queue_is);
+          timeline_is = new.timeline_is ∙ ap timeline_of (sym new.queue_is);
+          value_is = new.value_is ∙ ap (λ q. value_on signalled q + 1) (sym new.queue_is);
+          waits_ok = subst (AllOk batch.queue _) (sym new.waits_are) tt;
+        }) join in
+      (placed'', inr (batches, batch', refl, pending))
+
+pub plan_is_timely : {table now : Table} {first signalled : Signalled} {passes : List Pass} {batches : List Batch}
+    {history : History} (made : Made) → Placed table first → Settled first history
+    → Planned table first passes now signalled batches
+    → Placed now signalled × Settled signalled (onto (batches_of made batches) history)
+plan_is_timely {history = history} made placed settled planned =
+    let (placed', timing) = planned_timing made history placed settled planned in
+    (placed', settles made history timing)
+
+-- ---- Everything that happens
+
+pub record Orderly (planner : Planner) (history : History) : Type 0 where
+  pub placed : Placed planner.resources planner.signalled
+  pub settled : Settled planner.signalled history
+
+new_row_places : (mips mip : ℕ) {part : Part} → get_elem? (new_row mips) mip ≡ Some part → part.place ≡ None
+new_row_places zero _ never = absurd (grind only never)
+new_row_places (suc _) zero is = grind only (ap {B = Option (Option Place)} (λ p. place_in p) is)
+  where
+    place_in : Option Part → Option (Option Place)
+    place_in None = None
+    place_in (Some part) = Some part.place
+new_row_places (suc mips) (suc mip) is = new_row_places mips mip is
+
+new_places : (layers mips layer mip : ℕ) (part : Part) → part_at (new_parts layers mips) layer mip ≡ Some part
+    → part.place ≡ None
+new_places zero _ _ _ _ never = absurd (grind only never)
+new_places (suc _) mips zero mip _ is = new_row_places mips mip is
+new_places (suc layers) mips (suc layer) mip part is = new_places layers mips layer mip part is
+
+not_padding : (more i : ℕ) (tracked : Tracked) → get_elem? (padding more) i ≡ Some (Some tracked) → ⊥
+not_padding zero _ _ never = absurd (grind only never)
+not_padding (suc _) zero _ never = absurd (grind only never)
+not_padding (suc more) (suc i) tracked is = not_padding more i tracked is
+
+before_padding : (table : Table) (more i : ℕ) (tracked : Tracked) → get_elem? (table ++ padding more) i ≡ Some (Some tracked)
+    → get_elem? table i ≡ Some (Some tracked)
+before_padding [] more i tracked is = absurd (not_padding more i tracked is)
+before_padding (_ ∷ _) _ zero _ is = is
+before_padding (_ ∷ rest) more (suc i) tracked is = before_padding rest more i tracked is
+
+placed_tracking : {before : Planner} (id : ℕ) (new : Tracked)
+    → ((layer mip : ℕ) (part : Part) → part_at new.layers layer mip ≡ Some part → part.place ≡ None)
+    → Placed before.resources before.signalled → Placed (tracking before id new).resources before.signalled
+placed_tracking {before} id new nowhere placed i tracked layer mip part place found is_part place_is =
+    elim (at_set (before.resources ++ padding (id + 1 - length before.resources)) id i (Some new) found) [
+      | inl (_, is) ↦
+          let it : tracked ≡ new = grind only is in
+          absurd (grind only (place_is, nowhere layer mip part (ap (λ t. part_at t.layers layer mip) (sym it) ∙ is_part)))
+      | inr (_, there) ↦ placed i tracked layer mip part place
+          (before_padding before.resources (id + 1 - length before.resources) i tracked there) is_part place_is
+    ]
+
+the_only : (it : Part) (layer mip : ℕ) {part : Part} → part_at [ [ record it { is_filled = true } ] ] layer mip ≡ Some part
+    → it.place ≡ part.place
+the_only it zero zero {part} is =
+    let same : record it { is_filled = true } ≡ part = grind only is in ap (λ p. p.place) same
+the_only _ zero (suc _) never = absurd (grind only never)
+the_only _ (suc _) _ never = absurd (grind only never)
+
+orderly : {planner : Planner} {history : History} → Runs planner history → Orderly planner history
+orderly runs.starts = record {
+  placed = λ _ _ _ _ _ _ never. absurd (grind only never);
+  settled = record { timely = tt; reached = by_queue; counted = λ _. tt };
+}
+  where
+    by_queue : (on : QueueKind) → value_on (record { graphics = 0; async_compute = 0; transfer = 0 }) on ≡ 0
+    by_queue Graphics = refl
+    by_queue AsyncCompute = refl
+    by_queue Transfer = refl
+orderly (runs.tracks_buffer {before = before} id key mapped more) =
+    let so = orderly more in
+    record { placed = placed_tracking {before = before} id (new_buffer key mapped) (new_places 1 1) so.placed; settled = so.settled }
+orderly (runs.tracks_texture {before = before} id key role is_acquired mips layers more) =
+    let so = orderly more in
+    record {
+      placed = placed_tracking {before = before} id (new_texture key role is_acquired mips layers) (new_places layers mips) so.placed;
+      settled = so.settled;
+    }
+orderly {planner} {history} (runs.forgets {before = before} id forgets more) =
+    let so = orderly more in
+    elim forgets [
+      | inl same ↦ subst (λ p. Orderly p history) (sym same) so
+      | inr gone ↦ subst (λ p. Orderly p history) (sym gone) (record {
+          placed = λ i tracked layer mip part place found is_part place_is.
+            elim (at_set before.resources id i None found) [
+              | inl (_, never) ↦ absurd (grind only never)
+              | inr (_, there) ↦ so.placed i tracked layer mip part place there is_part place_is
+            ];
+          settled = so.settled;
+        })
+    ]
+orderly (runs.plans made (planned, _) more) =
+    let so = orderly more in
+    let (placed, settled) = plan_is_timely made so.placed so.settled planned in
+    record { placed = placed; settled = settled }
+orderly (runs.waits {before = before} {history = history} on until within_ more) =
+    let so = orderly more in
+    record {
+      placed = so.placed;
+      settled = record {
+        timely = (reaches_less (timeline_of on) (value_on before.signalled on) (value_on until on) history within_
+          (so.settled.reached on), so.settled.timely);
+        reached = so.settled.reached;
+        counted = so.settled.counted;
+      };
+    }
+orderly {history = history} (runs.touches {before = before} {history = earlier} slot kind access step more) =
+    let so = orderly more in
+    subst (λ p. Orderly p (model.Access access ∷ earlier)) (sym step.after_is) (record {
+      placed = λ i tracked layer mip part place found is_part place_is.
+        elim (at_set before.resources (slot * 2) i (Some step.next) found) [
+          | inr (_, there) ↦ so.placed i tracked layer mip part place there is_part place_is
+          | inl (_, is) ↦
+              let it : tracked ≡ step.next = grind only is in
+              let use_ = step.use_ in
+              let here : part_at [ [ record use_.part { is_filled = true } ] ] layer mip ≡ Some part =
+                ap (λ t. part_at t.layers layer mip) (sym use_.after_is) ∙ ap (λ t. part_at t.layers layer mip) (sym it)
+                  ∙ is_part in
+              so.placed (slot * 2) step.tracked 0 0 use_.part place step.found
+                (ap (λ l. part_at l 0 0) use_.layers_are) (the_only use_.part layer mip here ∙ place_is)
+        ];
+      settled = record { timely = so.settled.timely; reached = so.settled.reached; counted = so.settled.counted };
+    })
+
+-- Q1
+pub never_deadlocks : {planner : Planner} {history : History} → Runs planner history → Timely history
+never_deadlocks run = (orderly run).settled.timely

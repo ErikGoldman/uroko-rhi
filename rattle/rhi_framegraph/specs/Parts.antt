@@ -1,0 +1,139 @@
+-- `src/part.rt` over values. `rhi_model`'s `Planning.antt` has the rules that this follows.
+
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, false, leb, not, true, ℕ, ⊤, ◌&&◌, ◌||◌, ◌≡◌, ◌≤◌
+from Rattle.rhi.types use
+    AsyncCompute, Clear, CopyDst, CopySrc, DepthRead, DepthWrite, Discard, Graphics, HostRead, IndexRead, IndirectArgs,
+    Load, Present, RenderTarget, ShaderRead, ShaderReadWrite, ShaderWrite, Transfer, Undefined,
+    backend-QueueKind as QueueKind, command-Access as Access, command-LoadOp as LoadOp, command-Stages as Stages
+from Rattle.rhi_framegraph.types use part-Part as Part, part-Place as Place, part-Source as Source, part-Step as Step,
+    planner-Signalled as Signalled
+
+abbrev pub same_queue : QueueKind → QueueKind → Bool
+same_queue Graphics Graphics = true
+same_queue AsyncCompute AsyncCompute = true
+same_queue Transfer Transfer = true
+same_queue _ _ = false
+
+abbrev pub timeline_of : QueueKind → ℕ
+timeline_of Graphics = 0
+timeline_of AsyncCompute = 1
+timeline_of Transfer = 2
+
+abbrev pub covers_stages : (all some : Stages) → Bool
+covers_stages all some = (all.vertex || not some.vertex)
+    && ((all.fragment || not some.fragment) && (all.compute || not some.compute))
+
+abbrev pub covers : (current next : Access) → Bool
+covers (ShaderRead all) (ShaderRead some) = covers_stages all some
+covers DepthRead DepthRead = true
+covers IndexRead IndexRead = true
+covers IndirectArgs IndirectArgs = true
+covers CopySrc CopySrc = true
+covers _ _ = false
+
+abbrev pub gpu_writes : Access → Bool
+gpu_writes (RenderTarget _) = true
+gpu_writes (DepthWrite _) = true
+gpu_writes (ShaderWrite _) = true
+gpu_writes (ShaderReadWrite _) = true
+gpu_writes CopyDst = true
+gpu_writes _ = false
+
+abbrev pub loads : LoadOp → Bool
+loads Load = true
+loads Clear = false
+loads Discard = false
+
+abbrev pub reads : Access → Bool
+reads (RenderTarget load) = loads load
+reads (DepthWrite load) = loads load
+reads Undefined = false
+reads (ShaderWrite _) = false
+reads CopyDst = false
+reads _ = true
+
+abbrev pub is_present : Access → Bool
+is_present Present = true
+is_present _ = false
+
+abbrev pub has_stages : QueueKind → Stages → Bool
+has_stages Graphics stages = stages.vertex || (stages.fragment || stages.compute)
+has_stages AsyncCompute stages = stages.compute && (not stages.vertex && not stages.fragment)
+has_stages Transfer _ = false
+
+abbrev pub is_supported : QueueKind → (is_image host_visible : Bool) → Access → Bool
+is_supported _ _ _ Undefined = false
+is_supported queue is_image _ (RenderTarget _) = is_image && same_queue queue Graphics
+is_supported queue is_image _ (DepthWrite _) = is_image && same_queue queue Graphics
+is_supported queue is_image _ DepthRead = is_image && same_queue queue Graphics
+is_supported queue is_image _ Present = is_image && same_queue queue Graphics
+is_supported queue _ _ (ShaderRead stages) = has_stages queue stages
+is_supported queue _ _ (ShaderWrite stages) = has_stages queue stages
+is_supported queue _ _ (ShaderReadWrite stages) = has_stages queue stages
+is_supported queue is_image _ IndexRead = not is_image && same_queue queue Graphics
+is_supported queue is_image _ IndirectArgs = not is_image && not (same_queue queue Transfer)
+is_supported _ _ _ CopySrc = true
+is_supported _ _ _ CopyDst = true
+is_supported _ is_image host_visible HostRead = host_visible && not is_image
+
+-- ---- One part
+
+abbrev pub new_part : Part
+new_part = record { access = Undefined; place = None; is_filled = false; only_host = true }
+
+abbrev pub awaited_at : Option Place → QueueKind → Option Place
+awaited_at None _ = None
+awaited_at (Some place) queue = cond (same_queue place.queue queue) None (Some place)
+
+abbrev pub awaited : Part → QueueKind → Option Place
+awaited part queue = awaited_at part.place queue
+
+-- Whether waits and the order of submissions, and no earlier work on the queue, are all that the use has to follow.
+abbrev pub is_waited_for_at : Option Place → QueueKind → Bool
+is_waited_for_at None _ = true
+is_waited_for_at (Some place) queue = not (same_queue place.queue queue)
+
+abbrev pub source_of : Part → Step → Option Source
+source_of part step = cond (not (is_waited_for_at part.place step.place.queue) && covers part.access step.access) None
+    (Some (record { before = part.access; is_waited_for = is_waited_for_at part.place step.place.queue }))
+
+abbrev pub is_some : {T : Type 0} → Option T → Bool
+is_some None = false
+is_some (Some _) = true
+
+abbrev pub part_after : Part → Step → Part
+part_after part step = record {
+  access = cond (is_some (source_of part step)) step.after part.access;
+  place = Some step.place;
+  is_filled = true;
+  only_host = part.only_host && not (gpu_writes step.access);
+}
+
+abbrev pub refuses : Part → Access → Bool
+refuses part access = is_present part.access || (reads access && not part.is_filled)
+
+abbrev pub is_host_read : Access → Bool
+is_host_read HostRead = true
+is_host_read _ = false
+
+-- Whether the CPU may have the part once the GPU is done with it.
+abbrev pub can_host : Part → Bool
+can_host part = part.only_host || is_host_read part.access
+
+abbrev pub value_on : Signalled → QueueKind → ℕ
+value_on signalled Graphics = signalled.graphics
+value_on signalled AsyncCompute = signalled.async_compute
+value_on signalled Transfer = signalled.transfer
+
+abbrev pub is_done : Option Place → (waited : Signalled) → Bool
+is_done None _ = true
+is_done (Some place) waited = leb place.value (value_on waited place.queue)
+
+abbrev pub is_hosts : Part → (waited : Signalled) → Bool
+is_hosts part waited = is_done part.place waited && (not (is_present part.access) && can_host part)
+
+-- A barrier may make way for more than the use itself: shader reads in more of the queue's stages.
+abbrev pub Widens : QueueKind → (access after : Access) → Type 0
+Widens queue (ShaderRead some) (ShaderRead all) =
+    (covers_stages all some ≡ true) × (has_stages queue some ≡ true → has_stages queue all ≡ true)
+Widens _ access after = access ≡ after

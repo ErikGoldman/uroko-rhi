@@ -1,12 +1,12 @@
 //! Creates and destroys resources, from any thread.
 
 use std::mem;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::task::Waker;
 use std::vec::Vec;
 
-use rhi::backend::{Device, DeviceError, GraphicsPipelineDesc, QueueKind};
+use rhi::backend::{BindlessTable, Device, DeviceError, QueueKind};
+use rhi::pipeline::{GraphicsPipelineDesc, MAX_COLORS};
 use rhi::resource::{
     Buffer, BufferDesc, ComputePipeline, GraphicsPipeline, Handle, Sampler, SamplerDesc, StorageImage, Texture,
     TextureDesc,
@@ -14,10 +14,6 @@ use rhi::resource::{
 use rhi::slots::{Key, Phase, SlotTable};
 
 use crate::planner::timeline_of;
-
-/// How many resources of each kind there can be at once.
-const CAPACITY: u32 = 16_384;
-const SAMPLERS: u32 = 1_024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Object {
@@ -45,7 +41,8 @@ impl Object {
 /// What the frame loop hasn't been told yet, in order.
 #[derive(Clone, Copy)]
 pub(crate) enum Change {
-    BufferCreated(Handle<Buffer>, BufferDesc),
+    /// The flag says whether the CPU has filled it.
+    BufferCreated(Handle<Buffer>, BufferDesc, bool),
     TextureCreated(Handle<Texture>, TextureDesc),
     Destroyed(Object),
 }
@@ -87,6 +84,10 @@ impl Slots {
         self.table.lock().is_live(key)
     }
 
+    fn live(&self) -> Vec<Key> {
+        self.table.lock().live()
+    }
+
     fn retire(&self, key: Key) -> bool {
         self.table.lock().retire(key)
     }
@@ -103,41 +104,95 @@ fn recycle(table: &mut SlotTable, slot: u32) {
     table.recycle(slot);
 }
 
+/// As `Slots::settle`, for a slot that shaders index. They may use it as soon as its handle is out, so its descriptor has
+/// to be there.
+fn settle_described<D: Device>(
+    slots: &Slots,
+    _device: &D,
+    table: BindlessTable,
+    slot: u32,
+    made: Result<(), DeviceError>,
+) -> Result<Key, DeviceError>
+    requires { made ≡ Ok tt → D-Device.Described _device.now table slot }
+{
+    slots.settle(slot, made)
+}
+
+/// Where a pipeline is on its way from a handle to something that draws.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Compilation {
+    Waiting,
+    Running,
+    Done,
+    Failed,
+}
+
 /// Pipelines, which have handles before they are compiled.
 #[derive(Drop)]
 struct Pipelines {
     slots: Slots,
-    ready: Vec<AtomicBool>,
+    states: Vec<Mutex<Compilation>>,
 }
 
 impl Pipelines {
-    fn new() -> Pipelines {
-        let mut ready = Vec::new();
-        for _slot in 0..CAPACITY {
-            ready.push(AtomicBool::new(false));
+    fn new(capacity: u32) -> Pipelines {
+        let mut states = Vec::new();
+        for _slot in 0..capacity {
+            states.push(Mutex::new(Compilation::Waiting));
         }
-        Pipelines { slots: Slots::new(CAPACITY), ready }
+        Pipelines { slots: Slots::new(capacity), states }
     }
 
     fn declare(&self) -> Result<Key, DeviceError> {
         let slot = self.slots.reserve()?;
-        self.set_ready(slot, false);
+        *self.state(slot).lock() = Compilation::Waiting;
         self.slots.settle(slot, Ok(()))
     }
 
-    fn set_ready(&self, slot: u32, ready: bool) {
-        if let Some(it) = self.ready.get(slot as usize) {
-            it.store(ready, Ordering::Release);
+    fn state(&self, slot: u32) -> &Mutex<Compilation> {
+        match self.states.get(slot as usize) {
+            Some(state) => state,
+            None => unreachable!(),
         }
     }
 
-    fn is_ready(&self, key: Key) -> bool {
-        let compiled = match self.ready.get(key.index as usize) {
-            Some(it) => it.load(Ordering::Acquire),
-            None => false,
-        };
-        compiled && self.slots.is_live(key)
+    /// Lets the caller compile the pipeline, unless it is destroyed or was compiled before.
+    fn begin(&self, key: Key) -> Result<(), DeviceError> {
+        let mut state = self.state(key.index).lock();
+        if *state != Compilation::Waiting || !self.slots.is_live(key) {
+            return Err(DeviceError::Refused);
+        }
+        *state = Compilation::Running;
+        Ok(())
     }
+
+    fn end(&self, key: Key, made: Result<(), DeviceError>) -> Result<(), DeviceError> {
+        *self.state(key.index).lock() = if made.is_ok() { Compilation::Done } else { Compilation::Failed };
+        made
+    }
+
+    fn is_ready(&self, key: Key) -> bool {
+        self.slots.is_live(key) && *self.state(key.index).lock() == Compilation::Done
+    }
+
+    /// A thread that is still compiling will put its result in the slot.
+    fn is_busy(&self, slot: u32) -> bool {
+        *self.state(slot).lock() == Compilation::Running
+    }
+}
+
+/// An object that is still there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Alive {
+    pub object: Object,
+    /// What `Gpu::name` called it.
+    pub name: Option<&'static str>,
+}
+
+#[derive(Clone, Copy)]
+struct Name {
+    object: Object,
+    name: &'static str,
 }
 
 /// A task to wake at a value of the transfer queue's timeline.
@@ -158,6 +213,7 @@ pub struct Gpu<D: Device> {
     graphics_pipelines: Pipelines,
     changes: Mutex<Vec<Change>>,
     sleepers: Mutex<Vec<Sleeper>>,
+    names: Mutex<Vec<Name>>,
 }
 
 impl<D: Device + Drop> Gpu<D> {
@@ -165,19 +221,65 @@ impl<D: Device + Drop> Gpu<D> {
         for queue in [QueueKind::Graphics, QueueKind::AsyncCompute, QueueKind::Transfer] {
             device.create_timeline(timeline_of(queue))?;
         }
+        let can = device.capabilities();
         Ok(Gpu {
             device,
-            buffers: Slots::new(CAPACITY),
-            textures: Slots::new(CAPACITY),
-            samplers: Slots::new(SAMPLERS),
-            storage_images: Slots::new(CAPACITY),
-            compute_pipelines: Pipelines::new(),
-            graphics_pipelines: Pipelines::new(),
+            buffers: Slots::new(can.buffers),
+            textures: Slots::new(can.sampled_images),
+            samplers: Slots::new(can.samplers),
+            storage_images: Slots::new(can.storage_images),
+            compute_pipelines: Pipelines::new(can.pipelines),
+            graphics_pipelines: Pipelines::new(can.pipelines),
             changes: Mutex::new(Vec::new()),
             sleepers: Mutex::new(Vec::new()),
+            names: Mutex::new(Vec::new()),
         })
     }
 
+    /// Names an object for `alive`.
+    pub fn name(&self, object: Object, name: &'static str) {
+        self.names.lock().push(Name { object, name });
+    }
+
+    /// What nobody has destroyed. At the end of a program, that is what leaked.
+    pub fn alive(&self) -> Vec<Alive> {
+        let mut objects = Vec::new();
+        for key in self.buffers.live() {
+            objects.push(Object::Buffer(Handle::new(key)));
+        }
+        for key in self.textures.live() {
+            objects.push(Object::Texture(Handle::new(key)));
+        }
+        for key in self.samplers.live() {
+            objects.push(Object::Sampler(Handle::new(key)));
+        }
+        for key in self.storage_images.live() {
+            objects.push(Object::StorageImage(Handle::new(key)));
+        }
+        for key in self.compute_pipelines.slots.live() {
+            objects.push(Object::ComputePipeline(Handle::new(key)));
+        }
+        for key in self.graphics_pipelines.slots.live() {
+            objects.push(Object::GraphicsPipeline(Handle::new(key)));
+        }
+        let mut alive = Vec::new();
+        for object in objects {
+            alive.push(Alive { object, name: self.name_of(object) });
+        }
+        alive
+    }
+
+    fn name_of(&self, object: Object) -> Option<&'static str> {
+        for name in &*self.names.lock() {
+            if name.object == object {
+                return Some(name.name);
+            }
+        }
+        None
+    }
+
+    /// For what is particular to a backend. The planner doesn't see what is done to memory through this, so use
+    /// `Frames::write_buffer` and `Frames::read_buffer` for that.
     pub fn device(&self) -> &D {
         &self.device
     }
@@ -197,14 +299,39 @@ impl<D: Device + Drop> Gpu<D> {
         let slot = self.buffers.reserve()?;
         let made = self.device.create_buffer(slot, desc);
         let buffer = Handle::new(self.buffers.settle(slot, made)?);
-        self.changes.lock().push(Change::BufferCreated(buffer, *desc));
+        self.changes.lock().push(Change::BufferCreated(buffer, *desc, false));
         Ok(buffer)
     }
 
+    /// Makes a buffer that the CPU can map, and starts it with the bytes. `Frames::write_buffer` changes it later.
+    pub fn create_filled_buffer(&self, bytes: &[u8]) -> Result<Handle<Buffer>, DeviceError> {
+        let slot = self.buffers.reserve()?;
+        let desc = BufferDesc { size: bytes.len() as u64, host_visible: true };
+        let made = self.device.create_buffer(slot, &desc);
+        let buffer = Handle::new(self.buffers.settle(slot, made)?);
+        // The frame loop doesn't know the buffer yet, so nothing else can touch it.
+        let written = self.device.write_buffer(slot, 0, bytes);
+        self.changes.lock().push(Change::BufferCreated(buffer, desc, written.is_ok()));
+        if let Err(error) = written {
+            self.destroy(Object::Buffer(buffer));
+            return Err(error);
+        }
+        Ok(buffer)
+    }
+
+    /// Where shaders find the buffer, or `None` for a stale handle.
+    pub fn buffer_address(&self, buffer: Handle<Buffer>) -> Option<u64> {
+        if self.buffers.is_live(buffer.key) { Some(self.device.buffer_address(buffer.key.index)) } else { None }
+    }
+
     pub fn create_texture(&self, desc: &TextureDesc) -> Result<Handle<Texture>, DeviceError> {
+        if !self.device.capabilities().allows_texture(desc) {
+            return Err(DeviceError::Refused);
+        }
         let slot = self.textures.reserve()?;
         let made = self.device.create_texture(slot, desc);
-        let texture = Handle::new(self.textures.settle(slot, made)?);
+        let texture =
+            Handle::new(settle_described(&self.textures, &self.device, BindlessTable::SampledImages, slot, made)?);
         self.changes.lock().push(Change::TextureCreated(texture, *desc));
         Ok(texture)
     }
@@ -212,10 +339,10 @@ impl<D: Device + Drop> Gpu<D> {
     pub fn create_sampler(&self, desc: &SamplerDesc) -> Result<Handle<Sampler>, DeviceError> {
         let slot = self.samplers.reserve()?;
         let made = self.device.create_sampler(slot, desc);
-        Ok(Handle::new(self.samplers.settle(slot, made)?))
+        Ok(Handle::new(settle_described(&self.samplers, &self.device, BindlessTable::Samplers, slot, made)?))
     }
 
-    /// Lets shaders write a mip of the texture, whose `storage` has to be set. Destroy it no later than the texture.
+    /// Lets shaders write a mip of the texture, with all of its layers or slices. Its `storage` has to be set. Destroy it no later than the texture.
     pub fn create_storage_image(
         &self,
         texture: Handle<Texture>,
@@ -226,28 +353,46 @@ impl<D: Device + Drop> Gpu<D> {
         }
         let slot = self.storage_images.reserve()?;
         self.device.write_storage_image(slot, texture.key.index, mip);
-        Ok(Handle::new(self.storage_images.settle(slot, Ok(()))?))
+        let made = Ok(());
+        Ok(Handle::new(settle_described(&self.storage_images, &self.device, BindlessTable::StorageImages, slot, made)?))
     }
 
-    /// A slot for what a surface gives. The frame loop learns of its texture each time that one is acquired.
+    /// A slot for what a surface gives, which has no descriptor since the planner refuses to have shaders use it. The frame
+    /// loop learns of its texture each time that one is acquired.
     pub(crate) fn reserve_surface_texture(&self) -> Result<Handle<Texture>, DeviceError> {
         let slot = self.textures.reserve()?;
         Ok(Handle::new(self.textures.settle(slot, Ok(()))?))
     }
 
-    /// Gives a handle at once, to use when `is_compute_ready`. `compile_compute` may then run on any thread.
+    /// Gives a handle at once, for `compute_or`. `compile_compute` may then run on any thread.
     pub fn declare_compute_pipeline(&self) -> Result<Handle<ComputePipeline>, DeviceError> {
         Ok(Handle::new(self.compute_pipelines.declare()?))
     }
 
+    /// Compiles the pipeline once. If that fails, it is never ready.
     pub fn compile_compute(&self, pipeline: Handle<ComputePipeline>, code: &[u32]) -> Result<(), DeviceError> {
-        self.device.create_compute_pipeline(pipeline.key.index, code)?;
-        self.compute_pipelines.set_ready(pipeline.key.index, true);
-        Ok(())
+        self.compute_pipelines.begin(pipeline.key)?;
+        let made = self.device.create_compute_pipeline(pipeline.key.index, code);
+        self.compute_pipelines.end(pipeline.key, made)
     }
 
     pub fn is_compute_ready(&self, pipeline: Handle<ComputePipeline>) -> bool {
         self.compute_pipelines.is_ready(pipeline.key)
+    }
+
+    /// The pipeline if it is ready, or else the fallback if that is. With `None`, skip the dispatch.
+    pub fn compute_or(
+        &self,
+        pipeline: Handle<ComputePipeline>,
+        fallback: Option<Handle<ComputePipeline>>,
+    ) -> Option<Handle<ComputePipeline>> {
+        if self.is_compute_ready(pipeline) {
+            return Some(pipeline);
+        }
+        match fallback {
+            Some(other) if self.is_compute_ready(other) => Some(other),
+            _ => None,
+        }
     }
 
     /// As `declare_compute_pipeline`.
@@ -260,22 +405,40 @@ impl<D: Device + Drop> Gpu<D> {
         pipeline: Handle<GraphicsPipeline>,
         desc: &GraphicsPipelineDesc<'_>,
     ) -> Result<(), DeviceError> {
-        self.device.create_graphics_pipeline(pipeline.key.index, desc)?;
-        self.graphics_pipelines.set_ready(pipeline.key.index, true);
-        Ok(())
+        self.graphics_pipelines.begin(pipeline.key)?;
+        let made = if desc.colors.len() <= MAX_COLORS {
+            self.device.create_graphics_pipeline(pipeline.key.index, desc)
+        } else {
+            Err(DeviceError::Refused)
+        };
+        self.graphics_pipelines.end(pipeline.key, made)
     }
 
     pub fn is_graphics_ready(&self, pipeline: Handle<GraphicsPipeline>) -> bool {
         self.graphics_pipelines.is_ready(pipeline.key)
     }
 
+    /// As `compute_or`. With `None`, skip the draw.
+    pub fn graphics_or(
+        &self,
+        pipeline: Handle<GraphicsPipeline>,
+        fallback: Option<Handle<GraphicsPipeline>>,
+    ) -> Option<Handle<GraphicsPipeline>> {
+        if self.is_graphics_ready(pipeline) {
+            return Some(pipeline);
+        }
+        match fallback {
+            Some(other) if self.is_graphics_ready(other) => Some(other),
+            _ => None,
+        }
+    }
+
     /// Ends the handle, or gives false if it was stale. The GPU's frames that may use the object finish first. Later
     /// frames mustn't use it, even by an index or an address that a shader finds in a buffer.
-    ///
-    /// Don't destroy a pipeline while it compiles.
     pub fn destroy(&self, object: Object) -> bool {
         let was_live = self.slots_of(&object).retire(object.key());
         if was_live {
+            self.names.lock().retain(|name| name.object != object);
             self.changes.lock().push(Change::Destroyed(object));
         }
         was_live
@@ -285,7 +448,16 @@ impl<D: Device + Drop> Gpu<D> {
         mem::replace(&mut *self.changes.lock(), Vec::new())
     }
 
-    /// The GPU has to be done with the object.
+    /// Whether a thread is still compiling the pipeline, so that it can't be freed yet.
+    pub(crate) fn is_busy(&self, object: Object) -> bool {
+        match object {
+            Object::ComputePipeline(pipeline) => self.compute_pipelines.is_busy(pipeline.key.index),
+            Object::GraphicsPipeline(pipeline) => self.graphics_pipelines.is_busy(pipeline.key.index),
+            _ => false,
+        }
+    }
+
+    /// The GPU has to be done with the object, and `is_busy` false.
     pub(crate) fn free(&self, object: Object) {
         let slot = object.key().index;
         match object {

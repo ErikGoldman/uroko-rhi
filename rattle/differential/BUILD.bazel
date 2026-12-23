@@ -1,0 +1,40 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("//bazel:shaders.bzl", "slang_shader")
+load("//bazel:vulkan_test.bzl", "vulkan_test")
+
+slang_shader(
+    name = "copy",
+    src = "shaders/copy.slang",
+    entry = "copy",
+    stage = "compute",
+)
+
+# Runs random streams, many of them broken, past the model's checker and past Khronos's.
+rattle_binary(
+    name = "differential",
+    axioms = ["rhi_vulkan::shim::*"],
+    cc_deps = [],
+    foreign_stack = 4194304,
+    deps = [
+        "//rhi",
+        "//rhi_model",
+        "//rhi_null",
+        "//rhi_semantics",
+        "//rhi_vulkan",
+        "@rattle//library/std",
+    ],
+)
+
+vulkan_test(
+    name = "differential_test",
+    size = "small",
+    args = [
+        "$(rootpath :differential)",
+        "$(rootpath :copy)",
+        "300",
+    ],
+    data = [
+        ":copy",
+        ":differential",
+    ],
+)

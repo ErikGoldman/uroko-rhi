@@ -72,3 +72,55 @@ cc_library(
     strip_prefix = "glfw-3.4",
     urls = ["https://github.com/glfw/glfw/archive/refs/tags/3.4.tar.gz"],
 )
+
+# Khronos's checks of how Vulkan is used, which the tests on a GPU run under.
+debian_archive = use_repo_rule("//bazel:debian.bzl", "debian_archive")
+
+debian_archive(
+    name = "vulkan_validation",
+    build_file_content = 'exports_files(glob(["usr/**"]), visibility = ["//visibility:public"])',
+    # Ubuntu's older ones don't follow timeline semaphores, and so report what a wait has ordered.
+    sha256 = "ff7e18ef011ff448ac799daf16134a676ccf9c5987e1a9f4b779611ed5fc3b0d",
+    urls = ["http://deb.debian.org/debian/pool/main/v/vulkan-validationlayers/vulkan-validationlayers_1.4.309.0-1_amd64.deb"],
+)
+
+# Mesa's Vulkan on Direct3D 12, and what it needs, from Arch Linux. Only //wsl_gpu uses them.
+http_archive(
+    name = "arch_dzn",
+    build_file_content = 'exports_files(glob(["usr/lib/*.so*"]), visibility = ["//visibility:public"]); filegroup(name = "libraries", srcs = glob(["usr/lib/*.so*"]), visibility = ["//visibility:public"])',
+    sha256 = "0b243ad428b190daa8a84d0fdaaf76590ac2b6d43ae9583eda37102428353695",
+    type = "tar.zst",
+    urls = ["https://archive.archlinux.org/packages/v/vulkan-dzn/vulkan-dzn-1%3A26.3.3-1-x86_64.pkg.tar.zst"],
+)
+
+http_archive(
+    name = "arch_display_info",
+    build_file_content = 'exports_files(glob(["usr/lib/*.so*"]), visibility = ["//visibility:public"]); filegroup(name = "libraries", srcs = glob(["usr/lib/*.so*"]), visibility = ["//visibility:public"])',
+    sha256 = "86eb10a6f7bf32d7fdcf10cbb370402290478c21ff7773956790ce437ba98236",
+    type = "tar.zst",
+    urls = ["https://archive.archlinux.org/packages/l/libdisplay-info/libdisplay-info-0.4.0-1-x86_64.pkg.tar.zst"],
+)
+
+http_archive(
+    name = "arch_spirv_tools",
+    build_file_content = 'exports_files(glob(["usr/lib/*.so*"]), visibility = ["//visibility:public"]); filegroup(name = "libraries", srcs = glob(["usr/lib/*.so*"]), visibility = ["//visibility:public"])',
+    sha256 = "91decd586a6a6051c97f91d1cf4a2e608cd5a0a353d5cdf65292605ee9887d0b",
+    type = "tar.zst",
+    urls = ["https://archive.archlinux.org/packages/s/spirv-tools/spirv-tools-2024.4.rc2-1-x86_64.pkg.tar.zst"],
+)
+
+http_archive(
+    name = "arch_xcb",
+    build_file_content = 'exports_files(glob(["usr/lib/*.so*"]), visibility = ["//visibility:public"]); filegroup(name = "libraries", srcs = glob(["usr/lib/*.so*"]), visibility = ["//visibility:public"])',
+    sha256 = "2b2e7ac64b1d56c08a227c10bcab179605f2773f31db0a8c89f49f4e5b2f1292",
+    type = "tar.zst",
+    urls = ["https://archive.archlinux.org/packages/l/libxcb/libxcb-1.17.0-1-x86_64.pkg.tar.zst"],
+)
+
+http_archive(
+    name = "arch_wayland",
+    build_file_content = 'exports_files(glob(["usr/lib/*.so*"]), visibility = ["//visibility:public"]); filegroup(name = "libraries", srcs = glob(["usr/lib/*.so*"]), visibility = ["//visibility:public"])',
+    sha256 = "0bf83ec9dd5b9e4037e7fd7d5ded70838bb50f82aa43e8280c8c0025c92804a9",
+    type = "tar.zst",
+    urls = ["https://archive.archlinux.org/packages/w/wayland/wayland-1.26.0-1-x86_64.pkg.tar.zst"],
+)

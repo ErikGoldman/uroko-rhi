@@ -1,0 +1,437 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! Compares the model's checker with Khronos's synchronization validation, on random streams of which many lack a barrier
+//! or have a wrong one. The checker has to report each stream that the layer does. It may report more, since the layer
+//! says nothing of contents that were never written, for example.
+//!
+//! It also compares the model with the GPU. Each resource starts with bytes of its own, and if the checker accepts a stream,
+//! every resource has to end with what the copies leave when they run one after another.
+//!
+//! usage: differential COPY_SHADER STREAMS [FIRST_SEED]
+
+use std::env;
+use std::fs;
+use std::process::ExitCode;
+use std::string::String;
+use std::vec::Vec;
+
+use rhi::backend::{Backend, Device, OpenOptions, QueueKind, Signal, Submission, Wait, WaitScope};
+use rhi::command::{Access, Barrier, CommandList, Stages, TextureRegion, TextureView, Use, PUSH_CONSTANT_BYTES};
+use rhi::resource::{Buffer, BufferDesc, BufferRange, Format, Handle, ResourceRange, Texture, TextureDesc, TextureRange};
+use rhi::slots::Key;
+use rhi_null::Null;
+use rhi_vulkan::Vulkan;
+
+const BUFFERS: u32 = 3;
+const TEXTURES: u32 = 2;
+const RESOURCES: usize = (BUFFERS + TEXTURES) as usize;
+/// Large enough that copies which nothing orders would overlap.
+const SIDE: u32 = 128;
+const BYTES: u64 = SIDE as u64 * SIDE as u64 * 4;
+/// The buffer that the CPU fills, with a part for each resource, and the one that it reads them all from.
+const SOURCE: u32 = BUFFERS;
+const READBACK: u32 = BUFFERS + 1;
+
+/// Each has a timeline, at its place here.
+const QUEUES: [QueueKind; 3] = [QueueKind::Graphics, QueueKind::AsyncCompute, QueueKind::Transfer];
+
+/// Xorshift, so that a failure can be run again.
+struct Random {
+    state: u64,
+}
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        (self.state % limit as u64) as usize
+    }
+}
+
+/// The buffers come first, and then the textures.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Copy {
+    from: usize,
+    to: usize,
+    /// Whether a compute shader does it, from one buffer to another. The layer can't see what that touches.
+    by_shader: bool,
+}
+
+impl Copy {
+    fn reads(self) -> Access {
+        if self.by_shader { Access::ShaderRead(Stages::COMPUTE) } else { Access::CopySrc }
+    }
+
+    fn writes(self) -> Access {
+        if self.by_shader { Access::ShaderWrite(Stages::COMPUTE) } else { Access::CopyDst }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Step {
+    Barrier(Barrier),
+    Copy(Copy),
+    /// Gives the resource its first bytes.
+    Fill(usize),
+    /// The rest is in another list of the same submission, or in another submission.
+    NewList,
+    /// `waits` is whether it waits for all that the other queues were given.
+    NewSubmission { queue: usize, waits: bool },
+}
+
+fn is_buffer(resource: usize) -> bool {
+    resource < BUFFERS as usize
+}
+
+fn buffer(resource: usize) -> Handle<Buffer> {
+    Handle::new(Key { index: resource as u32, generation: 0 })
+}
+
+fn texture(resource: usize) -> Handle<Texture> {
+    Handle::new(Key { index: resource as u32 - BUFFERS, generation: 0 })
+}
+
+fn range_of(resource: usize) -> ResourceRange {
+    if is_buffer(resource) {
+        ResourceRange::Buffer(buffer(resource))
+    } else {
+        let texture = texture(resource);
+        ResourceRange::Texture(TextureRange { texture, first_mip: 0, mips: 1, first_layer: 0, layers: 1 })
+    }
+}
+
+/// The barrier that belongs before the access, or none, or one that is wrong.
+fn barrier_for(
+    random: &mut Random,
+    resource: usize,
+    before: Access,
+    after: Access,
+    is_waited_for: bool,
+) -> Option<Barrier> {
+    let right = Barrier { resource: range_of(resource), before, after, is_waited_for };
+    match random.below(40) {
+        0 => None,
+        1 => Some(Barrier { after: if after == Access::CopySrc { Access::CopyDst } else { Access::CopySrc }, ..right }),
+        // The CPU's stage is one that every queue has, so this is wrong only in what it follows.
+        2 if is_buffer(resource) => Some(Barrier { before: Access::HostRead, is_waited_for: false, ..right }),
+        _ => Some(right),
+    }
+}
+
+fn random_stream(random: &mut Random) -> Vec<Step> {
+    let mut steps = Vec::new();
+    let mut last = [Access::Undefined; RESOURCES];
+    let mut queue = 0;
+    let mut last_queue = [0; RESOURCES];
+    let right = |resource: usize, before: Access, after: Access| {
+        let resource = range_of(resource);
+        Step::Barrier(Barrier { resource, before, after, is_waited_for: before == Access::Undefined })
+    };
+    // The layer doesn't look for a read of contents that nothing wrote, so each resource gets some.
+    for resource in 0..RESOURCES {
+        steps.push(right(resource, Access::Undefined, Access::CopyDst));
+        steps.push(Step::Fill(resource));
+        last[resource] = Access::CopyDst;
+    }
+    for _copy in 0..4 + random.below(8) {
+        let from = random.below(RESOURCES);
+        let mut to = random.below(RESOURCES);
+        while to == from || (!is_buffer(from) && !is_buffer(to)) {
+            to = random.below(RESOURCES);
+        }
+        let by_shader = is_buffer(from) && is_buffer(to) && QUEUES[queue] != QueueKind::Transfer && random.below(2) == 0;
+        let copy = Copy { from, to, by_shader };
+        for (resource, access) in [(from, copy.reads()), (to, copy.writes())] {
+            let has_moved = last_queue[resource] != queue;
+            last_queue[resource] = queue;
+            if last[resource] == access && resource == from && !has_moved {
+                continue;
+            }
+            if let Some(barrier) = barrier_for(random, resource, last[resource], access, has_moved) {
+                steps.push(Step::Barrier(barrier));
+            }
+            last[resource] = access;
+        }
+        steps.push(Step::Copy(copy));
+        match random.below(6) {
+            0 => steps.push(Step::NewList),
+            1 | 2 => {
+                queue = random.below(QUEUES.len());
+                steps.push(Step::NewSubmission { queue, waits: random.below(8) != 0 });
+            }
+            _ => {}
+        }
+    }
+    steps
+}
+
+fn bytes(resource: usize) -> BufferRange {
+    BufferRange { buffer: buffer(resource), offset: 0, size: BYTES }
+}
+
+fn texels(resource: usize) -> TextureRegion {
+    TextureRegion {
+        view: TextureView { texture: texture(resource), mip: 0, layer: 0 },
+        origin: [0, 0, 0],
+        size: [SIDE, SIDE, 1],
+    }
+}
+
+/// The resource's part of `SOURCE` or `READBACK`.
+fn part_of(slot: u32, resource: usize) -> BufferRange {
+    let buffer = Handle::new(Key { index: slot, generation: 0 });
+    BufferRange { buffer, offset: resource as u64 * BYTES, size: BYTES }
+}
+
+fn fill<L: CommandList>(list: &mut L, resource: usize) {
+    if is_buffer(resource) {
+        list.copy_buffer(part_of(SOURCE, resource), bytes(resource));
+    } else {
+        list.copy_buffer_to_texture(part_of(SOURCE, resource), &texels(resource));
+    }
+}
+
+fn read_back<L: CommandList>(list: &mut L, resource: usize) {
+    if is_buffer(resource) {
+        list.copy_buffer(bytes(resource), part_of(READBACK, resource));
+    } else {
+        list.copy_texture_to_buffer(&texels(resource), part_of(READBACK, resource));
+    }
+}
+
+/// Whose first bytes each resource ends with, if the copies run one after another.
+fn contents_after(stream: &[Step]) -> [usize; RESOURCES] {
+    let mut contents = [0; RESOURCES];
+    for step in stream {
+        match step {
+            Step::Fill(resource) => contents[*resource] = *resource,
+            Step::Copy(copy) => contents[copy.to] = contents[copy.from],
+            _ => {}
+        }
+    }
+    contents
+}
+
+fn last_access(stream: &[Step], resource: usize) -> Access {
+    let mut last = Access::Undefined;
+    for step in stream {
+        match step {
+            Step::Fill(filled) if *filled == resource => last = Access::CopyDst,
+            Step::Copy(copy) if copy.to == resource => last = copy.writes(),
+            Step::Copy(copy) if copy.from == resource => last = copy.reads(),
+            _ => {}
+        }
+    }
+    last
+}
+
+fn dispatch_copy<D: Device>(device: &D, list: &mut D::List, copy: Copy) {
+    let used = |resource: usize, access: Access| Use { resource: range_of(resource), access };
+    list.declare_shader_access(&[used(copy.from, copy.reads()), used(copy.to, copy.writes())]);
+    list.set_compute_pipeline(Handle::new(Key { index: 0, generation: 0 }));
+    let addresses = [copy.from, copy.to].map(|resource| device.buffer_address(resource as u32).to_le_bytes()).concat();
+    assert!(addresses.len() <= PUSH_CONSTANT_BYTES);
+    list.push_constants(&addresses);
+    // Each group copies 64 words.
+    list.dispatch([(BYTES / 256) as u32, 1, 1]);
+}
+
+fn record<L: CommandList>(list: &mut L, copy: Copy) {
+    match (is_buffer(copy.from), is_buffer(copy.to)) {
+        (true, true) => list.copy_buffer(bytes(copy.from), bytes(copy.to)),
+        (true, false) => list.copy_buffer_to_texture(bytes(copy.from), &texels(copy.to)),
+        _ => list.copy_texture_to_buffer(&texels(copy.from), bytes(copy.to)),
+    }
+}
+
+/// A device that streams run on, one after another, each with resources of its own.
+struct Player<D: Device> {
+    device: D,
+    /// The last value of each queue's timeline.
+    signalled: [u64; 3],
+}
+
+impl<D: Device> Player<D> {
+    fn new(device: D, copy_shader: &[u32]) -> Player<D> {
+        device.create_compute_pipeline(0, copy_shader).expect("the shader is valid");
+        for timeline in 0..QUEUES.len() {
+            device.create_timeline(timeline as u32).expect("the device has timelines");
+        }
+        Player { device, signalled: [0; 3] }
+    }
+
+    fn submit(&mut self, queue: usize, lists: Vec<D::List>, waits: bool) {
+        let mut others = Vec::new();
+        for other in 0..QUEUES.len() {
+            if waits && other != queue && self.signalled[other] != 0 {
+                let value = self.signalled[other];
+                others.push(Wait { timeline: other as u32, value, scope: WaitScope::Everything });
+            }
+        }
+        self.signalled[queue] += 1;
+        let signals = vec![Signal { timeline: queue as u32, value: self.signalled[queue] }];
+        let submission = Submission { lists, waits: others, signals, acquired: Vec::new(), presented: Vec::new() };
+        self.device.submit(QUEUES[queue], submission).expect("the device takes the submission");
+    }
+
+    fn wait_for_all(&self) {
+        for queue in 0..QUEUES.len() {
+            self.device.wait(queue as u32, self.signalled[queue]).expect("the work ends");
+        }
+    }
+
+    /// How many problems the device finds in the stream, and the bytes that each resource ends with.
+    fn play(&mut self, stream: &[Step]) -> (u64, Vec<u8>) {
+        let before = self.device.validation_errors();
+        for slot in 0..BUFFERS {
+            self.device.create_buffer(slot, &BufferDesc { size: BYTES, host_visible: false }).expect("there is memory");
+        }
+        let mut contents = Vec::new();
+        for resource in 0..RESOURCES {
+            contents.extend_from_slice(&[resource as u8 + 1; BYTES as usize]);
+        }
+        for slot in [SOURCE, READBACK] {
+            let desc = BufferDesc { size: contents.len() as u64, host_visible: true };
+            self.device.create_buffer(slot, &desc).expect("there is memory");
+        }
+        self.device.write_buffer(SOURCE, 0, &contents).expect("the CPU can write the buffer");
+        for slot in 0..TEXTURES {
+            let desc = TextureDesc::flat(SIDE, SIDE, Format::Rgba8Unorm);
+            self.device.create_texture(slot, &desc).expect("there is memory");
+        }
+        let mut pools = QUEUES.map(|queue| self.device.create_pool(queue).expect("there is memory"));
+        let (mut queue, mut waits) = (0, false);
+        let mut lists = vec![self.device.begin_list(&mut pools[queue]).expect("there is memory")];
+        for step in stream {
+            let list = lists.last_mut().expect("there is always a list");
+            match step {
+                Step::Barrier(barrier) => list.barrier(&[*barrier]),
+                Step::Copy(copy) if copy.by_shader => dispatch_copy(&self.device, list, *copy),
+                Step::Copy(copy) => record(list, *copy),
+                Step::Fill(resource) => fill(list, *resource),
+                Step::NewList => lists.push(self.device.begin_list(&mut pools[queue]).expect("there is memory")),
+                Step::NewSubmission { queue: next, waits: next_waits } => {
+                    self.submit(queue, std::mem::take(&mut lists), waits);
+                    (queue, waits) = (*next, *next_waits);
+                    lists.push(self.device.begin_list(&mut pools[queue]).expect("there is memory"));
+                }
+            }
+        }
+        self.submit(queue, lists, waits);
+        let found = self.device.validation_errors() - before;
+        self.read_all_back(stream, &mut pools[0], &mut contents);
+        drop(pools);
+        for slot in 0..READBACK + 1 {
+            self.device.destroy_buffer(slot);
+        }
+        for slot in 0..TEXTURES {
+            self.device.destroy_texture(slot);
+        }
+        (found, contents)
+    }
+
+    /// Waits for the stream first, so that nothing here depends on how it was synchronized.
+    fn read_all_back(&mut self, stream: &[Step], pool: &mut D::Pool, contents: &mut Vec<u8>) {
+        self.wait_for_all();
+        let mut list = self.device.begin_list(pool).expect("there is memory");
+        for resource in 0..RESOURCES {
+            let before = last_access(stream, resource);
+            let barrier =
+                Barrier { resource: range_of(resource), before, after: Access::CopySrc, is_waited_for: false };
+            list.barrier(&[barrier]);
+            read_back(&mut list, resource);
+        }
+        let resource = ResourceRange::Buffer(part_of(READBACK, 0).buffer);
+        list.barrier(&[Barrier { resource, before: Access::CopyDst, after: Access::HostRead, is_waited_for: false }]);
+        self.submit(0, vec![list], false);
+        self.wait_for_all();
+        self.device.read_buffer(READBACK, 0, contents).expect("the CPU can read the buffer");
+    }
+}
+
+/// Prints the first resource that doesn't have what the copies leave there.
+fn has_right_contents(stream: &[Step], contents: &[u8]) -> bool {
+    for (resource, from) in contents_after(stream).into_iter().enumerate() {
+        let own = &contents[resource * BYTES as usize..(resource + 1) * BYTES as usize];
+        if let Some(at) = own.iter().position(|byte| *byte != from as u8 + 1) {
+            println!("byte {at} of resource {resource} is {}, not {}", own[at], from + 1);
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the checker reports the stream once each resource has only its own barriers.
+///
+/// Vulkan limits a barrier's memory dependency to its resource, but not its execution dependency: a write may follow an
+/// earlier read of a buffer by a barrier on something else. The model has it so. The layer doesn't, and reports the
+/// write. The planner never relies on it, since it gives each resource barriers of its own.
+fn is_reported_alone(stream: &[Step]) -> bool {
+    for resource in 0..RESOURCES {
+        let own: Vec<Step> = stream
+            .iter()
+            .filter(|step| match step {
+                Step::Barrier(barrier) => barrier.resource == range_of(resource),
+                _ => true,
+            })
+            .cloned()
+            .collect();
+        let mut player = Player::new(Null::open(&OpenOptions::DEFAULT).expect("the null device always opens"), &[]);
+        player.play(&own);
+        if player.device.violations().iter().any(|violation| is_at(violation.at, resource)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_at(at: Option<rhi_model::Subresource>, resource: usize) -> bool {
+    at.map(|at| at.resource) == Some(rhi_semantics::range(range_of(resource)).resource)
+}
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = env::args().collect();
+    let bytes = fs::read(arguments.get(1).expect("the first argument is the shader")).expect("the shader can be read");
+    let shader: Vec<u32> =
+        bytes.chunks_exact(4).map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]])).collect();
+    let streams: u64 = arguments.get(2).and_then(|text| text.parse().ok()).unwrap_or(100);
+    let first: u64 = arguments.get(3).and_then(|text| text.parse().ok()).unwrap_or(1);
+    let options = OpenOptions { validation: true, ..rhi_vulkan::options_from_env() };
+    let mut layer = Player::new(Vulkan::open(&options).expect("there is a device with validation"), &shader);
+    let mut checker = Player::new(Null::open(&options).expect("the null device always opens"), &[]);
+    let (mut both, mut only_checker, mut neither, mut explained, mut missed) = (0, 0, 0, 0, 0);
+    let (mut right, mut wrong, mut raced) = (0, 0, 0);
+    for seed in first..first + streams {
+        let stream = random_stream(&mut Random { state: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) });
+        let (errors, contents) = layer.play(&stream);
+        let (violations, _) = checker.play(&stream);
+        match (violations == 0, has_right_contents(&stream, &contents)) {
+            (true, true) => right += 1,
+            (true, false) => {
+                wrong += 1;
+                println!("seed {seed}: the checker accepts this, but the GPU got it wrong: {stream:#?}");
+            }
+            (false, true) => {}
+            // A bad stream that did go wrong shows that the comparison can tell.
+            (false, false) => raced += 1,
+        }
+        match (errors > 0, violations > 0) {
+            (true, true) => both += 1,
+            (false, true) => only_checker += 1,
+            (false, false) => neither += 1,
+            (true, false) if is_reported_alone(&stream) => explained += 1,
+            (true, false) => {
+                missed += 1;
+                println!("seed {seed}: only the layer reports {stream:#?}\n{}", layer.device.last_message());
+            }
+        }
+    }
+    println!("on {}", layer.device.adapter_name());
+    println!("reported by both: {both}, only by the checker: {only_checker}, by neither: {neither}");
+    println!("only by the layer: {explained} for want of other resources' barriers, and {missed} for no known reason");
+    println!("accepted by the checker: {right} right on the GPU and {wrong} wrong. Refused, and wrong: {raced}");
+    // Streams of each sort have to come up, or else the comparison would say little.
+    if wrong == 0 && missed == 0 && both > streams / 10 && neither > streams / 20 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}

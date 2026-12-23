@@ -1,0 +1,41 @@
+-- D1: whatever is taken out to be freed had each timeline past the value that was recorded for it.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, inl, inr, leb, refl, true, ℕ, ◌&&◌, ◌≡◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from Rattle.rhi.specs use has_passed, ready
+from Rattle.rhi.types use deletion-Deletion as Deletion
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub IsIn : {T : Type 0} → T → List T → Type 0
+IsIn _ [] = ⊥
+IsIn it (first ∷ rest) = (it ≡ first) ⊎ IsIn it rest
+
+passed_each : (until reached : List ℕ) → has_passed until reached ≡ true → (timeline value : ℕ)
+    → get_elem? until timeline ≡ Some value → (now : ℕ) × (get_elem? reached timeline ≡ Some now) × (value ≤ now)
+passed_each [] _ _ _ _ never = absurd (grind only never)
+passed_each (_ ∷ _) [] never _ _ _ = absurd (grind only never)
+passed_each (first ∷ _) (now ∷ _) is zero value here = (now, refl, grind only (is, here))
+passed_each (_ ∷ until) (_ ∷ reached) is (suc timeline) value there =
+    passed_each until reached (grind only is) timeline value there
+
+pub freed_only_when_passed : {T : Type 0} (item : T) (reached : List ℕ) (waiting : List (Deletion T))
+    → IsIn item (ready reached waiting)
+    → (deletion : Deletion T) × (deletion.item ≡ item) × IsIn deletion waiting
+      × ((timeline value : ℕ) → get_elem? deletion.until timeline ≡ Some value
+        → (now : ℕ) × (get_elem? reached timeline ≡ Some now) × (value ≤ now))
+freed_only_when_passed _ _ [] never = elim never [ ]
+freed_only_when_passed {T} item reached (first ∷ rest) is =
+    go (has_passed first.until reached) refl is (freed_only_when_passed item reached rest)
+  where
+    go : (b : Bool) → has_passed first.until reached ≡ b
+        → IsIn item (cond b (first.item ∷ ready reached rest) (ready reached rest))
+        → (IsIn item (ready reached rest) → (deletion : Deletion T) × (deletion.item ≡ item) × IsIn deletion rest
+          × ((timeline value : ℕ) → get_elem? deletion.until timeline ≡ Some value
+            → (now : ℕ) × (get_elem? reached timeline ≡ Some now) × (value ≤ now)))
+        → (deletion : Deletion T) × (deletion.item ≡ item) × IsIn deletion (first ∷ rest)
+          × ((timeline value : ℕ) → get_elem? deletion.until timeline ≡ Some value
+            → (now : ℕ) × (get_elem? reached timeline ≡ Some now) × (value ≤ now))
+    go true passed (inl here) _ = (first, sym here, inl refl, passed_each first.until reached passed)
+    go true _ (inr later) again = let (it, same, among, each) = again later in (it, same, inr among, each)
+    go false _ later again = let (it, same, among, each) = again later in (it, same, inr among, each)

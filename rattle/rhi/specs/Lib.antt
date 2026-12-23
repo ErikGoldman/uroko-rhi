@@ -4,11 +4,12 @@ from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, false, leb, length, true, ℕ, ◌&&◌, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌≤◌, ◌⊎◌
 from Rattle.rhi.types use
-    Exhausted, Free, Live, Reserved, Retired, deletion-Deletion as Deletion, slots-Phase as Phase, slots-Slot as Slot
+    Exhausted, Free, Live, Reserved, Retired, deletion-Deletion as Deletion, capabilities-Capabilities as Capabilities, resource-TextureDesc as TextureDesc, slots-Phase as Phase, slots-Slot as Slot
 from native.List use get_elem?
 
 pub mod Ring
 pub from Ring use *
+pub mod Lemmas
 
 abbrev pub phase_of : Option Slot → Option Phase
 phase_of None = None
@@ -70,3 +71,14 @@ abbrev pub waiting : {T : Type 0} → (reached : List ℕ) → List (Deletion T)
 waiting _ [] = []
 waiting reached (first ∷ rest) =
     cond (has_passed first.until reached) (waiting reached rest) (first ∷ waiting reached rest)
+
+-- ---- Capabilities
+
+pub record TextureFits (can : Capabilities) (desc : TextureDesc) : Type 0 where
+  pub some_width : desc.width ≢ 0
+  pub some_height : desc.height ≢ 0
+  pub some_depth : desc.depth ≢ 0
+  pub some_mips : desc.mips ≢ 0
+  pub some_layers : desc.layers ≢ 0
+  pub layers_fit : desc.layers ≤ can.max_layers
+  pub mips_fit : desc.mips ≤ 32

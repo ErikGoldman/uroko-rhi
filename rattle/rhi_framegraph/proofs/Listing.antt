@@ -1,0 +1,71 @@
+-- Lemmas on lists, which cite no goal.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, None, Option, Some, [], length, refl, take, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌≡◌, ◌≤◌, ◌<◌, ◌∷◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use with_last
+from Rattle.rhi_framegraph.specs use
+    IsBehind, Planned, Table, joined, joins, new_part, new_parts, new_row, nothing, put_back, restored, starts, value_on,
+    with_value
+from Rattle.rhi.types use AsyncCompute, Graphics, Transfer, backend-QueueKind as QueueKind
+from Rattle.rhi_framegraph.types use
+    planner-Batch as Batch, planner-Pass as Pass, planner-PlannedPass as PlannedPass, planner-Signalled as Signalled, planner-Undo as Undo, tracked-Tracked as Tracked
+from native.List use get_elem?, set, set-set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub new_row_pushed : (mips : ℕ) → new_row mips ++ [ new_part ] ≡ new_row (suc mips)
+new_row_pushed zero = refl
+new_row_pushed (suc mips) = ap (λ l. new_part ∷ l) (new_row_pushed mips)
+
+pub new_parts_pushed : (layers mips : ℕ) → new_parts layers mips ++ [ new_row mips ] ≡ new_parts (suc layers) mips
+new_parts_pushed zero _ = refl
+new_parts_pushed (suc layers) mips = ap (λ l. new_row mips ∷ l) (new_parts_pushed layers mips)
+
+pub popped : {A : Type 0} (list : List A) {last : A} → get_elem? list (length list - 1) ≡ Some last
+    → list ≡ take (length list - 1) list ++ [ last ]
+popped list is = with_last list (length list - 1) (let most : length list ≤ suc (length list - 1) = omega in most) is
+
+pub restored_pushed : (resources : Table) (undo : List Undo) (last : Undo)
+    → restored resources (undo ++ [ last ]) ≡ restored (put_back resources last) undo
+restored_pushed _ [] _ = refl
+restored_pushed resources (first ∷ later) last = ap (λ r. put_back r first) (restored_pushed resources later last)
+
+pub set_back : {A : Type 0} (list : List A) (i : ℕ) (now : A) {was : A} → get_elem? list i ≡ Some was
+    → set (set list i now) i was ≡ list
+set_back [] _ _ never = absurd (grind only never)
+set_back (first ∷ rest) zero _ is = ap (λ x. x ∷ rest) (grind only is)
+set_back (first ∷ rest) (suc i) now is = ap (λ l. first ∷ l) (set_back rest i now is)
+
+-- A change that was noted is undone.
+pub undone : (old now : Table) (undo : List Undo) (id : ℕ) (put : Option Tracked) {was : Option Tracked}
+    → get_elem? old id ≡ Some was → now ≡ set old id put
+    → restored now (undo ++ [ record { id = id; before = was } ]) ≡ restored old undo
+undone old now undo id put {was} is changed =
+    restored_pushed now undo (record { id = id; before = was })
+      ∙ ap (λ r. restored r undo) (ap (λ r. set r id was) changed ∙ set_back old id put is)
+
+pub moved_over : {A : Type 0} (done : List A) (first : A) (rest : List A)
+    → (done ++ [ first ]) ++ rest ≡ done ++ (first ∷ rest)
+moved_over done first rest = append_assoc done [ first ] rest
+
+value_grows : (signalled : Signalled) (on : QueueKind) (value : ℕ) → value ≡ value_on signalled on + 1
+    → IsBehind signalled (with_value signalled on value)
+value_grows _ Graphics _ is = (omega only is, omega, omega)
+value_grows _ AsyncCompute _ is = (omega, omega only is, omega)
+value_grows _ Transfer _ is = (omega, omega, omega only is)
+
+pub planned_grows : {table : Table} {first : Signalled} {done : List Pass} {now : Table} {signalled : Signalled}
+    {batches : List Batch}
+    → Planned table first done now signalled batches → IsBehind first signalled
+planned_grows nothing = (omega, omega, omega)
+planned_grows (joins _ planned _) = planned_grows planned
+planned_grows (starts {signalled_now = middle} {batch = batch} pass planned new _ _) =
+    let (graphics, compute, transfer) = planned_grows planned in
+    let (graphics', compute', transfer') = value_grows middle pass.queue batch.signal.value new.value_is in
+    (omega only (graphics, graphics'), omega only (compute, compute'), omega only (transfer, transfer'))
+
+pub joined_pushed : (done : List (List PlannedPass)) (last : List PlannedPass)
+    → joined (done ++ [ last ]) ≡ joined done ++ last
+joined_pushed [] last = append-nil last
+joined_pushed (first ∷ rest) last =
+    ap (λ l. first ++ l) (joined_pushed rest last) ∙ sym (append_assoc first (joined rest) last)

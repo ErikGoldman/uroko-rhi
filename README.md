@@ -1,0 +1,74 @@
+# Uroko RHI
+
+A bindless-first rendering interface in [Rattle](https://github.com/anthropics/rattle), with a Vulkan backend and a
+frame graph whose barriers are proved free of hazards. [SPEC.md](SPEC.md) has the design, the synchronization model and
+what is and isn't proved.
+
+## What a frame looks like
+
+```rust
+let gpu = Arc::new(Gpu::new(Vulkan::open(&OpenOptions::DEFAULT)?)?);
+let mut frames = Frames::new(gpu.clone(), 2, STAGING_BYTES)?;
+
+// Each pass says what it uses. The planner orders the passes on their queues, and gives the barriers and waits.
+let passes = [
+    Pass { queue: QueueKind::AsyncCompute, uses: vec![Use { resource: particles, access: Access::ShaderWrite(Stages::COMPUTE) }] },
+    Pass { queue: QueueKind::Graphics, uses: vec![Use { resource: particles, access: Access::ShaderRead(Stages::VERTEX) }, target] },
+];
+
+// On one thread:
+frames.run(&passes, &mut recorder)?;
+
+// Or on the engine's own threads, with up to 8 passes in each list:
+let (groups, outline) = frames.begin(&passes, 8)?;
+let recorded = jobs.map(groups, |group| group.record(&mut Recorder::new()));
+frames.submit(outline, recorded)?;
+
+frames.next()?;
+```
+
+- **Resources** are made on any thread by `Gpu`, and named by handles that go stale once they are destroyed. A texture's
+  or sampler's index is also its place in the bindless tables, which shaders reach by `import bindless`
+  ([bindless.slang](rattle/shaders/bindless.slang)). Buffers are reached by `Gpu::buffer_address`.
+- **Memory that the CPU maps** is written and read through `Frames::write_buffer` and `read_buffer`, which refuse while
+  the GPU may use it. `upload_buffer` and `upload_texture` fill everything else, and give an `UploadTicket`.
+- **Pipelines** have a handle at once, and compile on whichever thread calls `compile_graphics` or `compile_compute`.
+  `graphics_or` gives a fallback until then. `UsedPipelines` lists what to compile before a level starts.
+- **What a device can do** beyond the hardware floor is in `Capabilities`. `Backend::adapters` lists the GPUs.
+
+`features/` uses each kind of texture and pipeline once, `gpu_driven/` draws what the GPU chooses, and `presenting/`
+shows a window.
+
+## Crates
+
+| Crate | Contents |
+|---|---|
+| `rhi` | The interface, handles and slot tables, and the deletion queue |
+| `rhi_framegraph` | The planner, the frame loop, uploads and surfaces |
+| `rhi_model` | The synchronization model, its checker and its theorems |
+| `rhi_semantics` | What the interface's accesses and barriers mean in the model |
+| `rhi_vulkan`, `vk_shim` | The Vulkan backend, and the C that calls Vulkan |
+| `rhi_null` | A backend without a GPU, which runs each submission through the checker |
+| `window`, `window_shim` | A window to draw to |
+| `differential` | Compares the checker with Khronos's validation on random streams |
+
+## Building
+
+You need x86-64 Linux with AVX2, Bazelisk installed as `bazel`, and a checkout of Rattle at commit
+`3237c1496bb7566637d2bacf51c67d8c984d4e56` with its compiler at `rattle/build/rattle`. Bootstrapping that compiler takes
+hours. [The CI workflow](.github/workflows/ci.yml) shows how to fetch a community build and check its hash instead.
+
+Name the checkout's `rattle` folder in `rattle/user.bazelrc`, which Git ignores:
+
+```
+common --override_module=rattle=/path/to/checkout/rattle
+```
+
+Then, from `rattle/`:
+
+```sh
+bazel test //...            # proves every crate, and runs the tests that need no GPU
+bazel test //:vulkan_tests  # runs the rest on whatever Vulkan driver there is, under Khronos's validation
+bazel test //wsl_gpu:adapter_0  # the same on the first GPU of a Windows host, from WSL
+bazel run //rhi_framegraph:rhi_framegraph.dev  # rechecks one crate's proofs as you edit it
+```

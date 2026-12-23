@@ -6,29 +6,29 @@ use std::vec::Vec;
 
 use rhi::backend::{Device, DeviceError, QueueKind};
 use rhi::deletion::DeletionQueue;
-use rhi::command::TextureView;
-use rhi::resource::{Buffer, Handle, ResourceRange, Texture, TextureRange};
+use rhi::command::TextureRegion;
+use rhi::resource::{Buffer, Handle, Texture};
 
-use crate::execute::{execute, Recorder};
 use crate::gpu::{Change, Gpu, Object};
 use crate::planner::{timeline_of, Pass, PlanError, Planner, Signalled};
-use crate::uploads::{AfterUploads, Staging, Upload, UploadError, UploadTicket};
-
-/// Every mip or layer.
-const ALL: u32 = u32::MAX;
+use crate::recording::{split, submit, Group, Outline, Pools, Recorded, Recorder};
+use crate::tracked::{HostAccess, HostError};
+use crate::uploads::{Staging, Upload, UploadError, UploadTicket};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FrameError {
     /// The passes don't make a valid frame, so nothing was recorded.
     Plan(PlanError),
+    /// An upload can't be done, for instance because its destination was destroyed. It is dropped, and nothing was
+    /// recorded, so `run` or `begin` can be called again.
+    Upload(PlanError),
     Device(DeviceError),
 }
 
 /// What a frame needs to itself until the GPU is done with it.
 #[derive(Drop)]
 struct Slot<Pool> {
-    /// One for each queue, by `timeline_of`.
-    pools: [Pool; 3],
+    pools: Pools<Pool>,
     staging: Staging,
     /// The last values that the frame signalled.
     end: Signalled,
@@ -75,14 +75,41 @@ impl<D: Device + Drop> Frames<D> {
         to: Handle<Buffer>,
         offset: u64,
     ) -> Result<UploadTicket, UploadError> {
+        self.claim_staging()?;
         let upload = self.current.staging.upload_buffer(&self.gpu, bytes, to, offset)?;
         Ok(self.schedule(upload))
     }
 
-    /// Fills one mip of one layer, before the passes of the next `run`.
-    pub fn upload_texture(&mut self, bytes: &[u8], to: TextureView) -> Result<UploadTicket, UploadError> {
+    /// Fills the region, before the passes of the next `run`. It takes `Format::copy_bytes` bytes.
+    pub fn upload_texture(&mut self, bytes: &[u8], to: TextureRegion) -> Result<UploadTicket, UploadError> {
+        self.claim_staging()?;
         let upload = self.current.staging.upload_texture(&self.gpu, bytes, to)?;
         Ok(self.schedule(upload))
+    }
+
+    /// The planner treats the staging memory as a whole, so once a `run` copies from it, it is the GPU's until the frame
+    /// comes around again.
+    fn claim_staging(&mut self) -> Result<(), UploadError> {
+        self.apply_changes();
+        match self.planner.touch_from_host(self.current.staging.buffer(), HostAccess::Write) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(UploadError::AlreadyRan),
+        }
+    }
+
+    /// Changes a buffer that the CPU can map, once no frame may still use it. After the GPU wrote it, that takes a pass
+    /// that uses it as `Access::HostRead`.
+    pub fn write_buffer(&mut self, buffer: Handle<Buffer>, offset: u64, bytes: &[u8]) -> Result<(), HostError> {
+        self.apply_changes();
+        self.planner.touch_from_host(buffer, HostAccess::Write)?;
+        self.gpu.device.write_buffer(buffer.key.index, offset, bytes).map_err(HostError::Device)
+    }
+
+    /// As `write_buffer`. `finish` or enough calls of `next` wait for the frame that wrote the buffer.
+    pub fn read_buffer(&mut self, buffer: Handle<Buffer>, offset: u64, bytes: &mut [u8]) -> Result<(), HostError> {
+        self.apply_changes();
+        self.planner.touch_from_host(buffer, HostAccess::Read)?;
+        self.gpu.device.read_buffer(buffer.key.index, offset, bytes).map_err(HostError::Device)
     }
 
     /// The next `run` starts with all of the uploads, so they are the transfer queue's next submission.
@@ -94,9 +121,22 @@ impl<D: Device + Drop> Frames<D> {
         UploadTicket { value }
     }
 
-    /// Plans the uploads and the passes, records them and submits them. If it gives `FrameError::Plan`, the uploads
-    /// stay for the next call.
+    /// Plans the uploads and the passes, records them on this thread and submits them. After
+    /// `FrameError::Plan`, the uploads stay for the next call.
     pub fn run<R: Recorder<D::List>>(&mut self, passes: &[Pass], recorder: &mut R) -> Result<(), FrameError> {
+        let (groups, outline) = self.begin(passes, usize::MAX)?;
+        let mut recorded = Vec::new();
+        for group in groups {
+            recorded.push(group.record(recorder));
+        }
+        self.submit(outline, recorded).map_err(FrameError::Device)
+    }
+
+    /// As `run`, but leaves the recording to the caller, who may give each group to another thread. A group has at most
+    /// `most` passes.
+    ///
+    /// Then `submit` takes the outline and all of the groups. No other call of this frame loop may come in between.
+    pub fn begin(&mut self, passes: &[Pass], most: usize) -> Result<(Vec<Group<D>>, Outline<D>), FrameError> {
         self.apply_changes();
         let mut all = Vec::new();
         for upload in &self.uploads {
@@ -105,14 +145,25 @@ impl<D: Device + Drop> Frames<D> {
         all.extend_from_slice(passes);
         let plan = match self.planner.plan(&all) {
             Ok(plan) => plan,
-            Err(error) => return Err(FrameError::Plan(error)),
+            Err(error) => return Err(self.explain(error)),
         };
         let uploads = std::mem::replace(&mut self.uploads, Vec::new());
-        let mut recorder = AfterUploads { uploads: &uploads, recorder };
-        match execute(&self.gpu.device, &mut self.current.pools, &all, plan, &mut recorder) {
-            Ok(()) => Ok(()),
-            Err(error) => Err(FrameError::Device(error)),
+        split(&self.gpu.device, &mut self.current.pools, &all, plan, uploads, most).map_err(FrameError::Device)
+    }
+
+    /// The uploads come before the caller's passes.
+    fn explain(&mut self, error: PlanError) -> FrameError {
+        match error.pass().checked_sub(self.uploads.len()) {
+            Some(own) => FrameError::Plan(error.of(own)),
+            None => {
+                self.uploads.remove(error.pass());
+                FrameError::Upload(error)
+            }
         }
+    }
+
+    pub fn submit(&mut self, outline: Outline<D>, recorded: Vec<Recorded<D>>) -> Result<(), DeviceError> {
+        submit(&self.gpu.device, &mut self.current.pools, outline, recorded)
     }
 
     /// Goes on to the next frame. It waits for the oldest one's work, takes over its memory, and frees what no frame
@@ -120,10 +171,8 @@ impl<D: Device + Drop> Frames<D> {
     pub fn next(&mut self) -> Result<(), DeviceError> {
         self.apply_changes();
         let end = self.planner.assigned();
-        for object in &self.destroyed {
-            self.deletions.push(*object, &values_of(end));
-        }
-        self.destroyed.clear();
+        let destroyed = std::mem::replace(&mut self.destroyed, Vec::new());
+        delete_after(&mut self.deletions, destroyed, end);
         self.current.end = end;
 
         if let Some(oldest) = self.earlier.pop_front() {
@@ -131,10 +180,8 @@ impl<D: Device + Drop> Frames<D> {
             self.earlier.push_back(finished);
         }
         wait_for(&self.gpu.device, self.current.end)?;
-        for pool in &mut self.current.pools {
-            self.gpu.device.reset_pool(pool)?;
-        }
-        self.current.staging.reuse();
+        self.planner.note_waited(self.current.end);
+        reuse(&self.gpu.device, &mut self.current)?;
         self.gpu.wake_sleepers()?;
         self.free_what_is_done()
     }
@@ -163,11 +210,18 @@ impl<D: Device + Drop> Frames<D> {
     fn apply_changes(&mut self) {
         for change in self.gpu.take_changes() {
             match change {
-                Change::BufferCreated(buffer, desc) => self.planner.track_buffer(buffer, &desc),
-                Change::TextureCreated(texture, desc) => self.planner.track_texture(texture, desc.mips, desc.layers),
+                Change::BufferCreated(buffer, desc, is_filled) => {
+                    self.planner.track_buffer(buffer, &desc);
+                    if is_filled && self.planner.touch_from_host(buffer, HostAccess::Write).is_err() {
+                        unreachable!()
+                    }
+                }
+                Change::TextureCreated(texture, desc) => self.planner.track_texture(texture, &desc),
                 Change::Destroyed(object) => {
-                    if let Some(range) = whole(object) {
-                        self.planner.forget(range);
+                    match object {
+                        Object::Buffer(buffer) => self.planner.forget_buffer(buffer),
+                        Object::Texture(texture) => self.planner.forget_texture(texture),
+                        _ => {}
                     }
                     self.destroyed.push(object);
                 }
@@ -176,46 +230,65 @@ impl<D: Device + Drop> Frames<D> {
     }
 
     fn free_what_is_done(&mut self) -> Result<(), DeviceError> {
-        let device = &self.gpu.device;
-        let reached = [
-            device.reached(timeline_of(QueueKind::Graphics))?,
-            device.reached(timeline_of(QueueKind::AsyncCompute))?,
-            device.reached(timeline_of(QueueKind::Transfer))?,
-        ];
+        let reached = values_of(reached_by(&self.gpu.device)?);
         for object in self.deletions.collect(&reached) {
-            self.gpu.free(object);
+            if self.gpu.is_busy(object) {
+                // The GPU never used it, so any later frame will do.
+                self.destroyed.push(object);
+            } else {
+                self.gpu.free(object);
+            }
         }
         Ok(())
     }
 }
 
 fn new_slot<D: Device + Drop>(gpu: &Gpu<D>, staging: u64) -> Result<Slot<D::Pool>, DeviceError> {
-    let device = &gpu.device;
-    let graphics = device.create_pool(QueueKind::Graphics)?;
-    let compute = device.create_pool(QueueKind::AsyncCompute)?;
-    let transfer = device.create_pool(QueueKind::Transfer)?;
-    let end = Signalled { graphics: 0, async_compute: 0, transfer: 0 };
-    Ok(Slot { pools: [graphics, compute, transfer], staging: Staging::new(gpu, staging)?, end })
+    Ok(Slot { pools: Pools::new(), staging: Staging::new(gpu, staging)?, end: Signalled::NONE })
+}
+
+/// The values that each timeline has passed.
+fn reached_by<D: Device>(device: &D) -> Result<Signalled, DeviceError>
+    ensures { (now : _) → result ≡ Ok now → specs.AllPassed (D-Device.Passed device.now) now }
+{
+    Ok(Signalled {
+        graphics: device.reached(timeline_of(QueueKind::Graphics))?,
+        async_compute: device.reached(timeline_of(QueueKind::AsyncCompute))?,
+        transfer: device.reached(timeline_of(QueueKind::Transfer))?,
+    })
+}
+
+/// Has the objects wait for all of the work that is planned so far, which is all that may use them.
+fn delete_after(deletions: &mut DeletionQueue<Object>, destroyed: Vec<Object>, end: Signalled)
+    ensures {
+        deletions.new.waiting ≡ deletions.old.waiting ++ specs.each_until (specs.values_of end) destroyed
+    }
+{
+    for object in destroyed {
+        deletions.push(object, &values_of(end));
+    }
 }
 
 /// By `timeline_of`.
-fn values_of(signalled: Signalled) -> [u64; 3] {
+fn values_of(signalled: Signalled) -> [u64; 3]
+    ensures { result ≡ specs.values_of signalled }
+{
     [signalled.graphics, signalled.async_compute, signalled.transfer]
 }
 
-fn wait_for<D: Device>(device: &D, end: Signalled) -> Result<(), DeviceError> {
+/// Takes back the memory of a frame that the GPU is done with.
+fn reuse<D: Device>(device: &D, slot: &mut Slot<D::Pool>) -> Result<(), DeviceError>
+    requires { specs.AllPassed (D-Device.Passed device.now) slot.old.end }
+{
+    slot.pools.reset(device)?;
+    slot.staging.reuse();
+    Ok(())
+}
+
+fn wait_for<D: Device>(device: &D, end: Signalled) -> Result<(), DeviceError>
+    ensures { result ≡ Ok tt → specs.AllPassed (D-Device.Passed device.now) end }
+{
     device.wait(timeline_of(QueueKind::Graphics), end.graphics)?;
     device.wait(timeline_of(QueueKind::AsyncCompute), end.async_compute)?;
     device.wait(timeline_of(QueueKind::Transfer), end.transfer)
-}
-
-/// The memory that the planner tracks, which only these have.
-fn whole(object: Object) -> Option<ResourceRange> {
-    match object {
-        Object::Buffer(buffer) => Some(ResourceRange::Buffer(buffer)),
-        Object::Texture(texture) => {
-            Some(ResourceRange::Texture(TextureRange { texture, first_mip: 0, mips: ALL, first_layer: 0, layers: ALL }))
-        }
-        _ => None,
-    }
 }

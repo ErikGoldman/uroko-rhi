@@ -1,6 +1,6 @@
 //! Checks a command stream, however long, against the state that it has left so far.
 
-use crate::stream::{Command, Range, Subresource};
+use crate::stream::{Barrier, Command, Range, Subresource};
 use crate::subresource::State;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,6 +73,16 @@ impl Checker {
             Some(violation) => Err(violation),
             None => Ok(()),
         }
+    }
+
+    /// Whether the barrier, which hasn't run yet, would do nothing for any of its range.
+    pub fn is_redundant(&self, barrier: &Barrier) -> bool {
+        for state in &self.subresources {
+            if barrier.range.covers(state.at) && !state.has_no_use_for(barrier) {
+                return false;
+            }
+        }
+        true
     }
 
     /// What doesn't depend on any one subresource.

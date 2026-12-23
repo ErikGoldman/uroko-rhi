@@ -1,17 +1,30 @@
 mod frames;
 mod random;
 
+use std::sync::Arc;
+use std::thread;
 use std::vec::Vec;
 
-use rhi::backend::{Backend, Device, QueueKind};
+use rhi::backend::{Backend, OpenOptions, QueueKind};
 use rhi::command::{Access, LoadOp, Stages, Use};
-use rhi::resource::{Buffer, BufferDesc, Format, Handle, ResourceRange, Texture, TextureDesc, TextureRange};
+use rhi::resource::{Buffer, BufferDesc, Format, Handle, ResourceRange, Texture, TextureDesc, TextureKind, TextureRange};
 use rhi::slots::Key;
-use rhi_framegraph::{execute, Pass, Plan, PlanError, Planner, Recorder};
-use rhi_null::{Null, NullDevice, NullList, NullPool};
+use rhi_framegraph::{FrameError, Frames, Gpu, Pass, Plan, PlanError, Planner, Recorder};
+use rhi_null::{Null, NullDevice, NullList};
 
 const MIPS: u32 = 3;
 const LAYERS: u32 = 2;
+const DESC: TextureDesc = TextureDesc {
+    kind: TextureKind::Flat,
+    width: 8,
+    height: 8,
+    depth: 1,
+    mips: MIPS,
+    layers: LAYERS,
+    samples: 1,
+    format: Format::Rgba8Unorm,
+    storage: true,
+};
 
 fn buffer(slot: u32) -> Handle<Buffer> {
     Handle::new(Key { index: slot, generation: 0 })
@@ -51,40 +64,42 @@ fn is_by_shader(access: Access) -> bool {
 
 #[derive(Drop)]
 struct World {
-    device: NullDevice,
-    pools: [NullPool; 3],
-    planner: Planner,
+    gpu: Arc<Gpu<NullDevice>>,
+    frames: Frames<NullDevice>,
 }
 
 impl World {
     /// Two buffers and two textures, in the slots 0 and 1.
     fn new() -> World {
-        let Ok(device) = Null::open() else { panic!("the null device always opens") };
-        let mut planner = Planner::new();
+        let Ok(device) = Null::open(&OpenOptions::DEFAULT) else { panic!("the null device always opens") };
+        let Ok(gpu) = Gpu::new(device) else { panic!("the null device never fails") };
         for slot in 0..2 {
-            let desc = BufferDesc { size: 64, host_visible: false };
-            let _ = device.create_buffer(slot, &desc);
-            planner.track_buffer(buffer(slot), &desc);
-            let format = Format::Rgba8Unorm;
-            let desc = TextureDesc { width: 8, height: 8, mips: MIPS, layers: LAYERS, format, storage: true };
-            let _ = device.create_texture(slot, &desc);
-            planner.track_texture(texture(slot), MIPS, LAYERS);
+            assert!(gpu.create_buffer(&BufferDesc { size: 64, host_visible: false }) == Ok(buffer(slot)));
+            assert!(gpu.create_texture(&DESC) == Ok(texture(slot)));
         }
-        let pool = |queue: QueueKind| match device.create_pool(queue) {
-            Ok(pool) => pool,
-            Err(_) => panic!("the null device always has room"),
-        };
-        let pools = [pool(QueueKind::Graphics), pool(QueueKind::AsyncCompute), pool(QueueKind::Transfer)];
-        World { device, pools, planner }
+        let gpu = Arc::new(gpu);
+        let Ok(frames) = Frames::new(gpu.clone(), 2, 64) else { panic!("the null device never fails") };
+        World { gpu, frames }
     }
 
-    /// Prints any hazard, with the frame that has it.
+    /// Records each group on a thread of its own, and submits them in the opposite order. Prints any hazard, with the
+    /// frame that has it.
     #[unconfined]
     fn run(&mut self, passes: &[Pass]) -> Result<(), PlanError> {
-        let plan = self.planner.plan(passes)?;
-        let done = execute(&self.device, &mut self.pools, passes, plan, &mut Touches { passes });
-        assert!(done.is_ok());
-        let violations = self.device.violations();
+        let (groups, outline) = match self.frames.begin(passes, 2) {
+            Ok(begun) => begun,
+            Err(FrameError::Plan(error)) => return Err(error),
+            Err(_) => panic!("the null device never fails"),
+        };
+        let mut recorded = Vec::new();
+        for group in groups {
+            let passes = passes.to_vec();
+            let recording = thread::spawn(move || group.record(&mut Touches { passes: &passes }));
+            recorded.insert(0, recording.join());
+        }
+        assert!(self.frames.submit(outline, recorded).is_ok());
+        assert!(self.frames.next().is_ok());
+        let violations = self.gpu.device().violations();
         if !violations.is_empty() {
             eprintln!("{:?} in:", violations[0]);
             for pass in passes {
@@ -146,7 +161,7 @@ fn one_barrier_serves_all_the_readers_that_follow() {
 #[test]
 fn a_whole_texture_takes_one_barrier() {
     let mut planner = Planner::new();
-    planner.track_texture(texture(0), MIPS, LAYERS);
+    planner.track_texture(texture(0), &DESC);
     let whole = Use { resource: mips(texture(0), 0, MIPS), access: Access::CopyDst };
     let Ok(plan) = planner.plan(&[pass(QueueKind::Transfer, &[whole])]) else { panic!("the frame is valid") };
     assert!(barrier_counts(&plan) == [1]);
@@ -178,4 +193,64 @@ fn invalid_frames_are_refused() {
     assert!(world.run(&[pass(graphics, &[write]), pass(graphics, &[read, write])]) == Err(PlanError::UsedTwice { pass: 1 }));
     let unknown = Use { resource: ResourceRange::Buffer(buffer(9)), access: Access::CopyDst };
     assert!(world.run(&[pass(graphics, &[unknown])]) == Err(PlanError::Unknown { pass: 0 }));
+}
+
+#[test]
+#[unconfined]
+fn uses_that_no_queue_or_resource_has_are_refused() {
+    let mut world = World::new();
+    let whole = mips(texture(0), 0, MIPS);
+    let of_buffer = |access: Access| Use { resource: ResourceRange::Buffer(buffer(0)), access };
+    let of_texture = |access: Access| Use { resource: whole, access };
+    let unsupported = Err(PlanError::Unsupported { pass: 0 });
+    let target = Access::RenderTarget(LoadOp::Clear);
+    assert!(world.run(&[pass(QueueKind::Transfer, &[of_texture(target)])]) == unsupported);
+    assert!(world.run(&[pass(QueueKind::Graphics, &[of_buffer(target)])]) == unsupported);
+    assert!(world.run(&[pass(QueueKind::AsyncCompute, &[of_texture(Access::ShaderWrite(Stages::FRAGMENT))])]) == unsupported);
+    assert!(world.run(&[pass(QueueKind::Graphics, &[of_texture(Access::HostRead)])]) == unsupported);
+    assert!(world.run(&[pass(QueueKind::Graphics, &[of_buffer(Access::HostRead)])]) == unsupported);
+    // This texture is neither for depth nor a surface's.
+    let depth = Access::DepthWrite(LoadOp::Clear);
+    assert!(world.run(&[pass(QueueKind::Graphics, &[of_texture(depth)])]) == unsupported);
+    let write = pass(QueueKind::Graphics, &[of_texture(Access::CopyDst)]);
+    let present = pass(QueueKind::Graphics, &[of_texture(Access::Present)]);
+    assert!(world.run(&[write, present]) == Err(PlanError::Unsupported { pass: 1 }));
+    let beyond = Use { resource: mips(texture(0), 1, MIPS), access: Access::CopyDst };
+    assert!(world.run(&[pass(QueueKind::Graphics, &[beyond])]) == Err(PlanError::OutOfRange { pass: 0 }));
+}
+
+#[test]
+#[unconfined]
+fn a_refused_frame_leaves_no_trace() {
+    let mut world = World::new();
+    let whole = mips(texture(0), 0, MIPS);
+    let write = Use { resource: whole, access: Access::CopyDst };
+    let undefined = Use { resource: mips(texture(1), 0, 1), access: Access::CopySrc };
+    let graphics = QueueKind::Graphics;
+    let frame = [pass(graphics, &[write]), pass(graphics, &[write]), pass(graphics, &[undefined])];
+    assert!(world.run(&frame) == Err(PlanError::ReadsUndefined { pass: 2 }));
+    // The first two passes never ran, so there is still nothing to read.
+    let read = Use { resource: whole, access: Access::CopySrc };
+    assert!(world.run(&[pass(graphics, &[read])]) == Err(PlanError::ReadsUndefined { pass: 0 }));
+    assert!(world.run(&[pass(graphics, &[write]), pass(graphics, &[read])]) == Ok(()));
+}
+
+#[test]
+#[unconfined]
+fn no_barrier_between_passes_is_redundant() {
+    let mut world = World::new();
+    let whole = |access: Access| Use { resource: mips(texture(0), 0, MIPS), access };
+    let graphics = QueueKind::Graphics;
+    let compute = Access::ShaderReadWrite(Stages::COMPUTE);
+    let frame = [
+        pass(graphics, &[whole(Access::CopyDst)]),
+        pass(graphics, &[whole(Access::ShaderRead(Stages::VERTEX))]),
+        pass(graphics, &[whole(Access::ShaderRead(Stages::FRAGMENT))]),
+        pass(graphics, &[whole(compute)]),
+        pass(graphics, &[whole(compute)]),
+    ];
+    for _frame in 0..3 {
+        assert!(world.run(&frame) == Ok(()));
+    }
+    assert!(world.gpu.device().redundant_barriers() == 0);
 }

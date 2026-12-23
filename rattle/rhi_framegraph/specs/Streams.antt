@@ -1,0 +1,111 @@
+-- The command stream that a plan stands for, in the model's vocabulary, and what a pass may do in it.
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌++◌, ◌≡◌, ◌∷◌, ◌⊎◌
+from Rattle.rhi.types use
+    HostRead, Present, Undefined, backend-QueueKind as QueueKind, backend-Wait as Wait, command-Access as Access,
+    command-Barrier as Barrier, command-Use as Use
+from Rattle.rhi_framegraph.specs.Parts use gpu_writes
+from Rattle.rhi_framegraph.types use
+    planner-Batch as Batch, planner-Pass as Pass, planner-PlannedPass as PlannedPass
+from Rattle.rhi_model.specs.Ordering use History
+from Rattle.rhi_model.specs.Planning use IsPartOf
+use Rattle.rhi_model.specs.Planning as rules
+from Rattle.rhi_model.specs.State use covers, writes
+use Rattle.rhi_model.types as model
+from Rattle.rhi_semantics.specs use barrier, is_image, meaning, queue, range, wait_stages
+from native.List use get_elem?
+
+-- ---- The stream
+
+-- The history once more commands have run, the first of them first.
+abbrev pub onto : List model.stream-Command → History → History
+onto [] history = history
+onto (command ∷ later) history = onto later (command ∷ history)
+
+abbrev pub waits_of : QueueKind → List Wait → List model.stream-Command
+waits_of _ [] = []
+waits_of on (wait ∷ rest) = model.Wait (queue on) wait.timeline wait.value (wait_stages wait.scope) ∷ waits_of on rest
+
+abbrev pub barriers_of : QueueKind → List Barrier → List model.stream-Command
+barriers_of _ [] = []
+barriers_of on (first ∷ rest) = model.Barrier (barrier (queue on) first) ∷ barriers_of on rest
+
+abbrev pub accesses_of : List model.stream-Access → List model.stream-Command
+accesses_of [] = []
+accesses_of (first ∷ rest) = model.Access first ∷ accesses_of rest
+
+-- The accesses that the commands of each of the frame's passes make.
+abbrev pub Made : Type 0
+Made = (pass : ℕ) → List model.stream-Access
+
+abbrev pub passes_of : QueueKind → Made → List PlannedPass → List model.stream-Command
+passes_of _ _ [] = []
+passes_of on made (first ∷ rest) =
+    (barriers_of on first.barriers ++ accesses_of (made first.pass)) ++ passes_of on made rest
+
+abbrev pub batch_of : Made → Batch → List model.stream-Command
+batch_of made batch = (model.Submit (queue batch.queue) ∷ waits_of batch.queue batch.waits)
+    ++ (passes_of batch.queue made batch.passes
+      ++ [ model.Signal (queue batch.queue) batch.signal.timeline batch.signal.value ])
+
+abbrev pub batches_of : Made → List Batch → List model.stream-Command
+batches_of _ [] = []
+batches_of made (first ∷ rest) = batch_of made first ++ batches_of made rest
+
+-- ---- What a pass may do
+
+abbrev pub use_of : Access → rules.Use
+use_of access =
+    record { stages = (meaning access).stages; access = (meaning access).access; layout = (meaning access).layout }
+
+abbrev pub NoneCovers : model.stream-Subresource → List model.stream-Access → Type 0
+NoneCovers _ [] = ⊤
+NoneCovers at (first ∷ rest) = (covers first.range at ≡ false) × NoneCovers at rest
+
+-- Any number of reads, each a part of what the pass said.
+abbrev pub OnlyThese : model.stream-Subresource → QueueKind → Use → List model.stream-Access → Type 0
+OnlyThese _ _ _ [] = ⊤
+OnlyThese at on used (first ∷ rest) =
+    (covers first.range at ≡ true → IsPartOf at (is_image used.resource) (queue on) (use_of used.access) first)
+      × OnlyThese at on used rest
+
+-- One write, since nothing would order two.
+pub record WritesOnce (at : model.stream-Subresource) (on : QueueKind) (used : Use) (made : List model.stream-Access)
+    : Type 0 where
+  pub before : List model.stream-Access
+  pub write : model.stream-Access
+  pub after : List model.stream-Access
+  pub made_is : made ≡ before ++ (write ∷ after)
+  pub none_before : NoneCovers at before
+  pub none_after : NoneCovers at after
+  pub is_part : IsPartOf at (is_image used.resource) (queue on) (use_of used.access) write
+  pub does_write : writes write ≡ true
+
+-- The commands of the pass touch nothing for these. The window and the CPU do.
+abbrev pub is_handover : Access → Bool
+is_handover HostRead = true
+is_handover Present = true
+is_handover Undefined = true
+is_handover _ = false
+
+abbrev pub Follows : model.stream-Subresource → QueueKind → Use → List model.stream-Access → Type 0
+Follows at on used made = cond (gpu_writes used.access) (WritesOnce at on used made)
+    (cond (is_handover used.access) (NoneCovers at made) (OnlyThese at on used made))
+
+abbrev pub covers_any : List Use → model.stream-Subresource → Bool
+covers_any [] _ = false
+covers_any (used ∷ rest) at = cond (covers (range used.resource) at) true (covers_any rest at)
+
+abbrev pub EachFollows : model.stream-Subresource → QueueKind → List Use → List model.stream-Access → Type 0
+EachFollows _ _ [] _ = ⊤
+EachFollows at on (used ∷ rest) made =
+    (covers (range used.resource) at ≡ true → Follows at on used made) × EachFollows at on rest made
+
+-- The pass does what it said that it would, and touches nothing else.
+pub record Performs (at : model.stream-Subresource) (pass : Pass) (made : List model.stream-Access) : Type 0 where
+  pub each : EachFollows at pass.queue pass.uses made
+  pub nothing_else : covers_any pass.uses at ≡ false → NoneCovers at made
+
+abbrev pub PerformsAll : model.stream-Subresource → List Pass → Made → Type 0
+PerformsAll at passes made =
+    (index : ℕ) (pass : Pass) → get_elem? passes index ≡ Some pass → Performs at pass (made index)

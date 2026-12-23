@@ -1,0 +1,61 @@
+-- Everything that happens to a part of a resource, from when the planner is told of it, in terms of what the planner's
+-- functions promise. `Lemmas.Safety` shows that no such history has a hazard.
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], eqb, false, true, ℕ, ◌%◌, ◌*◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌
+from Rattle.rhi.types use backend-QueueKind as QueueKind
+from Rattle.rhi_framegraph.specs.Parts use timeline_of, value_on
+from Rattle.rhi_framegraph.specs.Planning use HostStep, IsBehind, Plans, planner_waited, tracking
+from Rattle.rhi_framegraph.specs.Resources use new_parts
+from Rattle.rhi_framegraph.specs.Streams use Made, PerformsAll, batches_of, onto
+from Rattle.rhi_framegraph.types use
+    Read, Write, planner-Pass as Pass, planner-Plan as Plan, planner-Planner as Planner, planner-Signalled as Signalled,
+    tracked-HostAccess as HostAccess, tracked-Tracked as Tracked
+from Rattle.rhi_model.specs.Ordering use History
+from Rattle.rhi_model.specs.Planning use IsPartOf, host_use
+from Rattle.rhi_model.specs.State use HOST_STAGE, READ_ACCESS, covers, meets, writes
+use Rattle.rhi_model.types as model
+from native.List use get_elem?
+
+-- `rhi_semantics` numbers images oddly and buffers evenly.
+abbrev pub is_odd : ℕ → Bool
+is_odd number = eqb (number % 2) 1
+
+pub record IsNew (at : model.stream-Subresource) (tracked : Tracked) : Type 0 where
+  pub layers : ℕ
+  pub mips : ℕ
+  pub in_layers : at.layer < layers
+  pub in_mips : at.mip < mips
+  pub image_is : tracked.is_image ≡ is_odd at.resource
+  pub only_buffers : tracked.host_visible ≡ true → tracked.is_image ≡ false
+  pub layers_are : tracked.layers ≡ new_parts layers mips
+
+-- The CPU makes no other kind of access than it said, and only of this buffer.
+pub record Touches (at : model.stream-Subresource) (slot : ℕ) (kind : HostAccess) (access : model.stream-Access)
+    : Type 0 where
+  pub elsewhere : slot * 2 ≢ at.resource → covers access.range at ≡ false
+  pub here : slot * 2 ≡ at.resource → IsPartOf at false model.Host host_use access
+  pub stage : access.stages ≡ HOST_STAGE
+  pub reads : kind ≡ Read → writes access ≡ false
+  pub writes_only : kind ≡ Write → (writes access ≡ true) × (meets access.access READ_ACCESS ≡ false)
+
+pub data Lives (at : model.stream-Subresource) : Planner → History → Type 0 where
+  -- The planner is told of the resource.
+  begins : {before : Planner} (tracked : Tracked) → IsNew at tracked → IsBehind before.waited before.signalled
+      → Lives at (tracking before at.resource tracked) []
+  -- The planner is told of others, or forgets them.
+  others : {before after : Planner} {history : History}
+      → ((it : Tracked) → get_elem? before.resources at.resource ≡ Some (Some it)
+        → get_elem? after.resources at.resource ≡ Some (Some it))
+      → after.signalled ≡ before.signalled → after.waited ≡ before.waited → Lives at before history
+      → Lives at after history
+  plans : {before after : Planner} {history : History} {passes : List Pass} {plan : Plan} (made : Made)
+      → Plans before passes plan after → PerformsAll at passes made → Lives at before history
+      → Lives at after (onto (batches_of made plan.batches) history)
+  -- The CPU waits for a queue.
+  waits : {before : Planner} {history : History} (on : QueueKind) (until : Signalled)
+      → value_on until on ≤ value_on before.signalled on
+      → ((other : QueueKind) → other ≢ on → value_on until other ≡ 0) → Lives at before history
+      → Lives at (planner_waited before until) (model.HostWait (timeline_of on) (value_on until on) ∷ history)
+  touches : {before after : Planner} {history : History} (slot : ℕ) (kind : HostAccess) (access : model.stream-Access)
+      → HostStep before slot kind after → Touches at slot kind access → Lives at before history
+      → Lives at after (model.Access access ∷ history)

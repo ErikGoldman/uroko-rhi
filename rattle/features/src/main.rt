@@ -1,0 +1,331 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! Uses each kind of texture, sampler and pipeline once, on every queue, and checks what shaders see of them.
+
+use std::env;
+use std::fs;
+use std::process::ExitCode;
+use std::string::String;
+use std::sync::Arc;
+use std::vec::Vec;
+
+use rhi::backend::{Backend, Device, OpenOptions, QueueKind};
+use rhi::command::{
+    Access, Attachment, CommandList, LoadOp, RenderingDesc, Scissor, Stages, StoreOp, TextureRegion, TextureView, Use,
+    Viewport, PUSH_CONSTANT_BYTES,
+};
+use rhi::pipeline::{Blend, ColorTarget, DepthTest, GraphicsPipelineDesc, Topology};
+use rhi::resource::{
+    AddressMode, Buffer, BufferDesc, BufferRange, Compare, ComputePipeline, Filter, Format, GraphicsPipeline, Handle,
+    ResourceRange, Sampler, SamplerDesc, StorageImage, Texture, TextureDesc, TextureKind, TextureRange,
+};
+use rhi_framegraph::{Frames, Gpu, Pass, Recorder};
+use rhi_null::Null;
+use rhi_vulkan::Vulkan;
+
+const SIZE: u32 = 16;
+const SAMPLES: u32 = 4;
+const PAINTED: u32 = 4;
+const RESULTS: usize = 13;
+const RESULT_BYTES: u64 = RESULTS as u64 * 16;
+const COLOR: Format = Format::Rgba8Unorm;
+const DEPTH: Format = Format::Depth32Float;
+
+/// What each result is. `probe` in features.slang says where they come from.
+const EXPECTED: [[f32; 4]; RESULTS] = [
+    [0.0, 1.0, 0.0, 1.0],
+    [1.0, 0.0, 1.0, 1.0],
+    [1.0, 0.0, 0.0, 1.0],
+    [0.2, 0.0, 0.0, 1.0],
+    [0.8, 0.0, 0.0, 1.0],
+    [0.0, 0.0, 0.8, 1.0],
+    [1.0, 0.0, 0.0, 1.0],
+    [0.0, 0.0, 1.0, 1.0],
+    [0.4, 0.0, 0.6, 1.0],
+    [0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.5, 0.5],
+    [0.25, 1.0, 0.0, 1.0],
+    [1.0, 0.0, 1.0, 1.0],
+];
+
+struct Shaders {
+    paint: Vec<u32>,
+    corner: Vec<u32>,
+    fill: Vec<u32>,
+    probe: Vec<u32>,
+}
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = env::args().collect();
+    if arguments.len() != 6 {
+        eprintln!("usage: features null|vulkan PAINT CORNER FILL PROBE");
+        return ExitCode::FAILURE;
+    }
+    let shaders = Shaders {
+        paint: read_words(&arguments[2]),
+        corner: read_words(&arguments[3]),
+        fill: read_words(&arguments[4]),
+        probe: read_words(&arguments[5]),
+    };
+    let passed = if arguments[1] == "null" { run::<Null>(&shaders, false) } else { run::<Vulkan>(&shaders, true) };
+    if passed { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn read_words(path: &str) -> Vec<u32> {
+    let bytes = fs::read(path).expect("the shader can be read");
+    bytes.chunks_exact(4).map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]])).collect()
+}
+
+fn run<B: Backend>(shaders: &Shaders, has_gpu: bool) -> bool {
+    for adapter in B::adapters().expect("the GPUs can be listed") {
+        println!("{}: lacks {:?}", adapter.name, adapter.lacks);
+    }
+    let options = OpenOptions { poison: true, ..rhi_vulkan::options_from_env() };
+    let device = B::open(&options).expect("there is a device");
+    println!("{:?}", device.capabilities());
+    let gpu = Arc::new(Gpu::new(device).expect("the device has timelines"));
+    let results = render(&gpu, shaders);
+    let errors = gpu.device().validation_errors();
+    if errors != 0 {
+        println!("{errors} validation errors");
+        return false;
+    }
+    !has_gpu || are_expected(&results)
+}
+
+fn are_expected(results: &[u8]) -> bool {
+    let mut all_are = true;
+    for (index, expected) in EXPECTED.iter().enumerate() {
+        for channel in 0..4 {
+            let at = index * 16 + channel * 4;
+            let found = f32::from_le_bytes([results[at], results[at + 1], results[at + 2], results[at + 3]]);
+            if (found - expected[channel]).abs() > 0.01 {
+                println!("channel {channel} of result {index} is {found}, not {}", expected[channel]);
+                all_are = false;
+            }
+        }
+    }
+    all_are
+}
+
+#[derive(Clone, Copy)]
+struct Scene {
+    flat: Handle<Texture>,
+    blocks: Handle<Texture>,
+    cube: Handle<Texture>,
+    volume: Handle<Texture>,
+    painted: Handle<Texture>,
+    canvas: Handle<StorageImage>,
+    samples: Handle<Texture>,
+    drawn: Handle<Texture>,
+    depth_samples: Handle<Texture>,
+    depth: Handle<Texture>,
+    results: Handle<Buffer>,
+    readback: Handle<Buffer>,
+    results_address: u64,
+    nearest: Handle<Sampler>,
+    shadow: Handle<Sampler>,
+    paint: Handle<ComputePipeline>,
+    quads: Handle<GraphicsPipeline>,
+    depth_only: Handle<GraphicsPipeline>,
+    probe: Handle<ComputePipeline>,
+}
+
+fn new_scene<D: Device + Drop>(gpu: &Gpu<D>, shaders: &Shaders) -> Scene {
+    let texture = |desc: TextureDesc| gpu.create_texture(&desc).expect("the device can make the texture");
+    let small = TextureDesc::flat(2, 2, COLOR);
+    let painted = texture(TextureDesc { storage: true, ..TextureDesc::flat(PAINTED, PAINTED, COLOR) });
+    let results = gpu.create_buffer(&BufferDesc { size: RESULT_BYTES, host_visible: false }).expect("there is memory");
+    let nearest = SamplerDesc::new(Filter::Nearest, AddressMode::ClampToEdge);
+    let paint = gpu.declare_compute_pipeline().expect("there is room");
+    gpu.compile_compute(paint, &shaders.paint).expect("the shader is valid");
+    let probe = gpu.declare_compute_pipeline().expect("there is room");
+    gpu.compile_compute(probe, &shaders.probe).expect("the shader is valid");
+
+    let colors = [ColorTarget { format: COLOR, blend: Some(Blend::ALPHA) }];
+    let strips = GraphicsPipelineDesc {
+        topology: Topology::TriangleStrip,
+        depth: Some(DepthTest::new(DEPTH, Compare::LessOrEqual, true)),
+        samples: SAMPLES,
+        ..GraphicsPipelineDesc::new(&shaders.corner, &shaders.fill, &colors)
+    };
+    let quads = gpu.declare_graphics_pipeline().expect("there is room");
+    gpu.compile_graphics(quads, &strips).expect("the shaders are valid");
+    let depth_only = gpu.declare_graphics_pipeline().expect("there is room");
+    gpu.compile_graphics(depth_only, &GraphicsPipelineDesc { fragment: None, colors: &[], samples: 1, ..strips })
+        .expect("the shader is valid");
+    Scene {
+        flat: texture(TextureDesc { mips: 2, ..small }),
+        blocks: texture(TextureDesc::flat(4, 4, Format::Bc1Unorm)),
+        cube: texture(TextureDesc { kind: TextureKind::Cube, layers: 6, ..TextureDesc::flat(1, 1, COLOR) }),
+        volume: texture(TextureDesc { kind: TextureKind::Volume, depth: 2, ..small }),
+        painted,
+        canvas: gpu.create_storage_image(painted, 0).expect("the texture is writable"),
+        samples: texture(TextureDesc { samples: SAMPLES, ..TextureDesc::flat(SIZE, SIZE, COLOR) }),
+        drawn: texture(TextureDesc::flat(SIZE, SIZE, COLOR)),
+        depth_samples: texture(TextureDesc { samples: SAMPLES, ..TextureDesc::flat(SIZE, SIZE, DEPTH) }),
+        depth: texture(TextureDesc::flat(SIZE, SIZE, DEPTH)),
+        results,
+        readback: gpu.create_buffer(&BufferDesc { size: RESULT_BYTES, host_visible: true }).expect("there is memory"),
+        results_address: gpu.buffer_address(results).expect("the buffer is there"),
+        nearest: gpu.create_sampler(&nearest).expect("there is room"),
+        shadow: gpu.create_sampler(&SamplerDesc { compare: Some(Compare::LessOrEqual), ..nearest }).expect("there is room"),
+        paint,
+        quads,
+        depth_only,
+        probe,
+    }
+}
+
+/// Fills all of one mip of one layer.
+fn upload<D: Device + Drop>(frames: &mut Frames<D>, texture: Handle<Texture>, mip: u32, layer: u32, size: [u32; 3], bytes: &[u8]) {
+    let to = TextureRegion { view: TextureView { texture, mip, layer }, origin: [0, 0, 0], size };
+    frames.upload_texture(bytes, to).expect("the staging memory has room");
+}
+
+fn upload_all<D: Device + Drop>(frames: &mut Frames<D>, scene: &Scene) {
+    let (red, green, blue, white) = ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]);
+    upload(frames, scene.flat, 0, 0, [2, 2, 1], &[red, green, blue, white].concat());
+    upload(frames, scene.flat, 1, 0, [1, 1, 1], &[255, 0, 255, 255]);
+    // Both of the block's colors are red, and each texel takes the first.
+    upload(frames, scene.blocks, 0, 0, [4, 4, 1], &[0x00, 0xf8, 0x00, 0xf8, 0, 0, 0, 0]);
+    for face in 0..6u8 {
+        upload(frames, scene.cube, 0, face as u32, [1, 1, 1], &[face * 51, 0, 0, 255]);
+    }
+    let slices = [[0, 0, 0, 255], [0, 0, 204, 255]];
+    upload(frames, scene.volume, 0, 0, [2, 2, 2], &[slices[0].repeat(4), slices[1].repeat(4)].concat());
+}
+
+fn render<D: Device + Drop>(gpu: &Arc<Gpu<D>>, shaders: &Shaders) -> Vec<u8> {
+    let mut scene = new_scene(gpu, shaders);
+    let mut frames = Frames::new(gpu.clone(), 2, 4096).expect("the device has memory");
+    upload_all(&mut frames, &scene);
+    // The second frame finds everything as the first left it.
+    for _frame in 0..2 {
+        frames.run(&passes(&scene), &mut scene).expect("the frame is valid");
+        frames.next().expect("the device works");
+    }
+    frames.finish().expect("the device works");
+    let mut results = vec![0u8; RESULT_BYTES as usize];
+    frames.read_buffer(scene.readback, 0, &mut results).expect("the GPU is done with the buffer");
+    results
+}
+
+const PAINT: usize = 0;
+const DRAW: usize = 1;
+const DRAW_DEPTH: usize = 2;
+const PROBE: usize = 3;
+const COPY: usize = 4;
+
+fn passes(scene: &Scene) -> Vec<Pass> {
+    let buffer = |buffer: Handle<Buffer>, access: Access| Use { resource: ResourceRange::Buffer(buffer), access };
+    let image = |texture: Handle<Texture>, mips: u32, layers: u32, access: Access| Use {
+        resource: ResourceRange::Texture(TextureRange { texture, first_mip: 0, mips, first_layer: 0, layers }),
+        access,
+    };
+    let sampled = Access::ShaderRead(Stages::COMPUTE);
+    let written = Access::ShaderWrite(Stages::COMPUTE);
+    let graphics = |uses: Vec<Use>| Pass { queue: QueueKind::Graphics, uses };
+    vec![
+        Pass { queue: QueueKind::AsyncCompute, uses: vec![image(scene.painted, 1, 1, written)] },
+        graphics(vec![
+            image(scene.samples, 1, 1, Access::RenderTarget(LoadOp::Clear)),
+            image(scene.drawn, 1, 1, Access::RenderTarget(LoadOp::Discard)),
+            image(scene.depth_samples, 1, 1, Access::DepthWrite(LoadOp::Clear)),
+        ]),
+        graphics(vec![image(scene.depth, 1, 1, Access::DepthWrite(LoadOp::Clear))]),
+        graphics(vec![
+            image(scene.flat, 2, 1, sampled),
+            image(scene.blocks, 1, 1, sampled),
+            image(scene.cube, 1, 6, sampled),
+            image(scene.volume, 1, 1, sampled),
+            image(scene.painted, 1, 1, sampled),
+            image(scene.drawn, 1, 1, sampled),
+            image(scene.depth, 1, 1, sampled),
+            buffer(scene.results, written),
+        ]),
+        graphics(vec![buffer(scene.results, Access::CopySrc), buffer(scene.readback, Access::CopyDst)]),
+        graphics(vec![buffer(scene.readback, Access::HostRead)]),
+    ]
+}
+
+/// `Quad` of features.slang.
+fn quad(color: [f32; 4], sides: [f32; 4], depth: f32) -> Vec<u8> {
+    [&color[..], &sides[..], &[depth][..]].concat().iter().flat_map(|number| number.to_le_bytes()).collect()
+}
+
+fn send<L: CommandList>(list: &mut L, bytes: &[u8]) {
+    assert!(bytes.len() <= PUSH_CONSTANT_BYTES);
+    list.push_constants(bytes);
+}
+
+impl Scene {
+    fn draw_quads<L: CommandList>(&self, list: &mut L) {
+        // The far one's right edge halves a column of texels, and the near one covers a half of what is behind it.
+        for quad in [quad([0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 10.5 / 16.0, 0.75], 0.5), quad([1.0, 0.0, 0.0, 0.4], [0.25, 0.25, 0.5, 0.5], 0.25)] {
+            send(list, &quad);
+            list.draw(0..4, 0..1);
+        }
+    }
+
+    fn attachment(&self, texture: Handle<Texture>, clear: [f32; 4], resolve: Option<Handle<Texture>>) -> Attachment {
+        let view = |texture: Handle<Texture>| TextureView { texture, mip: 0, layer: 0 };
+        Attachment { view: view(texture), load: LoadOp::Clear, store: StoreOp::Store, clear, resolve: resolve.map(view) }
+    }
+
+    /// `Probe` of features.slang.
+    fn probe_constants(&self) -> Vec<u8> {
+        let mut bytes = self.results_address.to_le_bytes().to_vec();
+        let textures = [self.flat, self.blocks, self.cube, self.volume, self.painted, self.drawn, self.depth];
+        for texture in textures {
+            bytes.extend_from_slice(&texture.key.index.to_le_bytes());
+        }
+        // Past the table's end, which the shader has to bring back. Nothing is in the last slot.
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        for sampler in [self.nearest, self.shadow] {
+            bytes.extend_from_slice(&sampler.key.index.to_le_bytes());
+        }
+        bytes
+    }
+}
+
+impl<L: CommandList> Recorder<L> for Scene {
+    fn record(&mut self, pass: usize, list: &mut L) {
+        let whole = |buffer: Handle<Buffer>| BufferRange { buffer, offset: 0, size: RESULT_BYTES };
+        let far = [1.0, 0.0, 0.0, 0.0];
+        match pass {
+            PAINT => {
+                list.set_compute_pipeline(self.paint);
+                send(list, &[self.canvas.key.index.to_le_bytes(), PAINTED.to_le_bytes()].concat());
+                list.dispatch([1, 1, 1]);
+            }
+            DRAW => {
+                let colors = vec![self.attachment(self.samples, [0.0; 4], Some(self.drawn))];
+                let depth = Some(self.attachment(self.depth_samples, far, None));
+                list.begin_rendering(&RenderingDesc { width: SIZE, height: SIZE, colors, depth, depth_read_only: false });
+                list.set_graphics_pipeline(self.quads);
+                self.draw_quads(list);
+                list.end_rendering();
+            }
+            DRAW_DEPTH => {
+                let depth = Some(self.attachment(self.depth, far, None));
+                let desc = RenderingDesc { width: SIZE, height: SIZE, colors: Vec::new(), depth, depth_read_only: false };
+                list.begin_rendering(&desc);
+                let size = SIZE as f32;
+                list.set_viewport(&Viewport { left: 0.0, top: 0.0, width: size, height: size, near: 0.0, far: 1.0 });
+                list.set_scissor(&Scissor { left: 0, top: 0, width: SIZE, height: SIZE });
+                list.set_graphics_pipeline(self.depth_only);
+                self.draw_quads(list);
+                list.end_rendering();
+            }
+            PROBE => {
+                list.set_compute_pipeline(self.probe);
+                send(list, &self.probe_constants());
+                list.dispatch([1, 1, 1]);
+            }
+            COPY => list.copy_buffer(whole(self.results), whole(self.readback)),
+            _ => {}
+        }
+    }
+}

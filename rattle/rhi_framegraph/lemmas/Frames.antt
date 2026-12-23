@@ -1,0 +1,407 @@
+-- B1 and B2: whatever the planner plans, for whatever passes and in however many frames, is free of hazards. Each
+-- access finds its layout and contents.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, refl, true, ℕ, ⊤, ◌++◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from Rattle.rhi.types use
+    AsyncCompute, Graphics, Transfer, backend-QueueKind as QueueKind, backend-Wait as Wait, command-Barrier as Barrier
+from Rattle.rhi_framegraph.specs.Lemmas.Passes use
+    InBatch, Tracks, batch_stays, pass_is_safe, uses_do
+from Rattle.rhi_framegraph.specs.Lemmas.Quiet use onto_append, signal_quiet, submit_quiet, waits_quiet
+from Rattle.rhi_framegraph.specs.Lemmas.Steps use Between, begins, ends, stays
+from Rattle.rhi_framegraph.specs.Lemmas.Windows use Extends, extends_itself, extends_twice, part_at
+from Rattle.rhi_framegraph.specs.Lives use is_odd
+from Rattle.rhi_framegraph.specs.Parts use timeline_of, value_on
+from Rattle.rhi_framegraph.specs.Planning use
+    IsNew, Joins, Planned, Table, joins, nothing, place_of, starts, with_value
+from Rattle.rhi_framegraph.specs.Streams use
+    Made, Performs, PerformsAll, accesses_of, barriers_of, batch_of, batches_of, onto, passes_of, waits_of
+from Rattle.rhi_framegraph.types use
+    part-Part as Part, part-Place as Place, planner-Batch as Batch, planner-Pass as Pass, planner-PlannedPass as PlannedPass,
+    planner-Signalled as Signalled
+from Rattle.rhi_model.specs.Ordering use History
+from Rattle.rhi_model.specs.Planning use AllBelow
+use Rattle.rhi_model.types as model
+from Rattle.rhi_semantics.specs use queue
+from native.List use get_elem?
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Lists
+
+pub passes_append : (on : QueueKind) (made : Made) (one other : List PlannedPass)
+    → passes_of on made (one ++ other) ≡ passes_of on made one ++ passes_of on made other
+passes_append _ _ [] _ = refl
+passes_append on made (first ∷ rest) other =
+    ap (λ l. (barriers_of on first.barriers ++ accesses_of (made first.pass)) ++ l) (passes_append on made rest other)
+      ∙ sym (append_assoc (barriers_of on first.barriers ++ accesses_of (made first.pass)) _ _)
+
+pub batches_append : (made : Made) (one other : List Batch)
+    → batches_of made (one ++ other) ≡ batches_of made one ++ batches_of made other
+batches_append _ [] _ = refl
+batches_append made (first ∷ rest) other =
+    ap (λ l. batch_of made first ++ l) (batches_append made rest other) ∙ sym (append_assoc (batch_of made first) _ _)
+
+pub same_end : {A : Type 0} (one other : List A) {last last' : A} → one ++ [ last ] ≡ other ++ [ last' ]
+    → (one ≡ other) × (last ≡ last')
+same_end [] [] is = (refl, grind only is)
+same_end [] (_ ∷ []) is = absurd (grind only is)
+same_end [] (_ ∷ (_ ∷ _)) is = absurd (grind only is)
+same_end (_ ∷ []) [] is = absurd (grind only is)
+same_end (_ ∷ (_ ∷ _)) [] is = absurd (grind only is)
+same_end (first ∷ rest) (first' ∷ rest') {last} {last'} is =
+    let heads : first ≡ first' = grind only is in
+    let tails : rest ++ [ last ] ≡ rest' ++ [ last' ] = grind only is in
+    let (rest_, last_) = same_end rest rest' tails in
+    (grind only (heads, rest_), last_)
+
+pub none_at_end : {A : Type 0} (list : List A) (last : A) → list ++ [ last ] ≡ [] → ⊥
+none_at_end [] _ is = absurd (grind only is)
+none_at_end (_ ∷ _) _ is = absurd (grind only is)
+
+ends_or_none : {A : Type 0} (list : List A) → (list ≡ []) ⊎ ((init : List A) × (last : A) × (list ≡ init ++ [ last ]))
+ends_or_none [] = inl refl
+ends_or_none (first ∷ rest) = go (ends_or_none rest)
+  where
+    go : (rest ≡ []) ⊎ ((init : List _) × (last : _) × (rest ≡ init ++ [ last ]))
+        → (first ∷ rest ≡ []) ⊎ ((init : List _) × (last : _) × (first ∷ rest ≡ init ++ [ last ]))
+    go (inl none) = inr ([], first, ap (λ l. first ∷ l) none)
+    go (inr (init, last, is)) = inr (first ∷ init, last, ap (λ l. first ∷ l) is)
+
+at_last : {A : Type 0} (list : List A) (last : A) → get_elem? (list ++ [ last ]) (length list) ≡ Some last
+at_last [] _ = refl
+at_last (_ ∷ rest) last = at_last rest last
+
+at_before : {A : Type 0} (list : List A) (last : A) (i : ℕ) {it : A} → get_elem? list i ≡ Some it
+    → get_elem? (list ++ [ last ]) i ≡ Some it
+at_before [] _ _ never = absurd (grind only never)
+at_before (_ ∷ _) _ zero is = is
+at_before (_ ∷ rest) last (suc i) is = at_before rest last i is
+
+-- ---- Signals
+
+abbrev pub Unsignalled : List model.stream-Command → Type 0
+Unsignalled [] = ⊤
+Unsignalled (model.Signal _ _ _ ∷ _) = ⊥
+Unsignalled (_ ∷ rest) = Unsignalled rest
+
+pub below_after : (timeline value : ℕ) (commands : List model.stream-Command) (history : History) → Unsignalled commands
+    → AllBelow timeline value history → AllBelow timeline value (onto commands history)
+below_after _ _ [] _ _ below = below
+below_after _ _ (model.Signal _ _ _ ∷ _) _ never _ = elim never [ ]
+below_after timeline value (model.Access access ∷ rest) history more below =
+    below_after timeline value rest (model.Access access ∷ history) more below
+below_after timeline value (model.Barrier barrier ∷ rest) history more below =
+    below_after timeline value rest (model.Barrier barrier ∷ history) more below
+below_after timeline value (model.Submit to ∷ rest) history more below =
+    below_after timeline value rest (model.Submit to ∷ history) more below
+below_after timeline value (model.Wait on of_timeline waited stages ∷ rest) history more below =
+    below_after timeline value rest (model.Wait on of_timeline waited stages ∷ history) more below
+below_after timeline value (model.HostWait of_timeline waited ∷ rest) history more below =
+    below_after timeline value rest (model.HostWait of_timeline waited ∷ history) more below
+
+pub unsignalled_append : (one other : List model.stream-Command) → Unsignalled one → Unsignalled other
+    → Unsignalled (one ++ other)
+unsignalled_append [] _ _ other = other
+unsignalled_append (model.Signal _ _ _ ∷ _) _ never _ = elim never [ ]
+unsignalled_append (model.Access _ ∷ rest) other one more = unsignalled_append rest other one more
+unsignalled_append (model.Barrier _ ∷ rest) other one more = unsignalled_append rest other one more
+unsignalled_append (model.Submit _ ∷ rest) other one more = unsignalled_append rest other one more
+unsignalled_append (model.Wait _ _ _ _ ∷ rest) other one more = unsignalled_append rest other one more
+unsignalled_append (model.HostWait _ _ ∷ rest) other one more = unsignalled_append rest other one more
+
+pub waits_unsignalled : (on : QueueKind) (waits : List Wait) → Unsignalled (waits_of on waits)
+waits_unsignalled _ [] = tt
+waits_unsignalled on (_ ∷ rest) = waits_unsignalled on rest
+
+pub barriers_unsignalled : (on : QueueKind) (barriers : List Barrier) → Unsignalled (barriers_of on barriers)
+barriers_unsignalled _ [] = tt
+barriers_unsignalled on (_ ∷ rest) = barriers_unsignalled on rest
+
+pub accesses_unsignalled : (made : List model.stream-Access) → Unsignalled (accesses_of made)
+accesses_unsignalled [] = tt
+accesses_unsignalled (_ ∷ rest) = accesses_unsignalled rest
+
+pub all_below_more : (timeline value more : ℕ) (history : History) → value ≤ more → AllBelow timeline value history
+    → AllBelow timeline more history
+all_below_more _ _ _ [] _ _ = tt
+all_below_more timeline value more (model.Signal _ _ _ ∷ rest) within (here, below) =
+    ((λ same. let it = here same in omega only (it, within)), all_below_more timeline value more rest within below)
+all_below_more timeline value more (model.Access _ ∷ rest) within below = all_below_more timeline value more rest within below
+all_below_more timeline value more (model.Barrier _ ∷ rest) within below = all_below_more timeline value more rest within below
+all_below_more timeline value more (model.Submit _ ∷ rest) within below = all_below_more timeline value more rest within below
+all_below_more timeline value more (model.Wait _ _ _ _ ∷ rest) within below =
+    all_below_more timeline value more rest within below
+all_below_more timeline value more (model.HostWait _ _ ∷ rest) within below =
+    all_below_more timeline value more rest within below
+
+-- No timeline was signalled past what the planner has handed out.
+abbrev pub Counted : Signalled → History → Type 0
+Counted signalled history = (on : QueueKind) → AllBelow (timeline_of on) (value_on signalled on) history
+
+pub grows : (signalled : Signalled) (by : QueueKind) (value : ℕ) → value_on signalled by ≤ value → (on : QueueKind)
+    → value_on signalled on ≤ value_on (with_value signalled by value) on
+grows _ Graphics _ within Graphics = within
+grows _ AsyncCompute _ within AsyncCompute = within
+grows _ Transfer _ within Transfer = within
+grows _ Graphics _ _ AsyncCompute = omega
+grows _ Graphics _ _ Transfer = omega
+grows _ AsyncCompute _ _ Graphics = omega
+grows _ AsyncCompute _ _ Transfer = omega
+grows _ Transfer _ _ Graphics = omega
+grows _ Transfer _ _ AsyncCompute = omega
+
+pub value_with : (signalled : Signalled) (by : QueueKind) (value : ℕ) → value_on (with_value signalled by value) by ≡ value
+value_with _ Graphics _ = refl
+value_with _ AsyncCompute _ = refl
+value_with _ Transfer _ = refl
+
+pub same_timeline : (one other : QueueKind) → timeline_of one ≡ timeline_of other → one ≡ other
+same_timeline Graphics Graphics _ = refl
+same_timeline AsyncCompute AsyncCompute _ = refl
+same_timeline Transfer Transfer _ = refl
+same_timeline Graphics AsyncCompute never = absurd (grind only never)
+same_timeline Graphics Transfer never = absurd (grind only never)
+same_timeline AsyncCompute Graphics never = absurd (grind only never)
+same_timeline AsyncCompute Transfer never = absurd (grind only never)
+same_timeline Transfer Graphics never = absurd (grind only never)
+same_timeline Transfer AsyncCompute never = absurd (grind only never)
+
+-- ---- Submissions
+
+-- A submission so far, if it will wait for `final`.
+abbrev pub so_far : Made → Batch → (final : List Wait) → History → History
+so_far made batch final history = onto (passes_of batch.queue made batch.passes)
+    (onto (waits_of batch.queue final) (model.Submit (queue batch.queue) ∷ history))
+
+batch_is : (made : Made) (batch : Batch) (history : History) → onto (batch_of made batch) history
+    ≡ model.Signal (queue batch.queue) batch.signal.timeline batch.signal.value ∷ so_far made batch batch.waits history
+batch_is made batch history =
+    onto_append (model.Submit (queue batch.queue) ∷ waits_of batch.queue batch.waits) _ history
+      ∙ onto_append (passes_of batch.queue made batch.passes) _ _
+
+-- The last submission's signal is the latest command.
+pub ends_with : (made : Made) (batches init : List Batch) (last : Batch) (history : History) → batches ≡ init ++ [ last ]
+    → onto (batches_of made batches) history ≡ model.Signal (queue last.queue) last.signal.timeline last.signal.value
+      ∷ so_far made last last.waits (onto (batches_of made init) history)
+ends_with made batches init last history is =
+    ap (λ l. onto (batches_of made l) history) is
+      ∙ ap (λ l. onto l history) (batches_append made init [ last ])
+      ∙ onto_append (batches_of made init) _ history
+      ∙ ap (λ l. onto l (onto (batches_of made init) history)) (append-nil (batch_of made last))
+      ∙ batch_is made last (onto (batches_of made init) history)
+
+mod _ (at : model.stream-Subresource) (image mapped : Bool) (odd : is_odd at.resource ≡ image)
+    (buffer : mapped ≡ true → image ≡ false) (waited : Signalled) (made : Made) where
+  -- The last submission, which more passes may join.
+  record Open (part : Part) (batch : Batch) (signalled : Signalled) (history : History) : Type 0 where
+    timeline_is : batch.signal.timeline ≡ timeline_of batch.queue
+    value_is : batch.signal.value ≡ value_on signalled batch.queue
+    small : batch.signal.value < 2 ^ 64
+    ahead : value_on waited batch.queue < batch.signal.value
+    state : (final : List Wait) → Extends batch.waits final
+      → InBatch at image mapped odd buffer (place_of batch) waited final part (so_far made batch final history)
+    counted : (final : List Wait) → Counted signalled (so_far made batch final history)
+
+  StateOf : Part → Signalled → List Batch → History → Type 0
+  StateOf part signalled batches history =
+      ((batches ≡ []) × Between at image mapped waited part history × Counted signalled history)
+        ⊎ ((init : List Batch) × (last : Batch) × (batches ≡ init ++ [ last ])
+          × Open part last signalled (onto (batches_of made init) history))
+
+  closes : {part : Part} {signalled : Signalled} {batches : List Batch} {history : History}
+      → StateOf part signalled batches history → Between at image mapped waited part (onto (batches_of made batches) history)
+        × Counted signalled (onto (batches_of made batches) history)
+  unfolding StateOf
+  closes {part} {signalled} {batches} {history} (inl (none, between, counted)) =
+      subst (λ l. Between at image mapped waited part (onto (batches_of made l) history)
+          × Counted signalled (onto (batches_of made l) history)) (sym none) (between, counted)
+  closes {part} {signalled} {batches} {history} (inr (init, last, is, open_)) =
+      let whole = ends_with made batches init last history is in
+      let below : AllBelow (timeline_of last.queue) last.signal.value
+          (so_far made last last.waits (onto (batches_of made init) history)) =
+        subst (λ v. AllBelow (timeline_of last.queue) v (so_far made last last.waits (onto (batches_of made init) history)))
+          (sym open_.value_is) (open_.counted last.waits last.queue) in
+      let done : Between at image mapped waited part
+          (model.Signal (queue last.queue) (timeline_of last.queue) last.signal.value
+            ∷ so_far made last last.waits (onto (batches_of made init) history)) =
+        elim (open_.state last.waits (extends_itself last.waits)) [
+          | inl (between, _) ↦ stays at image mapped
+              [ model.Signal (queue last.queue) (timeline_of last.queue) last.signal.value ] _
+              (signal_quiet at (queue last.queue) (timeline_of last.queue) last.signal.value, tt) between
+          | inr busy ↦ ends at image mapped (place_of last) busy buffer below open_.small open_.ahead
+        ] in
+      (subst (Between at image mapped waited part) (sym whole)
+         (subst (λ t. Between at image mapped waited part (model.Signal (queue last.queue) t last.signal.value
+           ∷ so_far made last last.waits (onto (batches_of made init) history))) (sym open_.timeline_is) done),
+       subst (Counted signalled) (sym whole)
+         (λ on. ((λ same.
+             let on_it = same_timeline last.queue on (sym open_.timeline_is ∙ same) in
+             let value_ : last.signal.value ≡ value_on signalled on = open_.value_is ∙ ap (value_on signalled) on_it in
+             omega only value_), open_.counted last.waits on)))
+
+  fresh : {part : Part} {signalled : Signalled} {batch : Batch} {history : History} (on : QueueKind)
+      → Between at image mapped waited part history → Counted signalled history → IsNew on signalled batch
+      → batch.signal.value < 2 ^ 64 → value_on waited on ≤ value_on signalled on
+      → Open part batch (with_value signalled on batch.signal.value) history
+  fresh {part} {signalled} {batch} {history} on between counted new small within =
+      let more : value_on signalled on ≤ batch.signal.value = omega only new.value_is in
+      record {
+        timeline_is = new.timeline_is ∙ ap timeline_of (sym new.queue_is);
+        value_is = sym (ap (value_on (with_value signalled on batch.signal.value)) new.queue_is
+          ∙ value_with signalled on batch.signal.value);
+        small = small;
+        ahead = subst (λ q. value_on waited q < batch.signal.value) (sym new.queue_is)
+          (let below : value_on waited on < batch.signal.value = omega only (within, new.value_is) in below);
+        state = λ final _.
+          let none = ap (λ l. onto (passes_of batch.queue made l)
+            (onto (waits_of batch.queue final) (model.Submit (queue batch.queue) ∷ history))) new.passes_are in
+          subst (InBatch at image mapped odd buffer (place_of batch) waited final part) (sym none)
+            (inl (stays at image mapped (model.Submit (queue batch.queue) ∷ waits_of batch.queue final) history
+                (submit_quiet at (queue batch.queue), waits_quiet at batch.queue final) between,
+              λ shown awaits. begins at image mapped batch.queue final history shown awaits between));
+        counted = λ final. subst (Counted (with_value signalled on batch.signal.value))
+          (sym (ap (λ l. onto (passes_of batch.queue made l)
+            (onto (waits_of batch.queue final) (model.Submit (queue batch.queue) ∷ history))) new.passes_are))
+          λ other. below_after (timeline_of other) _ (model.Submit (queue batch.queue) ∷ waits_of batch.queue final) history
+            (waits_unsignalled batch.queue final)
+            (all_below_more (timeline_of other) (value_on signalled other) _ history
+              (grows signalled on batch.signal.value more other) (counted other));
+      }
+
+  same_part : {table : Table} {one other : Part} → Tracks at image mapped table one → Tracks at image mapped table other
+      → one ≡ other
+  same_part {one = first_part} {other = second_part} first second =
+      let it : first.tracked ≡ second.tracked = grind only (first.found, second.found) in
+      let parts : Some first_part ≡ Some second_part =
+        sym first.is_part ∙ ap (λ t. part_at t.layers at.layer at.mip) it ∙ second.is_part in
+      grind only parts
+
+  joined_is : {before after : Table} {batch batch' : Batch} (pass : Pass) (index : ℕ) (final : List Wait)
+      (history : History) → (join : Joins pass index before batch after batch') → so_far made batch' final history
+      ≡ onto (barriers_of batch.queue join.barriers ++ accesses_of (made index)) (so_far made batch final history)
+  joined_is {batch = batch} {batch'} pass index final history join =
+      let added : passes_of batch.queue made batch'.passes ≡ passes_of batch.queue made batch.passes
+          ++ (barriers_of batch.queue join.barriers ++ accesses_of (made index)) =
+        ap (passes_of batch.queue made) join.passes_are
+          ∙ passes_append batch.queue made batch.passes [ record { pass = index; barriers = join.barriers } ]
+          ∙ ap (λ l. passes_of batch.queue made batch.passes ++ l)
+              (append-nil (barriers_of batch.queue join.barriers ++ accesses_of (made index))) in
+      ap (λ q. onto (passes_of q made batch'.passes) (onto (waits_of q final) (model.Submit (queue q) ∷ history)))
+          join.queue_kept
+        ∙ ap (λ l. onto l (onto (waits_of batch.queue final) (model.Submit (queue batch.queue) ∷ history))) added
+        ∙ onto_append (passes_of batch.queue made batch.passes)
+            (barriers_of batch.queue join.barriers ++ accesses_of (made index)) _
+
+  joined : {part : Part} {signalled : Signalled} {before after : Table} {batch batch' : Batch} {history : History}
+      (pass : Pass) (index : ℕ) → Performs at pass (made index) → Tracks at image mapped before part
+      → Open part batch signalled history → Joins pass index before batch after batch'
+      → (part' : Part) × Tracks at image mapped after part' × Open part' batch' signalled history
+  joined {part} {signalled} {before} {after} {batch} {batch'} {history} pass index performs tracks open_ join =
+      let grown = (uses_do at image mapped odd buffer (place_of batch) tracks join.no_overlap join.uses).1 in
+      let place_same : place_of batch' ≡ place_of batch =
+        ap (λ q. record { queue = q; value = batch'.signal.value }) join.queue_kept
+          ∙ ap {B = Place} (λ s. record { queue = batch.queue; value = s.value }) join.signal_kept in
+      let step = λ (final : List Wait) (extends : Extends batch'.waits final).
+        pass_is_safe at image mapped odd buffer (place_of batch) pass (made index) final join.same_queue_ join.no_overlap
+          performs tracks join.uses extends (open_.state final (extends_twice grown extends)) in
+      let (part', tracks', _) = step batch'.waits (extends_itself batch'.waits) in
+      (part', tracks', record {
+        timeline_is = ap (λ s. s.timeline) join.signal_kept ∙ open_.timeline_is ∙ ap timeline_of (sym join.queue_kept);
+        value_is = ap (λ s. s.value) join.signal_kept ∙ open_.value_is ∙ ap (value_on signalled) (sym join.queue_kept);
+        small = subst (λ s. s.value < 2 ^ 64) (sym join.signal_kept) open_.small;
+        ahead = subst (λ q. value_on waited q < batch'.signal.value) (sym join.queue_kept)
+          (subst (λ s. value_on waited batch.queue < s.value) (sym join.signal_kept) open_.ahead);
+        state = λ final extends.
+          let (other, tracks_other, now) = step final extends in
+          subst (λ p. InBatch at image mapped odd buffer p waited final part' (so_far made batch' final history))
+            (sym place_same)
+            (subst (InBatch at image mapped odd buffer (place_of batch) waited final part')
+              (sym (joined_is pass index final history join))
+              (subst (λ p. InBatch at image mapped odd buffer (place_of batch) waited final p
+                  (onto (barriers_of batch.queue join.barriers ++ accesses_of (made index)) (so_far made batch final history)))
+                (same_part tracks_other tracks') now));
+        counted = λ final. subst (Counted signalled) (sym (joined_is pass index final history join))
+          λ on. below_after (timeline_of on) (value_on signalled on)
+            (barriers_of batch.queue join.barriers ++ accesses_of (made index)) (so_far made batch final history)
+            (unsignalled_append (barriers_of batch.queue join.barriers) (accesses_of (made index))
+              (barriers_unsignalled batch.queue join.barriers) (accesses_unsignalled (made index)))
+            (open_.counted final on);
+      })
+
+  -- ---- A frame
+
+  record SoFar (first : Signalled) (table : Table) (signalled : Signalled) (batches : List Batch) (history : History)
+      : Type 0 where
+    part : Part
+    tracks : Tracks at image mapped table part
+    state : StateOf part signalled batches history
+    grown : (on : QueueKind) → value_on first on ≤ value_on signalled on
+
+  before_all : (done : List Pass) (last : Pass) → PerformsAll at (done ++ [ last ]) made → PerformsAll at done made
+  before_all done last performs index pass is = performs index pass (at_before done last index is)
+
+  frame : {part : Part} {table : Table} {first : Signalled} {history : History} {done : List Pass} {now : Table}
+      {signalled : Signalled} {batches : List Batch} → Tracks at image mapped table part → Between at image mapped waited part history
+      → Counted first history → ((on : QueueKind) → value_on waited on ≤ value_on first on)
+      → PerformsAll at done made → Planned table first done now signalled batches
+      → SoFar first now signalled batches history
+  unfolding StateOf
+  frame {part} tracks between counted _ _ nothing = record {
+    part = part;
+    tracks = tracks;
+    state = inl (refl, between, counted);
+    grown = λ _. omega;
+  }
+  frame {history = history} tracks between counted within performs
+      (joins {done = done} {batches = batches} {batch = batch} {batch' = batch'} pass planned join) =
+      let so = frame tracks between counted within (before_all done pass performs) planned in
+      elim so.state [
+        | inl (never, _, _) ↦ absurd (none_at_end batches batch never)
+        | inr (init, last, is, open_) ↦
+            let (same_init, same_last) = same_end batches init is in
+            let (part', tracks', open') = joined pass (length done) (performs (length done) pass (at_last done pass)) so.tracks
+              (subst (λ b. Open so.part b _ (onto (batches_of made init) history)) (sym same_last) open_) join in
+            record {
+              part = part';
+              tracks = tracks';
+              state = inr (batches, batch', refl,
+                subst (λ l. Open part' batch' _ (onto (batches_of made l) history)) (sym same_init) open');
+              grown = so.grown;
+            }
+      ]
+  frame {history = history} tracks between counted within performs
+      (starts {done = done} {signalled_now = signalled_now} {batches = batches} {batch = batch} {batch' = batch'} pass planned new small join) =
+      let so = frame tracks between counted within (before_all done pass performs) planned in
+      let (between', counted') = closes so.state in
+      let within' : value_on waited pass.queue ≤ value_on signalled_now pass.queue =
+        omega only (within pass.queue, so.grown pass.queue) in
+      let more : value_on signalled_now pass.queue ≤ batch.signal.value = omega only new.value_is in
+      let (part', tracks', open') = joined pass (length done) (performs (length done) pass (at_last done pass)) so.tracks
+        (fresh pass.queue between' counted' new small within') join in
+      record {
+        part = part';
+        tracks = tracks';
+        state = inr (batches, batch', refl, open');
+        grown = λ on.
+          let step = grows signalled_now pass.queue batch.signal.value more on in
+          let before = so.grown on in
+          omega only (step, before);
+      }
+
+  -- A plan leaves a part that the planner tracks as the planner thinks.
+  pub plan_is_safe : {part : Part} {table now : Table} {first signalled : Signalled} {passes : List Pass}
+      {batches : List Batch} {history : History} → Tracks at image mapped table part
+      → Between at image mapped waited part history → Counted first history
+      → ((on : QueueKind) → value_on waited on ≤ value_on first on) → PerformsAll at passes made
+      → Planned table first passes now signalled batches
+      → (part' : Part) × Tracks at image mapped now part'
+        × Between at image mapped waited part' (onto (batches_of made batches) history)
+        × Counted signalled (onto (batches_of made batches) history)
+        × ((on : QueueKind) → value_on waited on ≤ value_on signalled on)
+  plan_is_safe tracks between counted within performs planned =
+      let so = frame tracks between counted within performs planned in
+      let (between', counted') = closes so.state in
+      (so.part, so.tracks, between', counted',
+       λ on. let one = within on in let two = so.grown on in omega only (one, two))

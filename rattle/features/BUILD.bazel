@@ -1,0 +1,58 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//bazel:shaders.bzl", "slang_shader")
+load("//bazel:vulkan_test.bzl", "vulkan_test")
+
+[
+    slang_shader(
+        name = entry,
+        src = "shaders/features.slang",
+        checked = True,
+        entry = entry,
+        stage = stage,
+    )
+    for entry, stage in [
+        ("paint", "compute"),
+        ("corner", "vertex"),
+        ("fill", "fragment"),
+        ("probe", "compute"),
+    ]
+]
+
+SHADERS = [
+    ":paint",
+    ":corner",
+    ":fill",
+    ":probe",
+]
+
+# Uses each kind of texture and pipeline once, and checks what came out.
+rattle_binary(
+    name = "features",
+    axioms = ["rhi_vulkan::shim::*"],
+    cc_deps = [],
+    # Drivers compile shaders on their caller's stack.
+    foreign_stack = 4194304,
+    deps = [
+        "//rhi",
+        "//rhi_framegraph",
+        "//rhi_null",
+        "//rhi_vulkan",
+        "@rattle//library/std",
+    ],
+)
+
+sh_test(
+    name = "features_null_test",
+    size = "small",
+    srcs = ["//bazel:run.sh"],
+    args = ["$(rootpath :features)", "null"] + ["$(rootpath %s)" % shader for shader in SHADERS],
+    data = [":features"] + SHADERS,
+)
+
+vulkan_test(
+    name = "features_vulkan_test",
+    size = "small",
+    args = ["$(rootpath :features)", "vulkan"] + ["$(rootpath %s)" % shader for shader in SHADERS],
+    data = [":features"] + SHADERS,
+)

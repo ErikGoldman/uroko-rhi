@@ -2,7 +2,7 @@
 
 from RattleGenerated.Prelude use
     Bool, List, [], cond, eqb, false, inl, inr, leb, not, refl, true, ℕ, ◌&&◌, ◌++◌, ◌-◌, ◌^◌, ◌||◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌
-from Rattle.rhi_model.crate.proofs.Masks use
+from Rattle.rhi_model.specs.Lemmas.Masks use
     both, contains_has, either, in_added, meets_has, not_zero, same_queue_is, some_bit
 from Rattle.rhi_model.specs.Ordering use
     Adds, BeforeSignal, Event, Extends, Follows, Has, History, orders, queue_of, signals

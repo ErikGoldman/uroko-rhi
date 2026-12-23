@@ -1,9 +1,11 @@
 //! Turns recorded commands into the model's events.
 
+use std::ops::Range;
 use std::vec::Vec;
 
 use rhi::command::{
-    Access, Barrier, CommandList, IndexFormat, RenderingDesc, Stages, TextureView, Use,
+    Access, Barrier, CommandList, IndexFormat, LoadOp, RenderingDesc, Scissor, Stages, TextureRegion, TextureView, Use,
+    Viewport,
 };
 use rhi::resource::{BufferRange, ComputePipeline, GraphicsPipeline, Handle, ResourceRange, TextureRange};
 use rhi_model::{Command, Queue};
@@ -40,6 +42,12 @@ impl NullList {
         }));
     }
 
+    fn read_indices(&mut self) {
+        if let Some(indices) = self.indices {
+            self.touch(whole_buffer(indices), Access::IndexRead);
+        }
+    }
+
     /// Shader stages don't wait for each other, so each reads by itself.
     fn read_in_each(&mut self, resource: ResourceRange, stages: Stages) {
         if stages.vertex {
@@ -72,6 +80,9 @@ impl CommandList for NullList {
     fn begin_rendering(&mut self, desc: &RenderingDesc) {
         for color in &desc.colors {
             self.touch(whole_view(color.view), Access::RenderTarget(color.load));
+            if let Some(resolve) = color.resolve {
+                self.touch(whole_view(resolve), Access::RenderTarget(LoadOp::Discard));
+            }
         }
         if let Some(depth) = &desc.depth {
             let use_as = if desc.depth_read_only { Access::DepthRead } else { Access::DepthWrite(depth.load) };
@@ -80,6 +91,10 @@ impl CommandList for NullList {
     }
 
     fn end_rendering(&mut self) {}
+
+    fn set_viewport(&mut self, _viewport: &Viewport) {}
+
+    fn set_scissor(&mut self, _scissor: &Scissor) {}
 
     fn set_graphics_pipeline(&mut self, _pipeline: Handle<GraphicsPipeline>) {}
 
@@ -91,10 +106,14 @@ impl CommandList for NullList {
 
     fn push_constants(&mut self, _bytes: &[u8]) {}
 
+    fn draw(&mut self, _vertices: Range<u32>, _instances: Range<u32>) {}
+
+    fn draw_indexed(&mut self, _indices: Range<u32>, _base: i32, _instances: Range<u32>) {
+        self.read_indices();
+    }
+
     fn draw_indexed_indirect_count(&mut self, args: BufferRange, count: BufferRange, _max: u32) {
-        if let Some(indices) = self.indices {
-            self.touch(whole_buffer(indices), Access::IndexRead);
-        }
+        self.read_indices();
         self.touch(whole_buffer(args), Access::IndirectArgs);
         self.touch(whole_buffer(count), Access::IndirectArgs);
     }
@@ -110,13 +129,13 @@ impl CommandList for NullList {
         self.touch(whole_buffer(destination), Access::CopyDst);
     }
 
-    fn copy_buffer_to_texture(&mut self, source: BufferRange, destination: TextureView) {
+    fn copy_buffer_to_texture(&mut self, source: BufferRange, destination: &TextureRegion) {
         self.touch(whole_buffer(source), Access::CopySrc);
-        self.touch(whole_view(destination), Access::CopyDst);
+        self.touch(whole_view(destination.view), Access::CopyDst);
     }
 
-    fn copy_texture_to_buffer(&mut self, source: TextureView, destination: BufferRange) {
-        self.touch(whole_view(source), Access::CopySrc);
+    fn copy_texture_to_buffer(&mut self, source: &TextureRegion, destination: BufferRange) {
+        self.touch(whole_view(source.view), Access::CopySrc);
         self.touch(whole_buffer(destination), Access::CopyDst);
     }
 

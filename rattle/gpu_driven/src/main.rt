@@ -12,7 +12,7 @@ use std::string::String;
 use std::sync::Arc;
 use std::vec::Vec;
 
-use rhi::backend::Backend;
+use rhi::backend::{Backend, Device, OpenOptions};
 use rhi_framegraph::Gpu;
 use rhi_null::Null;
 use rhi_vulkan::VulkanDevice;
@@ -46,7 +46,7 @@ fn read_words(path: &str) -> Vec<u32> {
 }
 
 fn run_on_null(shaders: &Shaders) -> bool {
-    let device = Null::open().expect("the null device always opens");
+    let device = Null::open(&OpenOptions::DEFAULT).expect("the null device always opens");
     let gpu = Arc::new(Gpu::new(device).expect("the null device never fails"));
     render(&gpu, shaders).expect("the null device never fails");
     let violations = gpu.device().violations();
@@ -57,8 +57,8 @@ fn run_on_null(shaders: &Shaders) -> bool {
 }
 
 fn run_on_vulkan(shaders: &Shaders) -> bool {
-    let validation = env::var("RHI_VALIDATION").is_ok();
-    let device = match VulkanDevice::open(validation, &[]) {
+    let options = OpenOptions { poison: true, ..rhi_vulkan::options_from_env() };
+    let device = match VulkanDevice::open(&options) {
         Ok(device) => device,
         Err(error) => {
             println!("no device: {error:?}: {}", rhi_vulkan::opening_message());

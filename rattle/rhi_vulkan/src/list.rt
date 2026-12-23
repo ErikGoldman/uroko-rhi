@@ -1,9 +1,11 @@
+use std::ops::Range;
 use std::sync::Arc;
 use std::vec::Vec;
 
 use rhi::backend::DeviceError;
 use rhi::command::{
-    Access, Attachment, Barrier, CommandList, IndexFormat, LoadOp, RenderingDesc, StoreOp, TextureView, Use,
+    Access, Attachment, Barrier, CommandList, IndexFormat, LoadOp, RenderingDesc, Scissor, StoreOp, TextureRegion, Use,
+    Viewport,
 };
 use rhi::resource::{BufferRange, ComputePipeline, GraphicsPipeline, Handle, ResourceRange};
 use rhi_model::Queue;
@@ -56,14 +58,23 @@ impl VulkanList {
         Ok(self.list)
     }
 
+    /// A range past the buffer's end would let the GPU reach other memory.
     fn buffer(&self, range: BufferRange) -> u64 {
-        self.shared.buffers.get(range.buffer.key.index).buffer
+        let buffer = self.shared.buffers.get(range.buffer.key.index);
+        if !buffer.has(range.offset, range.size) {
+            panic!("the range goes past the buffer's end");
+        }
+        buffer.native.buffer
     }
 
     fn attachment(&self, from: &Attachment, use_as: Access) -> shim::Attachment {
         let texture = self.shared.textures.get(from.view.texture.key.index);
         shim::Attachment {
             view: texture.view(from.view.mip, from.view.layer),
+            resolve: match from.resolve {
+                Some(to) => self.shared.textures.get(to.texture.key.index).view(to.mip, to.layer),
+                None => 0,
+            },
             layout: lowering::layout(rhi_semantics::meaning(use_as).layout),
             load: match from.load {
                 LoadOp::Load => 0,
@@ -79,28 +90,30 @@ impl VulkanList {
         }
     }
 
-    fn image_copy(&self, buffer: BufferRange, view: TextureView) -> ImageCopy {
-        let texture = self.shared.textures.get(view.texture.key.index);
+    fn image_copy(&self, buffer: BufferRange, region: &TextureRegion) -> ImageCopy {
+        let texture = self.shared.textures.get(region.view.texture.key.index);
+        if !texture.has(region) {
+            panic!("the region goes past the texture's edge");
+        }
+        if texture.desc.format.copy_bytes(region.size) > buffer.size {
+            panic!("the buffer's range is too small for the region");
+        }
         ImageCopy {
             buffer: self.buffer(buffer),
             image: texture.native.image,
             buffer_offset: buffer.offset,
             aspect: lowering::aspect(texture.desc.format),
-            mip: view.mip,
-            layer: view.layer,
-            width: mip_size(texture.desc.width, view.mip),
-            height: mip_size(texture.desc.height, view.mip),
+            mip: region.view.mip,
+            layer: region.view.layer,
+            origin: region.origin,
+            size: region.size,
             reserved: 0,
         }
     }
 }
 
-fn mip_size(size: u32, mip: u32) -> u32 {
-    let mut size = size;
-    for _halving in 0..mip {
-        size /= 2;
-    }
-    if size == 0 { 1 } else { size }
+fn length_of(range: &Range<u32>) -> u32 {
+    range.end.saturating_sub(range.start)
 }
 
 impl CommandList for VulkanList {
@@ -121,6 +134,23 @@ impl CommandList for VulkanList {
         shim::shim_end_rendering(self.shared.device, self.list);
     }
 
+    fn set_viewport(&mut self, viewport: &Viewport) {
+        shim::shim_set_viewport(
+            self.shared.device,
+            self.list,
+            viewport.left,
+            viewport.top,
+            viewport.width,
+            viewport.height,
+            viewport.near,
+            viewport.far,
+        );
+    }
+
+    fn set_scissor(&mut self, area: &Scissor) {
+        shim::shim_set_scissor(self.shared.device, self.list, area.left, area.top, area.width, area.height);
+    }
+
     fn set_graphics_pipeline(&mut self, pipeline: Handle<GraphicsPipeline>) {
         let native = self.shared.graphics_pipelines.get(pipeline.key.index);
         shim::shim_bind_pipeline(self.shared.device, self.list, false, native);
@@ -138,6 +168,16 @@ impl CommandList for VulkanList {
 
     fn push_constants(&mut self, bytes: &[u8]) {
         shim::shim_push_constants(self.shared.device, self.list, bytes);
+    }
+
+    fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
+        let (count, repeats) = (length_of(&vertices), length_of(&instances));
+        shim::shim_draw(self.shared.device, self.list, vertices.start, count, instances.start, repeats);
+    }
+
+    fn draw_indexed(&mut self, indices: Range<u32>, base: i32, instances: Range<u32>) {
+        let (count, repeats) = (length_of(&indices), length_of(&instances));
+        shim::shim_draw_indexed(self.shared.device, self.list, indices.start, count, base, instances.start, repeats);
     }
 
     fn draw_indexed_indirect_count(&mut self, args: BufferRange, count: BufferRange, max: u32) {
@@ -161,6 +201,9 @@ impl CommandList for VulkanList {
     }
 
     fn copy_buffer(&mut self, source: BufferRange, destination: BufferRange) {
+        if source.size != destination.size {
+            panic!("a copy's ranges have to be of one size");
+        }
         shim::shim_copy_buffer(
             self.shared.device,
             self.list,
@@ -172,11 +215,11 @@ impl CommandList for VulkanList {
         );
     }
 
-    fn copy_buffer_to_texture(&mut self, source: BufferRange, destination: TextureView) {
+    fn copy_buffer_to_texture(&mut self, source: BufferRange, destination: &TextureRegion) {
         shim::shim_copy_buffer_to_image(self.shared.device, self.list, &self.image_copy(source, destination));
     }
 
-    fn copy_texture_to_buffer(&mut self, source: TextureView, destination: BufferRange) {
+    fn copy_texture_to_buffer(&mut self, source: &TextureRegion, destination: BufferRange) {
         shim::shim_copy_image_to_buffer(self.shared.device, self.list, &self.image_copy(destination, source));
     }
 
@@ -192,7 +235,7 @@ impl CommandList for VulkanList {
             let destination_access = lowering::accesses(meant.destination_access);
             match barrier.resource {
                 ResourceRange::Buffer(buffer) => buffers.push(BufferBarrier {
-                    buffer: self.shared.buffers.get(buffer.key.index).buffer,
+                    buffer: self.shared.buffers.get(buffer.key.index).native.buffer,
                     source_stages,
                     source_access,
                     destination_stages,

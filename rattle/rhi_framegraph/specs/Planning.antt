@@ -1,0 +1,232 @@
+-- `src/planner.rt` over values. How far a barrier reaches ahead is left open, so these are relations.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, leb, ltb, max, not, true, ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌^◌, ◌≡◌, ◌≤◌, ◌<◌, ◌||◌, ◌∷◌, ◌≢◌, ◌⊎◌
+from Rattle.rhi.types use
+    AsyncCompute, Graphics, Transfer, backend-QueueKind as QueueKind, backend-Signal as Signal, backend-Wait as Wait,
+    command-Barrier as Barrier, command-Stages as Stages, command-Use as Use, resource-ResourceRange as ResourceRange,
+    deletion-Deletion as Deletion, slots-Key as Key
+use Rattle.rhi.types as rhi
+from Rattle.rhi_framegraph.specs.Parts use Widens, is_hosts, is_supported, same_queue, timeline_of, value_on
+from Rattle.rhi_framegraph.specs.Resources use Barriers, IsWindow, layer_waits, new_parts, no_layer_refuses, tracked_after, within
+from Rattle.rhi_framegraph.types use
+    Read, gpu-Object as Object, tracked-HostAccess as HostAccess, part-Part as Part, part-Place as Place, part-Step as Step, planner-Batch as Batch, planner-Pass as Pass, planner-Plan as Plan,
+    planner-PlannedPass as PlannedPass, planner-Planner as Planner, planner-Signalled as Signalled,
+    planner-Undo as Undo, tracked-Role as Role, tracked-Tracked as Tracked, tracked-Window as Window
+from Rattle.rhi_semantics.specs use range
+from native.List use get_elem?, set
+
+-- Each resource at the number that `rhi_semantics` gives it.
+abbrev pub Table : Type 0
+Table = List (Option Tracked)
+
+-- ---- Timelines
+
+abbrev pub IsBehind : (one other : Signalled) → Type 0
+IsBehind one other = (one.graphics ≤ other.graphics) × (one.async_compute ≤ other.async_compute)
+    × (one.transfer ≤ other.transfer)
+
+abbrev pub AllPassed : ((timeline value : ℕ) → Type 0) → Signalled → Type 0
+AllPassed Passed signalled = (on : QueueKind) → Passed (timeline_of on) (value_on signalled on)
+
+-- By `timeline_of`.
+abbrev pub values_of : Signalled → List ℕ
+values_of signalled = [ signalled.graphics, signalled.async_compute, signalled.transfer ]
+
+abbrev pub each_until : (until : List ℕ) → List Object → List (Deletion Object)
+each_until _ [] = []
+each_until until (object ∷ rest) = record { item = object; until = until } ∷ each_until until rest
+
+abbrev pub latest : Signalled → Signalled → Signalled
+latest one other = record {
+  graphics = max one.graphics other.graphics;
+  async_compute = max one.async_compute other.async_compute;
+  transfer = max one.transfer other.transfer;
+}
+
+abbrev pub with_value : Signalled → QueueKind → ℕ → Signalled
+with_value signalled Graphics value = record signalled { graphics = value }
+with_value signalled AsyncCompute value = record signalled { async_compute = value }
+with_value signalled Transfer value = record signalled { transfer = value }
+
+-- ---- Overlap
+
+abbrev pub meet : (first count other other_count : ℕ) → Bool
+meet first count other other_count =
+    cond (leb first other) (ltb (other - first) count) (ltb (first - other) other_count)
+
+abbrev pub overlap : ResourceRange → ResourceRange → Bool
+overlap one other = eqb (range one).resource (range other).resource
+    && (meet (range one).first_mip (range one).mips (range other).first_mip (range other).mips
+      && meet (range one).first_layer (range one).layers (range other).first_layer (range other).layers)
+
+abbrev pub overlaps_any : ResourceRange → List Use → Bool
+overlaps_any _ [] = false
+overlaps_any resource (used ∷ rest) = overlap resource used.resource || overlaps_any resource rest
+
+abbrev pub any_overlap : List Use → Bool
+any_overlap [] = false
+any_overlap (used ∷ rest) = overlaps_any used.resource rest || any_overlap rest
+
+abbrev pub union : Stages → Stages → Stages
+union some more = record {
+  vertex = some.vertex || more.vertex;
+  fragment = some.fragment || more.fragment;
+  compute = some.compute || more.compute;
+}
+
+abbrev pub key_of : ResourceRange → Key
+key_of (rhi.Buffer buffer) = buffer.key
+key_of (rhi.Texture range_) = range_.texture.key
+
+-- ---- Undoing
+
+abbrev pub put_back : Table → Undo → Table
+put_back resources undo = set resources undo.id undo.before
+
+-- The latest is last, and is undone first.
+abbrev pub restored : Table → List Undo → Table
+restored resources [] = resources
+restored resources (first ∷ later) = put_back (restored resources later) first
+
+-- ---- A use, a pass, and passes
+
+-- A use of a resource that the planner accepts, and what it needs.
+pub record UseOf (step : Step) (resource : ResourceRange) (tracked : Tracked) (waits : List Wait)
+    (after : Tracked) (waits' : List Wait) (barriers : List Barrier) : Type 0 where
+  pub window : Window
+  pub key_is : tracked.key ≡ key_of resource
+  pub supported : is_supported step.place.queue tracked.is_image tracked.host_visible step.access ≡ true
+  pub window_is : IsWindow resource window
+  pub accepted : no_layer_refuses window step.access 0 tracked.layers ≡ true
+  pub after_is : after ≡ tracked_after window step tracked
+  pub waits_are : waits' ≡ layer_waits window step.place.queue 0 tracked.layers waits
+  pub barriers_are : Barriers resource window step tracked.layers barriers
+
+pub record UseStep (step : Step) (resource : ResourceRange) (before : Table) (waits : List Wait)
+    (after : Table) (waits' : List Wait) (barriers : List Barrier) : Type 0 where
+  pub tracked : Tracked
+  pub next : Tracked
+  pub found : get_elem? before (range resource).resource ≡ Some (Some tracked)
+  pub use_ : UseOf step resource tracked waits next waits' barriers
+  pub after_is : after ≡ set before (range resource).resource (Some next)
+
+pub data Uses (place : Place) (before : Table) (waits : List Wait)
+    : List Use → Table → List Wait → List Barrier → Type 0 where
+  none : Uses place before waits [] before waits []
+  another : {done : List Use} {now after : Table} {waits_now waits_after : List Wait} {barriers more : List Barrier}
+      (used : Use) (step : Step) → step.place ≡ place → step.access ≡ used.access
+      → Widens place.queue used.access step.after
+      → Uses place before waits done now waits_now barriers
+      → UseStep step used.resource now waits_now after waits_after more
+      → Uses place before waits (done ++ [ used ]) after waits_after (barriers ++ more)
+
+abbrev pub place_of : Batch → Place
+place_of batch = record { queue = batch.queue; value = batch.signal.value }
+
+-- A pass joins the submission.
+pub record Joins (pass : Pass) (index : ℕ) (resources : Table) (batch : Batch) (resources' : Table)
+    (batch' : Batch) : Type 0 where
+  pub barriers : List Barrier
+  pub no_overlap : any_overlap pass.uses ≡ false
+  pub same_queue_ : batch.queue ≡ pass.queue
+  pub uses : Uses (place_of batch) resources batch.waits pass.uses resources' batch'.waits barriers
+  pub passes_are : batch'.passes ≡ batch.passes ++ [ record { pass = index; barriers = barriers } ]
+  pub queue_kept : batch'.queue ≡ batch.queue
+  pub signal_kept : batch'.signal ≡ batch.signal
+
+pub record IsNew (queue : QueueKind) (signalled : Signalled) (batch : Batch) : Type 0 where
+  pub queue_is : batch.queue ≡ queue
+  pub waits_are : batch.waits ≡ []
+  pub passes_are : batch.passes ≡ []
+  pub timeline_is : batch.signal.timeline ≡ timeline_of queue
+  pub value_is : batch.signal.value ≡ value_on signalled queue + 1
+
+-- A pass goes on with the last submission or starts one.
+abbrev pub Opens : QueueKind → (batches : List Batch) → Signalled → Batch → (batches' : List Batch) → Signalled → Type 0
+Opens queue batches signalled batch batches' signalled' =
+    ((batches ≡ batches' ++ [ batch ]) × (batch.queue ≡ queue) × (signalled' ≡ signalled))
+      ⊎ ((batches' ≡ batches) × IsNew queue signalled batch × (batch.signal.value < 2 ^ 64)
+          × (signalled' ≡ with_value signalled queue batch.signal.value))
+
+pub data Planned (resources : Table) (signalled : Signalled)
+    : List Pass → Table → Signalled → List Batch → Type 0 where
+  nothing : Planned resources signalled [] resources signalled []
+  joins : {done : List Pass} {now after : Table} {signalled_now : Signalled} {batches : List Batch}
+      {batch batch' : Batch} (pass : Pass)
+      → Planned resources signalled done now signalled_now (batches ++ [ batch ])
+      → Joins pass (length done) now batch after batch'
+      → Planned resources signalled (done ++ [ pass ]) after signalled_now (batches ++ [ batch' ])
+  starts : {done : List Pass} {now after : Table} {signalled_now : Signalled} {batches : List Batch}
+      {batch batch' : Batch} (pass : Pass)
+      → Planned resources signalled done now signalled_now batches
+      → IsNew pass.queue signalled_now batch → batch.signal.value < 2 ^ 64
+      → Joins pass (length done) now batch after batch'
+      → Planned resources signalled (done ++ [ pass ]) after (with_value signalled_now pass.queue batch.signal.value)
+          (batches ++ [ batch' ])
+
+abbrev pub Plans : Planner → List Pass → Plan → Planner → Type 0
+Plans before passes plan after =
+    Planned before.resources before.signalled passes after.resources after.signalled plan.batches
+      × (after.waited ≡ before.waited)
+
+-- The lists one after the other.
+abbrev pub joined : List (List PlannedPass) → List PlannedPass
+joined [] = []
+joined (first ∷ rest) = first ++ joined rest
+
+-- ---- The CPU
+
+-- The CPU touches a buffer that it has to itself. It is filled from then on, and a read needs it to be filled before.
+pub record HostUse (access : HostAccess) (waited : Signalled) (before after : Tracked) : Type 0 where
+  pub part : Part
+  pub mapped : before.host_visible ≡ true
+  pub layers_are : before.layers ≡ [ [ part ] ]
+  pub hosts : is_hosts part waited ≡ true
+  pub filled : access ≡ Read → part.is_filled ≡ true
+  pub after_is : after ≡ record before { layers = [ [ record part { is_filled = true } ] ] }
+
+pub record HostStep (before : Planner) (slot : ℕ) (access : HostAccess) (after : Planner) : Type 0 where
+  pub tracked : Tracked
+  pub next : Tracked
+  pub found : get_elem? before.resources (slot * 2) ≡ Some (Some tracked)
+  pub use_ : HostUse access before.waited tracked next
+  pub after_is : after ≡ record before { resources = set before.resources (slot * 2) (Some next) }
+
+abbrev pub planner_waited : Planner → (until : Signalled) → Planner
+planner_waited planner until = record planner { waited = latest planner.waited until }
+
+-- ---- Tracking
+
+abbrev pub none_yet : Signalled
+none_yet = record { graphics = 0; async_compute = 0; transfer = 0 }
+
+abbrev pub new_planner : Planner
+new_planner = record { resources = []; signalled = none_yet; waited = none_yet }
+
+abbrev pub buffer_role : Role
+buffer_role = record { color_target = false; depth_target = false; storage = true; is_surface = false }
+
+abbrev pub new_buffer : Key → (mapped : Bool) → Tracked
+new_buffer key mapped = record {
+  key = key; is_image = false; host_visible = mapped; role = buffer_role; is_acquired = false; mips = 1;
+  layers = new_parts 1 1;
+}
+
+abbrev pub new_texture : Key → Role → (is_acquired : Bool) → (mips layers : ℕ) → Tracked
+new_texture key role is_acquired mips layers = record {
+  key = key; is_image = true; host_visible = false; role = role; is_acquired = is_acquired; mips = mips; layers = new_parts layers mips;
+}
+
+abbrev pub Forgets : Planner → (id : ℕ) → Planner → Type 0
+Forgets before id after = (after ≡ before) ⊎ (after ≡ record before { resources = set before.resources id None })
+
+abbrev pub padding : ℕ → Table
+padding zero = []
+padding (suc more) = None ∷ padding more
+
+abbrev pub tracking : Planner → (id : ℕ) → Tracked → Planner
+tracking planner id tracked = record planner {
+  resources = set (planner.resources ++ padding (id + 1 - length planner.resources)) id (Some tracked);
+}

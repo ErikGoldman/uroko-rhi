@@ -1,0 +1,372 @@
+-- The barriers before a use have just the one that each part needs.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, cond, eqb, false, inl, inr, leb, not, refl, true, ℕ, ⊤, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from Rattle.rhi.types use
+    backend-QueueKind as QueueKind, command-Access as Access, command-Barrier as Barrier,
+    resource-ResourceRange as ResourceRange
+use Rattle.rhi.types as rhi
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.rhi_framegraph.specs.Lemmas.Quiet use Quiet, barrier_elsewhere, barriers_append, quiet_append
+from Rattle.rhi_framegraph.specs.Lemmas.Steps use Served, Serves, source_use
+from Rattle.rhi_framegraph.specs.Lemmas.Windows use in_window, part_at, row_of
+from Rattle.rhi_framegraph.specs.Parts use source_of
+from Rattle.rhi_framegraph.specs.Resources use
+    Barriers, IsWindow, LayersHave, RowHas, barrier_after, barrier_if, layer_barriers, part_of, row_barriers, within
+from Rattle.rhi_framegraph.specs.Streams use barriers_of, use_of
+from Rattle.rhi_framegraph.types use
+    part-Part as Part, part-Source as Source, part-Step as Step, tracked-Window as Window
+from Rattle.rhi_model.specs.Lemmas.Masks use both
+from Rattle.rhi_model.specs.Planning use barrier_between
+from Rattle.rhi_model.specs.State use covers
+use Rattle.rhi_model.specs.State as state
+use Rattle.rhi_model.types as model
+from Rattle.rhi_semantics.specs use barrier, is_image, queue, range
+from native.List use get_elem?
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Which parts a range covers
+
+counted_within : (first count index : ℕ) → state.within first count index ≡ within first (first + count) index
+counted_within first count index = grind
+
+pub window_covers : (resource : ResourceRange) (window : Window) (at : model.stream-Subresource) → IsWindow resource window
+    → (range resource).resource ≡ at.resource → covers (range resource) at ≡ in_window window at.layer at.mip
+window_covers resource window at is same =
+    grind only (same, is.first_mip, is.end_mip, is.first_layer, is.end_layer,
+      counted_within (range resource).first_mip (range resource).mips at.mip,
+      counted_within (range resource).first_layer (range resource).layers at.layer)
+
+pub same_kind : (resource : ResourceRange) (layer mip : ℕ) → is_image (part_of resource layer mip) ≡ is_image resource
+same_kind (rhi.Buffer _) _ _ = refl
+same_kind (rhi.Texture _) _ _ = refl
+
+only_one : (first index : ℕ) → first ≢ index → state.within first 1 index ≡ false
+only_one first index other = grind
+
+itself_within : (first : ℕ) → state.within first 1 first ≡ true
+itself_within first = grind
+
+part_elsewhere : (resource : ResourceRange) (window : Window) (at : model.stream-Subresource) (layer mip : ℕ)
+    → IsWindow resource window → in_window window layer mip ≡ true → (layer ≢ at.layer) ⊎ (mip ≢ at.mip)
+    → covers (range (part_of resource layer mip)) at ≡ false
+part_elsewhere (rhi.Buffer buffer) window at layer mip is inside other =
+    elim other [
+      | inl layer_ ↦
+          let first : layer ≡ 0 = grind only (is.first_layer, is.end_layer, inside) in
+          grind only (only_one 0 at.layer (λ zero_. layer_ (first ∙ zero_)))
+      | inr mip_ ↦
+          let first : mip ≡ 0 = grind only (is.first_mip, is.end_mip, inside) in
+          grind only (only_one 0 at.mip (λ zero_. mip_ (first ∙ zero_)))
+    ]
+part_elsewhere (rhi.Texture _) window at layer mip _ _ other = elim other [
+    | inl layer_ ↦ grind only (only_one layer at.layer layer_)
+    | inr mip_ ↦ grind only (only_one mip at.mip mip_)
+  ]
+
+part_outside : (resource : ResourceRange) (window : Window) (at : model.stream-Subresource) (layer mip : ℕ)
+    → IsWindow resource window → in_window window layer mip ≡ true → covers (range resource) at ≡ false
+    → covers (range (part_of resource layer mip)) at ≡ false
+part_outside (rhi.Buffer _) _ _ _ _ _ _ outside = outside
+part_outside (rhi.Texture it) window at layer mip is inside outside =
+    elim (same_or_not layer at.layer) [
+      | inr layer_ ↦ part_elsewhere (rhi.Texture it) window at layer mip is inside (inl layer_)
+      | inl layer_ ↦ elim (same_or_not mip at.mip) [
+          | inr mip_ ↦ part_elsewhere (rhi.Texture it) window at layer mip is inside (inr mip_)
+          | inl mip_ ↦
+              let whole : in_window window at.layer at.mip ≡ true =
+                ap (λ l. in_window window l at.mip) (sym layer_) ∙ ap (in_window window layer) (sym mip_) ∙ inside in
+              go (eqb (it.texture.key.index * 2 + 1) at.resource) refl whole
+        ]
+    ]
+  where
+    go : (b : Bool) → eqb (it.texture.key.index * 2 + 1) at.resource ≡ b → in_window window at.layer at.mip ≡ true
+        → covers (range (part_of (rhi.Texture it) layer mip)) at ≡ false
+    go false other _ = grind only other
+    go true same whole =
+      let same_ : it.texture.key.index * 2 + 1 ≡ at.resource = grind only same in
+      absurd (grind only (window_covers (rhi.Texture it) window at is same_, whole, outside))
+
+part_here : (resource : ResourceRange) (window : Window) (at : model.stream-Subresource) → IsWindow resource window
+    → (range resource).resource ≡ at.resource → in_window window at.layer at.mip ≡ true
+    → covers (range (part_of resource at.layer at.mip)) at ≡ true
+part_here (rhi.Buffer buffer) window at is same inside =
+    let layer_ : at.layer ≡ 0 = grind only (is.first_layer, is.end_layer, inside) in
+    let mip_ : at.mip ≡ 0 = grind only (is.first_mip, is.end_mip, inside) in
+    grind only (same, layer_, mip_, itself_within 0)
+part_here (rhi.Texture _) window at _ same _ = grind only (same, itself_within at.layer, itself_within at.mip)
+
+-- ---- One barrier
+
+meant_if : (waited : Bool) (on : QueueKind) (resource : ResourceRange) (before after : Access)
+    → barrier (queue on) (barrier_after resource (record { before = before; is_waited_for = waited }) after)
+      ≡ barrier_between (is_image resource) (queue on) (range resource)
+          (source_use (record { before = before; is_waited_for = waited })) (use_of after)
+meant_if false _ _ _ _ = refl
+meant_if true _ _ _ _ = refl
+
+meant : (on : QueueKind) (image : Bool) (resource : ResourceRange) (source : Source) (after : Access)
+    → is_image resource ≡ image → barrier (queue on) (barrier_after resource source after)
+      ≡ barrier_between image (queue on) (range resource) (source_use source) (use_of after)
+meant on _ resource source after is = meant_if source.is_waited_for on resource source.before after
+    ∙ ap (λ i. barrier_between i (queue on) (range resource) (source_use source) (use_of after)) is
+
+mod _ (at : model.stream-Subresource) (image mapped : Bool) where
+  pub serves_after : (on : QueueKind) (source : Option Source) (after : Access) (front commands : List model.stream-Command)
+      → Quiet at front → Serves at image mapped on source after commands
+      → Serves at image mapped on source after (front ++ commands)
+  serves_after _ None _ front commands quiet more = quiet_append at front commands quiet more
+  serves_after _ (Some _) _ front _ quiet served = record {
+    before = front ++ served.before;
+    over = served.over;
+    rest = served.rest;
+    commands_are = ap (λ l. front ++ l) served.commands_are ∙ sym (append_assoc front served.before _);
+    covered = served.covered;
+    before_quiet = quiet_append at front served.before quiet served.before_quiet;
+    rest_quiet = served.rest_quiet;
+  }
+
+  pub serves_before : (on : QueueKind) (source : Option Source) (after : Access) (commands back : List model.stream-Command)
+      → Quiet at back → Serves at image mapped on source after commands
+      → Serves at image mapped on source after (commands ++ back)
+  serves_before _ None _ commands back quiet more = quiet_append at commands back more quiet
+  serves_before _ (Some _) _ _ back quiet served = record {
+    before = served.before;
+    over = served.over;
+    rest = served.rest ++ back;
+    commands_are = ap (λ l. l ++ back) served.commands_are ∙ append_assoc served.before _ back;
+    covered = served.covered;
+    before_quiet = served.before_quiet;
+    rest_quiet = quiet_append at served.rest back served.rest_quiet quiet;
+  }
+
+  one_serves : (on : QueueKind) (resource : ResourceRange) (source : Source) (after : Access) → is_image resource ≡ image
+      → covers (range resource) at ≡ true
+      → Serves at image mapped on (Some source) after (barriers_of on [ barrier_after resource source after ])
+  one_serves on resource source after image_is inside = record {
+    before = [];
+    over = range resource;
+    rest = [];
+    commands_are = ap (λ b. [ model.Barrier b ]) (meant on image resource source after image_is);
+    covered = inside;
+    before_quiet = tt;
+    rest_quiet = tt;
+  }
+
+  if_serves : (on : QueueKind) (resource : ResourceRange) (source : Option Source) (after : Access)
+      → is_image resource ≡ image → covers (range resource) at ≡ true
+      → Serves at image mapped on source after (barriers_of on (barrier_if resource source after))
+  if_serves _ _ None _ _ _ = tt
+  if_serves on resource (Some source) after image_is inside = one_serves on resource source after image_is inside
+
+  if_quiet : (on : QueueKind) (resource : ResourceRange) (source : Option Source) (after : Access)
+      → covers (range resource) at ≡ false → Quiet at (barriers_of on (barrier_if resource source after))
+  if_quiet _ _ None _ _ = tt
+  if_quiet on resource (Some source) after outside =
+      (barrier_elsewhere at (barrier (queue on) (barrier_after resource source after)) outside, tt)
+
+  -- ---- A row, and rows
+
+  mod _ (on : QueueKind) (resource : ResourceRange) (window : Window) (step : Step) (is : IsWindow resource window) where
+    abbrev here_of : (layer mip : ℕ) → Part → List Barrier
+    here_of layer mip part = cond (within window.first_mip window.end_mip mip)
+        (barrier_if (part_of resource layer mip) (source_of part step) step.after) []
+
+    cell_quiet : (layer mip : ℕ) (part : Part) → within window.first_layer window.end_layer layer ≡ true
+        → (layer ≢ at.layer) ⊎ (mip ≢ at.mip) → Quiet at (barriers_of on (here_of layer mip part))
+    cell_quiet layer mip part in_layers other = go (within window.first_mip window.end_mip mip) refl
+      where
+        go : (b : Bool) → within window.first_mip window.end_mip mip ≡ b → Quiet at (barriers_of on
+            (cond b (barrier_if (part_of resource layer mip) (source_of part step) step.after) []))
+        go false _ = tt
+        go true in_mips = if_quiet on (part_of resource layer mip) (source_of part step) step.after
+          (part_elsewhere resource window at layer mip is (grind only (in_layers, in_mips)) other)
+
+    row_quiet : (layer i : ℕ) (row : List Part) → within window.first_layer window.end_layer layer ≡ true
+        → (layer ≢ at.layer) ⊎ (at.mip < i) → Quiet at (barriers_of on (row_barriers resource window step layer i row))
+    row_quiet _ _ [] _ _ = tt
+    row_quiet layer i (part ∷ rest) in_layers other =
+        subst (Quiet at) (sym (barriers_append on (here_of layer i part) (row_barriers resource window step layer (i + 1) rest)))
+          (quiet_append at (barriers_of on (here_of layer i part)) _
+            (cell_quiet layer i part in_layers (elim other [
+              | inl layer_ ↦ inl layer_
+              | inr later ↦ inr (λ same. absurd (omega only (later, same)))
+            ]))
+            (row_quiet layer (i + 1) rest in_layers (elim other [
+              | inl layer_ ↦ inl layer_
+              | inr later ↦ inr (let next : at.mip < i + 1 = omega only later in next)
+            ])))
+
+    row_serves : (i : ℕ) (row : List Part) (j : ℕ) {part : Part} → get_elem? row j ≡ Some part → i + j ≡ at.mip
+        → is_image resource ≡ image → (range resource).resource ≡ at.resource
+        → in_window window at.layer at.mip ≡ true
+        → Serves at image mapped on (source_of part step) step.after
+            (barriers_of on (row_barriers resource window step at.layer i row))
+    row_serves _ [] _ never _ _ _ _ = absurd (grind only never)
+    row_serves i (first ∷ rest) zero {part} found counted image_is same inside =
+        let (in_layers, in_mips) = both {a = within window.first_layer window.end_layer at.layer} inside in
+        let it : first ≡ part = grind only found in
+        let i_is : i ≡ at.mip = omega only counted in
+        let here : Serves at image mapped on (source_of part step) step.after (barriers_of on (here_of at.layer i first)) =
+          subst (λ p. Serves at image mapped on (source_of part step) step.after (barriers_of on (here_of at.layer i p))) (sym it)
+            (subst (λ n. Serves at image mapped on (source_of part step) step.after (barriers_of on (here_of at.layer n part)))
+              (sym i_is)
+              (subst (λ b. Serves at image mapped on (source_of part step) step.after (barriers_of on
+                  (cond b (barrier_if (part_of resource at.layer at.mip) (source_of part step) step.after) [])))
+                (sym in_mips)
+                (if_serves on (part_of resource at.layer at.mip) (source_of part step) step.after
+                  (same_kind resource at.layer at.mip ∙ image_is) (part_here resource window at is same inside)))) in
+        subst (Serves at image mapped on (source_of part step) step.after)
+          (sym (barriers_append on (here_of at.layer i first) (row_barriers resource window step at.layer (i + 1) rest)))
+          (serves_before on (source_of part step) step.after (barriers_of on (here_of at.layer i first)) _
+            (row_quiet at.layer (i + 1) rest in_layers (inr (let next : at.mip < i + 1 = omega only counted in next))) here)
+    row_serves i (first ∷ rest) (suc j) {part} found counted image_is same inside =
+        let (in_layers, _) = both {a = within window.first_layer window.end_layer at.layer} inside in
+        subst (Serves at image mapped on (source_of part step) step.after)
+          (sym (barriers_append on (here_of at.layer i first) (row_barriers resource window step at.layer (i + 1) rest)))
+          (serves_after on (source_of part step) step.after (barriers_of on (here_of at.layer i first)) _
+            (cell_quiet at.layer i first in_layers (inr (λ same_. absurd (omega only (counted, same_)))))
+            (row_serves (i + 1) rest j found (let next : i + 1 + j ≡ at.mip = omega only counted in next) image_is same inside))
+
+    abbrev rows_here : (layer : ℕ) → List Part → List Barrier
+    rows_here layer row =
+        cond (within window.first_layer window.end_layer layer) (row_barriers resource window step layer 0 row) []
+
+    whole_row_quiet : (layer : ℕ) (row : List Part) → layer ≢ at.layer → Quiet at (barriers_of on (rows_here layer row))
+    whole_row_quiet layer row other = go (within window.first_layer window.end_layer layer) refl
+      where
+        go : (b : Bool) → within window.first_layer window.end_layer layer ≡ b
+            → Quiet at (barriers_of on (cond b (row_barriers resource window step layer 0 row) []))
+        go false _ = tt
+        go true in_layers = row_quiet layer 0 row in_layers (inl other)
+
+    layers_quiet : (i : ℕ) (layers : List (List Part)) → at.layer < i
+        → Quiet at (barriers_of on (layer_barriers resource window step i layers))
+    layers_quiet _ [] _ = tt
+    layers_quiet i (row ∷ rest) later =
+        subst (Quiet at) (sym (barriers_append on (rows_here i row) (layer_barriers resource window step (i + 1) rest)))
+          (quiet_append at (barriers_of on (rows_here i row)) _
+            (whole_row_quiet i row (λ same. absurd (omega only (later, same))))
+            (layers_quiet (i + 1) rest (let next : at.layer < i + 1 = omega only later in next)))
+
+    layers_serve : (i : ℕ) (layers : List (List Part)) (j : ℕ) {row : List Part} {part : Part}
+        → get_elem? layers j ≡ Some row → get_elem? row at.mip ≡ Some part → i + j ≡ at.layer
+        → is_image resource ≡ image → (range resource).resource ≡ at.resource
+        → in_window window at.layer at.mip ≡ true
+        → Serves at image mapped on (source_of part step) step.after
+            (barriers_of on (layer_barriers resource window step i layers))
+    layers_serve _ [] _ never _ _ _ _ _ = absurd (grind only never)
+    layers_serve i (first ∷ rest) zero {row} {part} found at_mip counted image_is same inside =
+        let (in_layers, _) = both {a = within window.first_layer window.end_layer at.layer} inside in
+        let it : first ≡ row = grind only found in
+        let i_is : i ≡ at.layer = omega only counted in
+        let zero_ : 0 + at.mip ≡ at.mip = omega in
+        let here : Serves at image mapped on (source_of part step) step.after (barriers_of on (rows_here i first)) =
+          subst (λ r. Serves at image mapped on (source_of part step) step.after (barriers_of on (rows_here i r))) (sym it)
+            (subst (λ n. Serves at image mapped on (source_of part step) step.after (barriers_of on (rows_here n row))) (sym i_is)
+              (subst (λ b. Serves at image mapped on (source_of part step) step.after (barriers_of on
+                  (cond b (row_barriers resource window step at.layer 0 row) []))) (sym in_layers)
+                (row_serves 0 row at.mip at_mip zero_ image_is same inside))) in
+        subst (Serves at image mapped on (source_of part step) step.after)
+          (sym (barriers_append on (rows_here i first) (layer_barriers resource window step (i + 1) rest)))
+          (serves_before on (source_of part step) step.after (barriers_of on (rows_here i first)) _
+            (layers_quiet (i + 1) rest (let next : at.layer < i + 1 = omega only counted in next)) here)
+    layers_serve i (first ∷ rest) (suc j) {part = part} found at_mip counted image_is same inside =
+        subst (Serves at image mapped on (source_of part step) step.after)
+          (sym (barriers_append on (rows_here i first) (layer_barriers resource window step (i + 1) rest)))
+          (serves_after on (source_of part step) step.after (barriers_of on (rows_here i first)) _
+            (whole_row_quiet i first (λ same_. absurd (omega only (counted, same_))))
+            (layers_serve (i + 1) rest j found at_mip (let next : i + 1 + j ≡ at.layer = omega only counted in next)
+              image_is same inside))
+
+    -- ---- One barrier for all
+
+    row_has_it : (source : Source) (i : ℕ) (row : List Part) (j : ℕ) {part : Part} → RowHas window step source i row
+        → get_elem? row j ≡ Some part → within window.first_mip window.end_mip (i + j) ≡ true
+        → source_of part step ≡ Some source
+    row_has_it _ _ [] _ _ never _ = absurd (grind only never)
+    row_has_it source i (first ∷ _) zero {part} (here, _) found inside =
+        let it : first ≡ part = grind only found in
+        let i_is : i ≡ i + 0 = omega in
+        ap (λ p. source_of p step) (sym it) ∙ here (ap (within window.first_mip window.end_mip) i_is ∙ inside)
+    row_has_it source i (_ ∷ rest) (suc j) (_, later) found inside =
+        let next : i + 1 + j ≡ i + suc j = omega in
+        row_has_it source (i + 1) rest j later found (ap (within window.first_mip window.end_mip) next ∙ inside)
+
+    layers_have_it : (source : Source) (i : ℕ) (layers : List (List Part)) (j mip : ℕ) {row : List Part} {part : Part}
+        → LayersHave window step source i layers → get_elem? layers j ≡ Some row → get_elem? row mip ≡ Some part
+        → within window.first_layer window.end_layer (i + j) ≡ true
+        → within window.first_mip window.end_mip mip ≡ true → source_of part step ≡ Some source
+    layers_have_it _ _ [] _ _ _ never _ _ _ = absurd (grind only never)
+    layers_have_it source i (first ∷ _) zero mip {row} (here, _) found at_mip inside in_mips =
+        let it : first ≡ row = grind only found in
+        let i_is : i ≡ i + 0 = omega in
+        let zero_ : 0 + mip ≡ mip = omega in
+        row_has_it source 0 row mip
+          (subst (RowHas window step source 0) it (here (ap (within window.first_layer window.end_layer) i_is ∙ inside)))
+          at_mip (ap (within window.first_mip window.end_mip) zero_ ∙ in_mips)
+    layers_have_it source i (_ ∷ rest) (suc j) mip (_, later) found at_mip inside in_mips =
+        let next : i + 1 + j ≡ i + suc j = omega in
+        layers_have_it source (i + 1) rest j mip later found at_mip
+          (ap (within window.first_layer window.end_layer) next ∙ inside) in_mips
+
+    pub barriers_serve : (layers : List (List Part)) {part : Part} (barriers : List Barrier)
+        → Barriers resource window step layers barriers → part_at layers at.layer at.mip ≡ Some part
+        → is_image resource ≡ image → (range resource).resource ≡ at.resource
+        → in_window window at.layer at.mip ≡ true
+        → Serves at image mapped on (source_of part step) step.after (barriers_of on barriers)
+    barriers_serve layers {part} barriers given is_part image_is same inside =
+        let (row, found, at_mip) = row_of layers at.layer at.mip is_part in
+        let (in_layers, in_mips) = both {a = within window.first_layer window.end_layer at.layer} inside in
+        let zero_ : 0 + at.layer ≡ at.layer = omega in
+        elim given [
+          | inl each ↦ subst (λ l. Serves at image mapped on (source_of part step) step.after (barriers_of on l)) (sym each)
+              (layers_serve 0 layers at.layer found at_mip zero_ image_is same inside)
+          | inr (source, have, one) ↦
+              let source_is = layers_have_it source 0 layers at.layer at.mip have found at_mip
+                (ap (within window.first_layer window.end_layer) zero_ ∙ in_layers) in_mips in
+              subst (λ l. Serves at image mapped on (source_of part step) step.after (barriers_of on l)) (sym one)
+                (subst (λ s. Serves at image mapped on s step.after
+                    (barriers_of on [ barrier_after resource source step.after ])) (sym source_is)
+                  (one_serves on resource source step.after image_is (window_covers resource window at is same ∙ inside)))
+        ]
+
+    -- A barrier over other parts, or another resource, does nothing here.
+    outside_row : (layer i : ℕ) (row : List Part) → covers (range resource) at ≡ false
+        → within window.first_layer window.end_layer layer ≡ true
+        → Quiet at (barriers_of on (row_barriers resource window step layer i row))
+    outside_row _ _ [] _ _ = tt
+    outside_row layer i (part ∷ rest) outside in_layers =
+        subst (Quiet at) (sym (barriers_append on (here_of layer i part) (row_barriers resource window step layer (i + 1) rest)))
+          (quiet_append at (barriers_of on (here_of layer i part)) _
+            (go (within window.first_mip window.end_mip i) refl) (outside_row layer (i + 1) rest outside in_layers))
+      where
+        go : (b : Bool) → within window.first_mip window.end_mip i ≡ b → Quiet at (barriers_of on
+            (cond b (barrier_if (part_of resource layer i) (source_of part step) step.after) []))
+        go false _ = tt
+        go true in_mips = if_quiet on (part_of resource layer i) (source_of part step) step.after
+          (part_outside resource window at layer i is (grind only (in_layers, in_mips)) outside)
+
+    outside_layers : (i : ℕ) (layers : List (List Part)) → covers (range resource) at ≡ false
+        → Quiet at (barriers_of on (layer_barriers resource window step i layers))
+    outside_layers _ [] _ = tt
+    outside_layers i (row ∷ rest) outside =
+        subst (Quiet at) (sym (barriers_append on (rows_here i row) (layer_barriers resource window step (i + 1) rest)))
+          (quiet_append at (barriers_of on (rows_here i row)) _
+            (go (within window.first_layer window.end_layer i) refl) (outside_layers (i + 1) rest outside))
+      where
+        go : (b : Bool) → within window.first_layer window.end_layer i ≡ b
+            → Quiet at (barriers_of on (cond b (row_barriers resource window step i 0 row) []))
+        go false _ = tt
+        go true in_layers = outside_row i 0 row outside in_layers
+
+    pub barriers_quiet : (layers : List (List Part)) (barriers : List Barrier)
+        → Barriers resource window step layers barriers → covers (range resource) at ≡ false
+        → Quiet at (barriers_of on barriers)
+    barriers_quiet layers barriers given outside = elim given [
+        | inl each ↦ subst (λ l. Quiet at (barriers_of on l)) (sym each) (outside_layers 0 layers outside)
+        | inr (source, _, one) ↦ subst (λ l. Quiet at (barriers_of on l)) (sym one)
+            (if_quiet on resource (Some source) step.after outside)
+      ]

@@ -2,9 +2,9 @@
 
 from RattleGenerated.Prelude use
     Bool, List, [], bit_or, cond, eqb, false, inl, inr, not, refl, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌||◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌⊎◌
-from Rattle.rhi_model.crate.proofs.Masks use
+from Rattle.rhi_model.specs.Lemmas.Masks use
     both, contains_has, either, has_none, has_or, now_on, same_queue_is, still_on
-from Rattle.rhi_model.crate.proofs.Tracking use Tracks, chains, comes_before, event_follows
+from Rattle.rhi_model.specs.Lemmas.Tracking use Tracks, chains, comes_before, event_follows
 from Rattle.rhi_model.specs.Ordering use
     Available, Event, Flushes, Has, History, Visible, accesses, queue_of, transitions
 from Rattle.rhi_model.specs.State use

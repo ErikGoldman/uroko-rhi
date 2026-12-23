@@ -61,8 +61,9 @@ pub fn meaning(use_as: Access) -> Meaning
         Access::CopyDst => {
             Meaning { stages: stage::COPY, access: access::COPY_WRITE, layout: Layout::CopyDestination }
         }
-        // The swapchain's semaphore orders the presentation itself.
-        Access::Present => Meaning { stages: 0, access: 0, layout: Layout::Present },
+        // The swapchain's semaphore orders the presentation itself. It needs a stage to follow, or else it wouldn't come
+        // after the image's transition.
+        Access::Present => Meaning { stages: stage::COLOR_OUTPUT, access: 0, layout: Layout::Present },
         // The CPU may also overwrite it.
         Access::HostRead => Meaning { stages: stage::HOST, access: access::HOST, layout: Layout::General },
     }
@@ -84,7 +85,9 @@ fn shader_stages(stages: Stages) -> u32
     vertex | fragment | compute
 }
 
-pub fn queue(kind: QueueKind) -> Queue {
+pub fn queue(kind: QueueKind) -> Queue
+    ensures { result ≡ specs.queue kind }
+{
     match kind {
         QueueKind::Graphics => Queue::Graphics,
         QueueKind::AsyncCompute => Queue::AsyncCompute,
@@ -92,7 +95,9 @@ pub fn queue(kind: QueueKind) -> Queue {
     }
 }
 
-pub fn wait_stages(scope: WaitScope) -> u32 {
+pub fn wait_stages(scope: WaitScope) -> u32
+    ensures { result ≡ specs.wait_stages scope }
+{
     match scope {
         WaitScope::Everything => stage::ALL,
         WaitScope::Shaders(stages) => shader_stages(stages),
@@ -101,15 +106,21 @@ pub fn wait_stages(scope: WaitScope) -> u32 {
 }
 
 /// The model has one space of resources, where buffers take the even numbers and textures the odd ones.
-pub fn buffer_id(slot: u32) -> u64 {
+pub fn buffer_id(slot: u32) -> u64
+    ensures { result ≡ slot * 2 }
+{
     slot as u64 * 2
 }
 
-pub fn texture_id(slot: u32) -> u64 {
+pub fn texture_id(slot: u32) -> u64
+    ensures { result ≡ slot * 2 + 1 }
+{
     slot as u64 * 2 + 1
 }
 
-pub fn range(of: ResourceRange) -> Range {
+pub fn range(of: ResourceRange) -> Range
+    ensures { result ≡ specs.range of }
+{
     match of {
         ResourceRange::Buffer(buffer) => {
             Range { resource: buffer_id(buffer.key.index), first_mip: 0, mips: 1, first_layer: 0, layers: 1 }
@@ -125,15 +136,27 @@ pub fn range(of: ResourceRange) -> Range {
 }
 
 /// A buffer has no layout.
-pub fn layout(of: ResourceRange, use_as: Access) -> Option<Layout> {
+pub fn layout(of: ResourceRange, use_as: Access) -> Option<Layout>
+    ensures { result ≡ specs.layout of use_as }
+{
     match of {
         ResourceRange::Buffer(_) => None,
         ResourceRange::Texture(_) => Some(meaning(use_as).layout),
     }
 }
 
-pub fn barrier(queue: Queue, barrier: rhi::command::Barrier) -> rhi_model::Barrier {
-    let before = meaning(barrier.before);
+/// What a barrier waits for. A semaphore's wait has already made every write available.
+fn source(before: Access, is_waited_for: bool) -> Meaning
+    ensures { result ≡ specs.source before is_waited_for }
+{
+    let before = meaning(before);
+    if is_waited_for { Meaning { stages: stage::ALL, access: 0, layout: before.layout } } else { before }
+}
+
+pub fn barrier(queue: Queue, barrier: rhi::command::Barrier) -> rhi_model::Barrier
+    ensures { result ≡ specs.barrier queue barrier }
+{
+    let before = source(barrier.before, barrier.is_waited_for);
     let after = meaning(barrier.after);
     rhi_model::Barrier {
         queue,

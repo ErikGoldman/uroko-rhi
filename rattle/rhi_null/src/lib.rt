@@ -10,24 +10,54 @@ use std::sync::Mutex;
 use std::vec::Vec;
 
 use rhi::backend::{
-    Backend, Device, DeviceError, GraphicsPipelineDesc, NativeWindow, QueueKind, Submission, SurfaceError,
+    Backend, Device, DeviceError, NativeWindow, OpenOptions, QueueKind, Submission, SurfaceError,
 };
+use rhi::capabilities::{Adapter, Capabilities};
+use rhi::pipeline::GraphicsPipelineDesc;
 use rhi::resource::{BufferDesc, Format, SamplerDesc, TextureDesc};
 use rhi_model::{access, stage, Access, Checker, Command, Queue, Range, Violation};
 
 pub use list::NullList;
 
+#[derive(Drop)]
 pub struct Null;
 
 impl Backend for Null {
     type Device = NullDevice;
 
-    fn open() -> Result<NullDevice, DeviceError> {
+    fn adapters() -> Result<Vec<Adapter>, DeviceError> {
+        let mut all = Vec::new();
+        all.push(Adapter { name: "null".to_string(), is_discrete: false, lacks: None });
+        Ok(all)
+    }
+
+    fn open(_options: &OpenOptions<'_>) -> Result<NullDevice, DeviceError> {
         Ok(NullDevice {
-            state: Mutex::new(State { checker: Checker::new(), violations: Vec::new(), reached: Vec::new(), next_surface_error: None }),
+            state: Mutex::new(State { checker: Checker::new(), violations: Vec::new(), redundant_barriers: 0, reached: Vec::new(), next_surface_error: None }),
         })
     }
 }
+
+/// Those of a common GPU, so that what runs here isn't refused there.
+const CAPABILITIES: Capabilities = Capabilities {
+    max_flat_size: 16_384,
+    max_cube_size: 16_384,
+    max_volume_size: 2_048,
+    max_layers: 2_048,
+    max_samples: 8,
+    max_anisotropy: 16,
+    compressed_textures: true,
+    async_compute: true,
+    async_transfer: true,
+    sampled_images: 16_384,
+    storage_images: 16_384,
+    samplers: 1_024,
+    buffers: 16_384,
+    pipelines: 16_384,
+    mesh_shaders: false,
+    ray_tracing: false,
+    work_graphs: false,
+};
 
 #[derive(Clone, Copy)]
 struct Timeline {
@@ -39,6 +69,7 @@ struct Timeline {
 struct State {
     checker: Checker,
     violations: Vec<Violation>,
+    redundant_barriers: u64,
     /// Submissions finish at once, so this is what has been signalled.
     reached: Vec<Timeline>,
     next_surface_error: Option<SurfaceError>,
@@ -46,6 +77,11 @@ struct State {
 
 impl State {
     fn run(&mut self, command: &Command) {
+        if let Command::Barrier(barrier) = command {
+            if self.checker.is_redundant(barrier) {
+                self.redundant_barriers = self.redundant_barriers.saturating_add(1);
+            }
+        }
         if let Err(violation) = self.checker.run(command) {
             self.violations.push(violation);
         }
@@ -88,6 +124,11 @@ impl NullDevice {
         self.state.lock().violations.clone()
     }
 
+    /// How many barriers so far did nothing.
+    pub fn redundant_barriers(&self) -> u64 {
+        self.state.lock().redundant_barriers
+    }
+
     /// Makes the next `acquire` or `present` fail.
     pub fn fail_surface(&self, error: SurfaceError) {
         self.state.lock().next_surface_error = Some(error);
@@ -116,6 +157,22 @@ impl Device for NullDevice {
     type List = NullList;
     type Surface = NullSurface;
     type Pool = NullPool;
+
+    // Its work is over as soon as it is submitted.
+    ghost Passed = { λ _ _ _. ⊤ };
+    ghost Described = { λ _ _ _. ⊤ };
+
+    fn capabilities(&self) -> Capabilities {
+        CAPABILITIES
+    }
+
+    fn pipeline_cache(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn validation_errors(&self) -> u64 {
+        self.state.lock().violations.len() as u64
+    }
 
     fn create_buffer(&self, slot: u32, _desc: &BufferDesc) -> Result<(), DeviceError> {
         self.state.lock().checker.create(rhi_semantics::buffer_id(slot), 1, 1);
@@ -219,7 +276,7 @@ impl Device for NullDevice {
 
     fn surface_desc(&self, surface: &NullSurface) -> TextureDesc {
         let format = Format::Bgra8Unorm;
-        TextureDesc { width: surface.width, height: surface.height, mips: 1, layers: 1, format, storage: false }
+        TextureDesc::flat(surface.width, surface.height, format)
     }
 
     /// The presentation engine is outside of the model, so the texture starts anew.

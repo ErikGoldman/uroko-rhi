@@ -60,6 +60,18 @@ impl SlotTable {
         (index as usize) < self.slots.len() && slot_at(&self.slots, index).phase == phase
     }
 
+    /// The handles that are live now.
+    pub fn live(&self) -> Vec<Key> {
+        let mut live = Vec::new();
+        for index in 0..self.slots.len() {
+            let slot = self.slots[index];
+            if slot.phase == Phase::Live {
+                live.push(Key { index: index as u32, generation: slot.generation });
+            }
+        }
+        live
+    }
+
     /// Takes a slot that nothing uses, or gives `None` if the table is full.
     pub fn reserve(&mut self) -> Option<u32>
         ensures full { result ≡ None → self.new.slots ≡ self.old.slots }

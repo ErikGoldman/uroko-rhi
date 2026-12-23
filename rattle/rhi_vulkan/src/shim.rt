@@ -12,6 +12,48 @@ pub struct TableSizes {
 
 #[derive(Clone, Copy)]
 #[repr(C)]
+pub struct NativeAdapter {
+    pub name: [u8; 256],
+    pub lacks: [u8; 64],
+    pub is_discrete: u32,
+}
+
+impl NativeAdapter {
+    pub const EMPTY: NativeAdapter = NativeAdapter { name: [0; 256], lacks: [0; 64], is_discrete: 0 };
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct NativeCapabilities {
+    pub max_flat_size: u32,
+    pub max_cube_size: u32,
+    pub max_volume_size: u32,
+    pub max_layers: u32,
+    pub max_samples: u32,
+    pub max_anisotropy: u32,
+    pub compressed_textures: u32,
+    pub async_compute: u32,
+    pub async_transfer: u32,
+    pub tables: TableSizes,
+}
+
+impl NativeCapabilities {
+    pub const NONE: NativeCapabilities = NativeCapabilities {
+        max_flat_size: 0,
+        max_cube_size: 0,
+        max_volume_size: 0,
+        max_layers: 0,
+        max_samples: 0,
+        max_anisotropy: 0,
+        compressed_textures: 0,
+        async_compute: 0,
+        async_transfer: 0,
+        tables: TableSizes { sampled_images: 0, storage_images: 0, samplers: 0 },
+    };
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
 pub struct NativeBuffer {
     pub buffer: u64,
     pub allocation: u64,
@@ -29,10 +71,13 @@ pub struct NativeImage {
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct ImageDesc {
+    pub kind: u32,
     pub width: u32,
     pub height: u32,
+    pub depth: u32,
     pub mips: u32,
     pub layers: u32,
+    pub samples: u32,
     pub format: u32,
     pub usage: u32,
     pub aspect: u32,
@@ -70,6 +115,7 @@ pub struct ImageBarrier {
 #[repr(C)]
 pub struct Attachment {
     pub view: u64,
+    pub resolve: u64,
     pub layout: u32,
     pub load: u32,
     pub store: u32,
@@ -86,9 +132,49 @@ pub struct ImageCopy {
     pub aspect: u32,
     pub mip: u32,
     pub layer: u32,
-    pub width: u32,
-    pub height: u32,
+    pub origin: [u32; 3],
+    pub size: [u32; 3],
     pub reserved: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct ColorTarget {
+    pub format: u32,
+    pub blends: u32,
+    pub source_color: u32,
+    pub target_color: u32,
+    pub color_op: u32,
+    pub source_alpha: u32,
+    pub target_alpha: u32,
+    pub alpha_op: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct PipelineState {
+    pub topology: u32,
+    pub cull: u32,
+    pub front: u32,
+    pub samples: u32,
+    pub depth_format: u32,
+    pub depth_compare: u32,
+    pub depth_write: u32,
+    pub depth_bias: f32,
+    pub slope_bias: f32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct NativeSampler {
+    pub magnify: u32,
+    pub minify: u32,
+    pub between_mips: u32,
+    pub address: [u32; 3],
+    pub border: u32,
+    pub anisotropy: u32,
+    pub compares: u32,
+    pub compare: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -143,7 +229,11 @@ pub fn check_surface(status: u32) -> Result<(), SurfaceError> {
 }
 
 unsafe extern "C" {
-    pub safe fn shim_open(validation: bool, sizes: &TableSizes, cache: &[u8], status: &mut u32) -> u64;
+    pub safe fn shim_adapters(all: &mut [NativeAdapter], status: &mut u32) -> usize;
+    pub safe fn shim_open(adapter: u32, validation: bool, cache: &[u8], status: &mut u32) -> u64;
+    pub safe fn shim_describe_device(device: u64, can: &mut NativeCapabilities);
+    pub safe fn shim_device_adapter(device: u64, about: &mut NativeAdapter);
+    pub safe fn shim_make_tables(device: u64, sizes: &TableSizes, poison: bool) -> u32;
     pub safe fn shim_close(device: u64);
     pub safe fn shim_message(device: u64, text: &mut [u8]) -> usize
         ensures { result ≤ length text.old };
@@ -159,17 +249,20 @@ unsafe extern "C" {
     pub safe fn shim_create_view(
         device: u64,
         image: u64,
+        kind: u32,
         format: u32,
         aspect: u32,
         mip: u32,
         layer: u32,
+        layers: u32,
         view: &mut u64,
     ) -> u32;
     pub safe fn shim_destroy_view(device: u64, view: u64);
     pub safe fn shim_write_sampled_image(device: u64, slot: u32, view: u64);
+    pub safe fn shim_poison_sampled_image(device: u64, slot: u32);
     pub safe fn shim_write_storage_image(device: u64, slot: u32, view: u64);
 
-    pub safe fn shim_create_sampler(device: u64, slot: u32, linear: bool, repeat: bool, sampler: &mut u64) -> u32;
+    pub safe fn shim_create_sampler(device: u64, slot: u32, desc: &NativeSampler, sampler: &mut u64) -> u32;
     pub safe fn shim_destroy_sampler(device: u64, sampler: u64);
     pub safe fn shim_pipeline_cache(device: u64, bytes: &mut [u8]) -> usize;
 
@@ -198,8 +291,8 @@ unsafe extern "C" {
         device: u64,
         vertex: &[u32],
         fragment: &[u32],
-        colors: &[u32],
-        depth: u32,
+        colors: &[ColorTarget],
+        state: &PipelineState,
         pipeline: &mut u64,
     ) -> u32;
     pub safe fn shim_destroy_pipeline(device: u64, pipeline: u64);
@@ -220,6 +313,34 @@ unsafe extern "C" {
         depth: &[Attachment],
     );
     pub safe fn shim_end_rendering(device: u64, list: u64);
+    pub safe fn shim_set_viewport(
+        device: u64,
+        list: u64,
+        left: f32,
+        top: f32,
+        width: f32,
+        height: f32,
+        near: f32,
+        far: f32,
+    );
+    pub safe fn shim_set_scissor(device: u64, list: u64, left: u32, top: u32, width: u32, height: u32);
+    pub safe fn shim_draw(
+        device: u64,
+        list: u64,
+        first_vertex: u32,
+        vertices: u32,
+        first_instance: u32,
+        instances: u32,
+    );
+    pub safe fn shim_draw_indexed(
+        device: u64,
+        list: u64,
+        first_index: u32,
+        indices: u32,
+        base: i32,
+        first_instance: u32,
+        instances: u32,
+    );
     pub safe fn shim_bind_pipeline(device: u64, list: u64, compute: bool, pipeline: u64);
     pub safe fn shim_bind_index_buffer(device: u64, list: u64, buffer: u64, offset: u64, wide: bool);
     pub safe fn shim_push_constants(device: u64, list: u64, bytes: &[u8]);

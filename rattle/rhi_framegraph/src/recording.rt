@@ -1,0 +1,252 @@
+//! A frame that is planned, on its way to the queues. Its passes are in groups, which threads may record at once.
+
+use std::vec::Vec;
+
+use rhi::backend::{Device, DeviceError, QueueKind, Submission};
+use rhi::command::{Access, CommandList, Use};
+
+use crate::planner::{Batch, Pass, Plan, PlannedPass};
+use crate::uploads::Upload;
+
+/// Records what each pass does. The barriers are already recorded.
+pub trait Recorder<List> {
+    fn record(&mut self, pass: usize, list: &mut List);
+}
+
+/// Some passes of one submission that follow each other, to record into a list of their own.
+#[derive(Drop)]
+pub struct Group<D: Device> {
+    /// Its place among the frame's groups.
+    index: usize,
+    queue: QueueKind,
+    pool: D::Pool,
+    list: D::List,
+    passes: Vec<PlannedPass>,
+    /// What the shaders of each of the passes touch.
+    uses: Vec<Vec<Use>>,
+}
+
+/// A group whose commands are recorded.
+#[derive(Drop)]
+pub struct Recorded<D: Device> {
+    index: usize,
+    queue: QueueKind,
+    pool: D::Pool,
+    list: D::List,
+}
+
+impl<D: Device + Drop> Group<D> {
+    /// Records the passes, on any thread. The recorder is asked for them in order, by their places among those that were
+    /// given to `Frames::begin`.
+    pub fn record<R: Recorder<D::List>>(self, recorder: &mut R) -> Recorded<D> {
+        let Group { index, queue, pool, mut list, passes, uses } = self;
+        for (planned, used) in passes.iter().zip(uses.iter()) {
+            list.barrier(&planned.barriers);
+            list.declare_shader_access(used);
+            recorder.record(planned.pass, &mut list);
+        }
+        Recorded { index, queue, pool, list }
+    }
+}
+
+/// What a planned frame still needs, once its groups are recorded. The timelines count on it, so it has to be given to
+/// `Frames::submit`, and can't be dropped.
+pub struct Outline<D: Device> {
+    /// The uploads, which are already recorded. They come first in the first submission.
+    uploads: Option<D::List>,
+    batches: Vec<Batch>,
+    /// How many groups each of them has.
+    groups: Vec<usize>,
+}
+
+/// The command memory of a frame, for each queue by `timeline_of`. Each pool serves one group at a time.
+#[derive(Drop)]
+pub(crate) struct Pools<Pool> {
+    idle: [Vec<Pool>; 3],
+}
+
+impl<Pool: Drop> Pools<Pool> {
+    pub(crate) fn new() -> Pools<Pool> {
+        Pools { idle: [Vec::new(), Vec::new(), Vec::new()] }
+    }
+
+    fn take<D: Device<Pool = Pool>>(&mut self, device: &D, queue: QueueKind) -> Result<Pool, DeviceError> {
+        match self.idle[queue_index(queue)].pop() {
+            Some(pool) => Ok(pool),
+            None => device.create_pool(queue),
+        }
+    }
+
+    fn give_back(&mut self, queue: QueueKind, pool: Pool) {
+        self.idle[queue_index(queue)].push(pool);
+    }
+
+    /// The GPU has to be done with every list of the pools.
+    pub(crate) fn reset<D: Device<Pool = Pool>>(&mut self, device: &D) -> Result<(), DeviceError> {
+        for pools in &mut self.idle {
+            for pool in pools {
+                device.reset_pool(pool)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Splits each submission's passes into groups of at most `most`, in order. The first passes are the uploads, one for
+/// each, which it records itself.
+pub(crate) fn split<D: Device + Drop>(
+    device: &D,
+    pools: &mut Pools<D::Pool>,
+    passes: &[Pass],
+    plan: Plan,
+    uploads: Vec<Upload>,
+    most: usize,
+) -> Result<(Vec<Group<D>>, Outline<D>), DeviceError> {
+    let mut groups = Vec::new();
+    let mut batches = Vec::new();
+    let mut counts = Vec::new();
+    let mut upload_list = None;
+    for batch in plan.batches {
+        let mut batch = batch;
+        let queue = batch.queue;
+        let mut planned = std::mem::replace(&mut batch.passes, Vec::new());
+        if batches.is_empty() && !uploads.is_empty() {
+            let own = planned.split_off(uploads.len().min(planned.len()));
+            upload_list = Some(record_uploads(device, pools, &uploads, &planned)?);
+            planned = own;
+        }
+        let chunks = chunks(planned, most);
+        counts.push(chunks.len());
+        for some in chunks {
+            let pool = pools.take(device, queue)?;
+            groups.push(new_group(device, groups.len(), queue, pool, passes, uploads.len(), some)?);
+        }
+        batches.push(batch);
+    }
+    Ok((groups, Outline { uploads: upload_list, batches, groups: counts }))
+}
+
+fn record_uploads<D: Device>(
+    device: &D,
+    pools: &mut Pools<D::Pool>,
+    uploads: &Vec<Upload>,
+    planned: &Vec<PlannedPass>,
+) -> Result<D::List, DeviceError> {
+    let mut pool = pools.take(device, QueueKind::Transfer)?;
+    let list = device.begin_list(&mut pool);
+    pools.give_back(QueueKind::Transfer, pool);
+    let mut list = list?;
+    for (upload, pass) in uploads.iter().zip(planned.iter()) {
+        list.barrier(&pass.barriers);
+        upload.record(&mut list);
+    }
+    Ok(list)
+}
+
+/// The same passes in the same order, at most `most` together.
+fn chunks(passes: Vec<PlannedPass>, most: usize) -> Vec<Vec<PlannedPass>>
+    ensures { specs.joined result ≡ passes }
+{
+    let mut done = Vec::new();
+    let mut last = Vec::new();
+    for pass in passes {
+        if last.len() >= most && !last.is_empty() {
+            done.push(std::mem::replace(&mut last, Vec::new()));
+        }
+        last.push(pass);
+    }
+    done.push(last);
+    done
+}
+
+fn new_group<D: Device + Drop>(
+    device: &D,
+    index: usize,
+    queue: QueueKind,
+    pool: D::Pool,
+    passes: &[Pass],
+    uploads: usize,
+    planned: Vec<PlannedPass>,
+) -> Result<Group<D>, DeviceError> {
+    let mut pool = pool;
+    let list = device.begin_list(&mut pool)?;
+    let mut own = Vec::new();
+    let mut uses = Vec::new();
+    for it in planned {
+        uses.push(match passes.get(it.pass) {
+            Some(pass) => shader_uses(pass),
+            None => Vec::new(),
+        });
+        // The caller doesn't count the uploads.
+        own.push(PlannedPass { pass: it.pass.saturating_sub(uploads), barriers: it.barriers });
+    }
+    Ok(Group { index, queue, pool, list, passes: own, uses })
+}
+
+/// Submits the frame. The groups may be in any order, but have to be all of the frame's.
+pub(crate) fn submit<D: Device + Drop>(
+    device: &D,
+    pools: &mut Pools<D::Pool>,
+    outline: Outline<D>,
+    recorded: Vec<Recorded<D>>,
+) -> Result<(), DeviceError> {
+    let Outline { uploads, batches, groups } = outline;
+    let mut uploads = uploads;
+    let mut lists = in_order(pools, recorded).into_iter();
+    for (batch, count) in batches.into_iter().zip(groups.into_iter()) {
+        let mut own = Vec::new();
+        if let Some(list) = uploads.take() {
+            own.push(list);
+        }
+        for _group in 0..count {
+            match lists.next() {
+                Some(Some(list)) => own.push(list),
+                _ => panic!("a group of the frame wasn't recorded"),
+            }
+        }
+        let Batch { queue, waits, signal, acquired, presented, .. } = batch;
+        let mut signals = Vec::new();
+        signals.push(signal);
+        device.submit(queue, Submission { lists: own, waits, signals, acquired, presented })?;
+    }
+    Ok(())
+}
+
+/// The lists by their groups' places, with the pools given back.
+fn in_order<D: Device + Drop>(pools: &mut Pools<D::Pool>, recorded: Vec<Recorded<D>>) -> Vec<Option<D::List>> {
+    let mut lists = Vec::new();
+    for _group in 0..recorded.len() {
+        lists.push(None);
+    }
+    for group in recorded {
+        let Recorded { index, queue, pool, list } = group;
+        pools.give_back(queue, pool);
+        match lists.get_mut(index) {
+            Some(place) => *place = Some(list),
+            None => panic!("a group of the frame wasn't recorded"),
+        }
+    }
+    lists
+}
+
+fn queue_index(queue: QueueKind) -> usize
+    ensures { result < 3 }
+{
+    match queue {
+        QueueKind::Graphics => 0,
+        QueueKind::AsyncCompute => 1,
+        QueueKind::Transfer => 2,
+    }
+}
+
+/// Other commands show what they touch by themselves.
+fn shader_uses(pass: &Pass) -> Vec<Use> {
+    let mut uses = Vec::new();
+    for used in &pass.uses {
+        match used.access {
+            Access::ShaderRead(_) | Access::ShaderWrite(_) | Access::ShaderReadWrite(_) => uses.push(*used),
+            _ => {}
+        }
+    }
+    uses
+}

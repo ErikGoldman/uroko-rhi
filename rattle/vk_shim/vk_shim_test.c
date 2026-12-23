@@ -16,8 +16,11 @@ int main(void) {
   ShimTableSizes sizes = {1024, 256, 16};
   uint32_t status;
   uint64_t device = 0;
-  device = shim_open(false, &sizes, NULL, 0, &status);
+  ShimAdapter adapters[4];
+  EXPECT(shim_adapters(adapters, 4, &status) > 0 && status == SHIM_OK);
+  device = shim_open(UINT32_MAX, false, NULL, 0, &status);
   EXPECT(status == SHIM_OK);
+  EXPECT(shim_make_tables(device, &sizes, true) == SHIM_OK);
 
   ShimBuffer from, to;
   EXPECT(shim_create_buffer(device, 16, true, &from) == SHIM_OK);

@@ -1,0 +1,142 @@
+-- `src/tracked.rt` over values. Each function here goes through a list with the index of its first element.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, not, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌+◌, ◌≡◌, ◌≤◌, ◌<◌, ◌||◌, ◌∷◌, ◌⊎◌
+from Rattle.rhi.types use
+    Copies, Everything, Shaders, backend-QueueKind as QueueKind, backend-Wait as Wait, backend-WaitScope as WaitScope,
+    command-Access as Access, command-Barrier as Barrier, resource-ResourceRange as ResourceRange, slots-Key as Key
+use Rattle.rhi.types as rhi
+from Rattle.rhi_framegraph.specs.Parts use awaited, new_part, part_after, refuses, source_of, timeline_of
+from Rattle.rhi_framegraph.types use
+    part-Part as Part, part-Place as Place, part-Source as Source, part-Step as Step, tracked-Tracked as Tracked,
+    tracked-Window as Window
+from Rattle.rhi_semantics.specs use range
+
+abbrev pub new_row : ℕ → List Part
+new_row zero = []
+new_row (suc mips) = new_part ∷ new_row mips
+
+abbrev pub new_parts : (layers mips : ℕ) → List (List Part)
+new_parts zero _ = []
+new_parts (suc layers) mips = new_row mips ∷ new_parts layers mips
+
+pub record IsWindow (of : ResourceRange) (window : Window) : Type 0 where
+  pub first_mip : window.first_mip ≡ (range of).first_mip
+  pub end_mip : window.end_mip ≡ (range of).first_mip + (range of).mips
+  pub first_layer : window.first_layer ≡ (range of).first_layer
+  pub end_layer : window.end_layer ≡ (range of).first_layer + (range of).layers
+
+abbrev pub within : (first end index : ℕ) → Bool
+within first end index = leb first index && ltb index end
+
+-- ---- Refusing
+
+abbrev pub no_part_refuses : Window → Access → (mip : ℕ) → List Part → Bool
+no_part_refuses _ _ _ [] = true
+no_part_refuses window access mip (part ∷ rest) =
+    not (within window.first_mip window.end_mip mip && refuses part access)
+      && no_part_refuses window access (mip + 1) rest
+
+abbrev pub no_layer_refuses : Window → Access → (layer : ℕ) → List (List Part) → Bool
+no_layer_refuses _ _ _ [] = true
+no_layer_refuses window access layer (row ∷ rest) =
+    (not (within window.first_layer window.end_layer layer) || no_part_refuses window access 0 row)
+      && no_layer_refuses window access (layer + 1) rest
+
+-- ---- Waiting
+
+abbrev pub holds_everything : WaitScope → Bool
+holds_everything Everything = true
+holds_everything (Shaders _) = false
+holds_everything Copies = false
+
+abbrev pub is_waited_for : List Wait → Wait → Bool
+is_waited_for [] _ = false
+is_waited_for (wait ∷ rest) needed =
+    (eqb wait.timeline needed.timeline && (leb needed.value wait.value && holds_everything wait.scope))
+      || is_waited_for rest needed
+
+abbrev pub wait_for : Place → Wait
+wait_for place = record { timeline = timeline_of place.queue; value = place.value; scope = Everything }
+
+abbrev pub waits_with : Option Place → List Wait → List Wait
+waits_with None waits = waits
+waits_with (Some place) waits = cond (is_waited_for waits (wait_for place)) waits (waits ++ [ wait_for place ])
+
+abbrev pub row_waits : Window → QueueKind → (mip : ℕ) → List Part → List Wait → List Wait
+row_waits _ _ _ [] waits = waits
+row_waits window queue mip (part ∷ rest) waits = row_waits window queue (mip + 1) rest
+    (cond (within window.first_mip window.end_mip mip) (waits_with (awaited part queue) waits) waits)
+
+abbrev pub layer_waits : Window → QueueKind → (layer : ℕ) → List (List Part) → List Wait → List Wait
+layer_waits _ _ _ [] waits = waits
+layer_waits window queue layer (row ∷ rest) waits = layer_waits window queue (layer + 1) rest
+    (cond (within window.first_layer window.end_layer layer) (row_waits window queue 0 row waits) waits)
+
+-- ---- Barriers
+
+abbrev pub part_of : ResourceRange → (layer mip : ℕ) → ResourceRange
+part_of (rhi.Buffer buffer) _ _ = rhi.Buffer buffer
+part_of (rhi.Texture range_) layer mip = rhi.Texture (record {
+  texture = range_.texture; first_mip = mip; mips = 1; first_layer = layer; layers = 1;
+})
+
+abbrev pub barrier_after : ResourceRange → Source → (after : Access) → Barrier
+barrier_after resource source after = record {
+  resource = resource; before = source.before; after = after; is_waited_for = source.is_waited_for;
+}
+
+abbrev pub barrier_if : ResourceRange → Option Source → (after : Access) → List Barrier
+barrier_if _ None _ = []
+barrier_if resource (Some source) after = [ barrier_after resource source after ]
+
+abbrev pub row_barriers : ResourceRange → Window → Step → (layer mip : ℕ) → List Part → List Barrier
+row_barriers _ _ _ _ _ [] = []
+row_barriers resource window step layer mip (part ∷ rest) =
+    cond (within window.first_mip window.end_mip mip)
+      (barrier_if (part_of resource layer mip) (source_of part step) step.after) []
+    ++ row_barriers resource window step layer (mip + 1) rest
+
+abbrev pub layer_barriers : ResourceRange → Window → Step → (layer : ℕ) → List (List Part) → List Barrier
+layer_barriers _ _ _ _ [] = []
+layer_barriers resource window step layer (row ∷ rest) =
+    cond (within window.first_layer window.end_layer layer) (row_barriers resource window step layer 0 row) []
+    ++ layer_barriers resource window step (layer + 1) rest
+
+-- Every part in the window needs a barrier after the same.
+abbrev pub RowHas : Window → Step → Source → (mip : ℕ) → List Part → Type 0
+RowHas _ _ _ _ [] = ⊤
+RowHas window step source mip (part ∷ rest) =
+    (within window.first_mip window.end_mip mip ≡ true → source_of part step ≡ Some source)
+      × RowHas window step source (mip + 1) rest
+
+abbrev pub LayersHave : Window → Step → Source → (layer : ℕ) → List (List Part) → Type 0
+LayersHave _ _ _ _ [] = ⊤
+LayersHave window step source layer (row ∷ rest) =
+    (within window.first_layer window.end_layer layer ≡ true → RowHas window step source 0 row)
+      × LayersHave window step source (layer + 1) rest
+
+-- One barrier for each part that needs one, or one that does for all.
+abbrev pub Barriers : ResourceRange → Window → Step → List (List Part) → List Barrier → Type 0
+Barriers resource window step layers barriers = (barriers ≡ layer_barriers resource window step 0 layers)
+    ⊎ ((source : Source) × LayersHave window step source 0 layers
+        × (barriers ≡ [ barrier_after resource source step.after ]))
+
+-- ---- Afterwards
+
+abbrev pub row_after : (is_used : Bool) → Window → Step → (mip : ℕ) → List Part → List Part
+row_after _ _ _ _ [] = []
+row_after is_used window step mip (part ∷ rest) =
+    cond (is_used && within window.first_mip window.end_mip mip) (part_after part step) part
+      ∷ row_after is_used window step (mip + 1) rest
+
+abbrev pub layers_after : Window → Step → (layer : ℕ) → List (List Part) → List (List Part)
+layers_after _ _ _ [] = []
+layers_after window step layer (row ∷ rest) =
+    row_after (within window.first_layer window.end_layer layer) window step 0 row
+      ∷ layers_after window step (layer + 1) rest
+
+abbrev pub tracked_after : Window → Step → Tracked → Tracked
+tracked_after window step tracked =
+    record tracked { is_acquired = false; layers = layers_after window step 0 tracked.layers }

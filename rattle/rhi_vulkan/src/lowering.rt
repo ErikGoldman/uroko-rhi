@@ -1,8 +1,11 @@
 //! The model's masks and layouts as Vulkan's. Each bit becomes the flag of the same meaning, so what Vulkan is told is
 //! what the model was told.
 
-use rhi::resource::Format;
+use rhi::pipeline::{self, Blend, BlendFactor, BlendOp, Cull, Front, GraphicsPipelineDesc, Topology};
+use rhi::resource::{AddressMode, Compare, Filter, Format, SamplerDesc, TextureDesc, TextureKind};
 use rhi_model::{access, stage, Layout};
+
+use crate::shim::{ColorTarget, NativeSampler, PipelineState};
 
 /// `VkPipelineStageFlagBits2`
 mod stage_flag {
@@ -102,10 +105,31 @@ pub fn layout(of: Layout) -> u32
 /// `VkFormat`
 pub fn format(of: Format) -> u32 {
     match of {
+        Format::R8Unorm => 9,
+        Format::Rg8Unorm => 16,
         Format::Rgba8Unorm => 37,
+        Format::Rgba8Srgb => 43,
         Format::Bgra8Unorm => 44,
+        Format::Bgra8Srgb => 50,
+        Format::Rgb10a2Unorm => 64,
+        Format::R16Float => 76,
+        Format::Rg16Float => 83,
         Format::Rgba16Float => 97,
+        Format::R32Uint => 98,
+        Format::R32Float => 100,
+        Format::Rg32Float => 103,
+        Format::Rgba32Float => 109,
+        Format::Rg11b10Float => 122,
         Format::Depth32Float => 126,
+        Format::Bc1Unorm => 133,
+        Format::Bc1Srgb => 134,
+        Format::Bc3Unorm => 137,
+        Format::Bc3Srgb => 138,
+        Format::Bc4Unorm => 139,
+        Format::Bc5Unorm => 141,
+        Format::Bc6hFloat => 143,
+        Format::Bc7Unorm => 145,
+        Format::Bc7Srgb => 146,
     }
 }
 
@@ -113,7 +137,178 @@ const COLOR_ASPECT: u32 = 1;
 const DEPTH_ASPECT: u32 = 2;
 
 pub fn aspect(of: Format) -> u32 {
-    if of == Format::Depth32Float { DEPTH_ASPECT } else { COLOR_ASPECT }
+    if of.is_depth() { DEPTH_ASPECT } else { COLOR_ASPECT }
+}
+
+/// `VkImageViewType`
+pub mod view_type {
+    pub const FLAT: u32 = 1;
+    pub const VOLUME: u32 = 2;
+    pub const FLAT_ARRAY: u32 = 5;
+}
+
+/// How a shader writes a mip: all of its layers, or all of its slices.
+pub fn storage_view_type(desc: &TextureDesc) -> u32 {
+    if desc.kind == TextureKind::Volume {
+        view_type::VOLUME
+    } else if desc.layers > 1 {
+        view_type::FLAT_ARRAY
+    } else {
+        view_type::FLAT
+    }
+}
+
+/// As `ShimImageDesc` has it.
+pub fn image_kind(of: TextureKind) -> u32 {
+    match of {
+        TextureKind::Flat => 0,
+        TextureKind::Cube => 1,
+        TextureKind::Volume => 2,
+    }
+}
+
+/// `VkCompareOp`
+fn compare(of: Compare) -> u32 {
+    match of {
+        Compare::Never => 0,
+        Compare::Less => 1,
+        Compare::Equal => 2,
+        Compare::LessOrEqual => 3,
+        Compare::Greater => 4,
+        Compare::NotEqual => 5,
+        Compare::GreaterOrEqual => 6,
+        Compare::Always => 7,
+    }
+}
+
+/// `VkFilter`, and `VkSamplerMipmapMode`
+fn filter(of: Filter) -> u32 {
+    match of {
+        Filter::Nearest => 0,
+        Filter::Linear => 1,
+    }
+}
+
+/// `VkSamplerAddressMode`
+fn address_mode(of: AddressMode) -> u32 {
+    match of {
+        AddressMode::Repeat => 0,
+        AddressMode::MirroredRepeat => 1,
+        AddressMode::ClampToEdge => 2,
+        AddressMode::ClampToWhite | AddressMode::ClampToZero => 3,
+    }
+}
+
+/// `VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE` if any side needs it, or else `VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK`. A
+/// sampler has only one.
+fn border(address: [AddressMode; 3]) -> u32 {
+    for mode in address {
+        if mode == AddressMode::ClampToWhite {
+            return 4;
+        }
+    }
+    0
+}
+
+pub fn sampler(desc: &SamplerDesc, max_anisotropy: u32) -> NativeSampler {
+    // Vulkan allows it only between linear filters.
+    let is_linear = desc.magnify == Filter::Linear && desc.minify == Filter::Linear;
+    NativeSampler {
+        magnify: filter(desc.magnify),
+        minify: filter(desc.minify),
+        between_mips: filter(desc.between_mips),
+        address: [address_mode(desc.address[0]), address_mode(desc.address[1]), address_mode(desc.address[2])],
+        border: border(desc.address),
+        anisotropy: if is_linear { desc.anisotropy.min(max_anisotropy) } else { 1 },
+        compares: if desc.compare.is_some() { 1 } else { 0 },
+        compare: match desc.compare {
+            Some(op) => compare(op),
+            None => 0,
+        },
+    }
+}
+
+/// `VkBlendFactor`
+fn blend_factor(of: BlendFactor) -> u32 {
+    match of {
+        BlendFactor::Zero => 0,
+        BlendFactor::One => 1,
+        BlendFactor::SourceColor => 2,
+        BlendFactor::OneMinusSourceColor => 3,
+        BlendFactor::TargetColor => 4,
+        BlendFactor::OneMinusTargetColor => 5,
+        BlendFactor::SourceAlpha => 6,
+        BlendFactor::OneMinusSourceAlpha => 7,
+        BlendFactor::TargetAlpha => 8,
+        BlendFactor::OneMinusTargetAlpha => 9,
+    }
+}
+
+/// `VkBlendOp`
+fn blend_op(of: BlendOp) -> u32 {
+    match of {
+        BlendOp::Add => 0,
+        BlendOp::Subtract => 1,
+        BlendOp::ReverseSubtract => 2,
+        BlendOp::Min => 3,
+        BlendOp::Max => 4,
+    }
+}
+
+pub fn color_target(target: &pipeline::ColorTarget) -> ColorTarget {
+    let blend = match target.blend {
+        Some(blend) => blend,
+        // Nothing reads it.
+        None => Blend::PREMULTIPLIED,
+    };
+    ColorTarget {
+        format: format(target.format),
+        blends: if target.blend.is_some() { 1 } else { 0 },
+        source_color: blend_factor(blend.color.source),
+        target_color: blend_factor(blend.color.target),
+        color_op: blend_op(blend.color.op),
+        source_alpha: blend_factor(blend.alpha.source),
+        target_alpha: blend_factor(blend.alpha.target),
+        alpha_op: blend_op(blend.alpha.op),
+    }
+}
+
+pub fn pipeline_state(desc: &GraphicsPipelineDesc<'_>) -> PipelineState {
+    let mut state = PipelineState {
+        // `VkPrimitiveTopology`
+        topology: match desc.topology {
+            Topology::Points => 0,
+            Topology::Lines => 1,
+            Topology::LineStrip => 2,
+            Topology::Triangles => 3,
+            Topology::TriangleStrip => 4,
+        },
+        // `VkCullModeFlagBits`
+        cull: match desc.cull {
+            Cull::Nothing => 0,
+            Cull::Front => 1,
+            Cull::Back => 2,
+        },
+        // `VkFrontFace`
+        front: match desc.front {
+            Front::CounterClockwise => 0,
+            Front::Clockwise => 1,
+        },
+        samples: desc.samples,
+        depth_format: 0,
+        depth_compare: 0,
+        depth_write: 0,
+        depth_bias: 0.0,
+        slope_bias: 0.0,
+    };
+    if let Some(depth) = desc.depth {
+        state.depth_format = format(depth.format);
+        state.depth_compare = compare(depth.compare);
+        state.depth_write = if depth.write { 1 } else { 0 };
+        state.depth_bias = depth.bias;
+        state.slope_bias = depth.slope_bias;
+    }
+    state
 }
 
 /// `VkImageUsageFlagBits`
@@ -124,7 +319,13 @@ pub fn image_usage(of: Format, storage: bool) -> u32 {
     const STORAGE: u32 = 8;
     const COLOR_ATTACHMENT: u32 = 16;
     const DEPTH_ATTACHMENT: u32 = 32;
-    let attachment = if of == Format::Depth32Float { DEPTH_ATTACHMENT } else { COLOR_ATTACHMENT };
+    let attachment = if of.is_compressed() {
+        0
+    } else if of.is_depth() {
+        DEPTH_ATTACHMENT
+    } else {
+        COLOR_ATTACHMENT
+    };
     let written = if storage { STORAGE } else { 0 };
     COPY_SOURCE | COPY_DESTINATION | SAMPLED | attachment | written
 }

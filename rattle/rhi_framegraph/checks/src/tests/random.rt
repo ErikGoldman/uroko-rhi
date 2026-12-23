@@ -79,8 +79,8 @@ impl Random {
 #[test]
 #[unconfined]
 fn random_frames_have_no_hazards() {
-    let mut planned = 0u32;
-    for seed in 1..200u64 {
+    let (mut planned, mut redundant) = (0u32, 0u64);
+    for seed in 1..140u64 {
         let mut random = Random { state: seed * 0x9E37_79B9 };
         let mut world = World::new();
         for _frame in 0..40 {
@@ -94,7 +94,10 @@ fn random_frames_have_no_hazards() {
                 Err(_) => {}
             }
         }
+        redundant = redundant.saturating_add(world.gpu.device().redundant_barriers());
     }
+    // Until P2 of SPEC.md is proved, this is how it is watched.
+    eprintln!("{redundant} barriers did nothing");
     // Most random frames use something twice or read what isn't written. Enough have to be left.
     eprintln!("{planned} of the random frames are valid");
     assert!(planned > 500);

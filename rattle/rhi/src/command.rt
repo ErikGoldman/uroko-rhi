@@ -1,5 +1,6 @@
 //! What a command list records.
 
+use std::ops::Range;
 use std::vec::Vec;
 
 use crate::resource::{BufferRange, ComputePipeline, GraphicsPipeline, Handle, ResourceRange, Texture};
@@ -43,6 +44,9 @@ pub struct Barrier {
     pub resource: ResourceRange,
     pub before: Access,
     pub after: Access,
+    /// Whether all earlier work on the resource comes before the submission or one of its waits. `before` then says
+    /// only what an image holds. Its stages may be ones that this queue doesn't have, so the barrier doesn't name them.
+    pub is_waited_for: bool,
 }
 
 /// An access that a pass's shaders make.
@@ -73,6 +77,35 @@ pub struct TextureView {
     pub layer: u32,
 }
 
+/// A box of texels. In a compressed format, it starts and ends between blocks, or ends with the mip.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TextureRegion {
+    pub view: TextureView,
+    /// Across, down and, in a volume, deep.
+    pub origin: [u32; 3],
+    pub size: [u32; 3],
+}
+
+/// Where on the attachments the picture goes. A negative height turns it over.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Viewport {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
+/// Nothing outside of it is drawn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Scissor {
+    pub left: u32,
+    pub top: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Attachment {
     pub view: TextureView,
@@ -80,6 +113,8 @@ pub struct Attachment {
     pub store: StoreOp,
     /// What `LoadOp::Clear` writes: a color, or a depth in the first number.
     pub clear: [f32; 4],
+    /// Where the average of each texel's samples goes. The pass uses it as `Access::RenderTarget(LoadOp::Discard)`.
+    pub resolve: Option<TextureView>,
 }
 
 #[derive(Drop)]
@@ -101,20 +136,27 @@ pub enum IndexFormat {
 pub const PUSH_CONSTANT_BYTES: usize = 128;
 
 pub trait CommandList {
+    /// The viewport and the scissor are the whole area until they are set.
     fn begin_rendering(&mut self, desc: &RenderingDesc);
     fn end_rendering(&mut self);
+    fn set_viewport(&mut self, viewport: &Viewport);
+    fn set_scissor(&mut self, scissor: &Scissor);
     fn set_graphics_pipeline(&mut self, pipeline: Handle<GraphicsPipeline>);
     fn set_compute_pipeline(&mut self, pipeline: Handle<ComputePipeline>);
     fn set_index_buffer(&mut self, indices: BufferRange, format: IndexFormat);
     /// At most `PUSH_CONSTANT_BYTES`.
     fn push_constants(&mut self, bytes: &[u8])
         requires { length bytes.now ≤ 128 };
+    fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>);
+    /// `base` is added to each index.
+    fn draw_indexed(&mut self, indices: Range<u32>, base: i32, instances: Range<u32>);
     fn draw_indexed_indirect_count(&mut self, args: BufferRange, count: BufferRange, max: u32);
     fn dispatch(&mut self, groups: [u32; 3]);
     fn dispatch_indirect(&mut self, args: BufferRange);
     fn copy_buffer(&mut self, source: BufferRange, destination: BufferRange);
-    fn copy_buffer_to_texture(&mut self, source: BufferRange, destination: TextureView);
-    fn copy_texture_to_buffer(&mut self, source: TextureView, destination: BufferRange);
+    /// The buffer has `Format::copy_bytes` bytes for the region.
+    fn copy_buffer_to_texture(&mut self, source: BufferRange, destination: &TextureRegion);
+    fn copy_texture_to_buffer(&mut self, source: &TextureRegion, destination: BufferRange);
     fn barrier(&mut self, barriers: &[Barrier]);
     /// Says what the shaders of the draws and dispatches up to the next barrier may touch, for the model to check.
     /// Bindless commands don't show it. It records no GPU work.

@@ -2,10 +2,10 @@ use std::sync::Arc;
 use std::thread;
 use std::vec::Vec;
 
-use rhi::backend::{Backend, Device, NativeWindow, QueueKind, SurfaceError, WindowSystem};
+use rhi::backend::{Backend, Device, NativeWindow, QueueKind, SurfaceError, WindowSystem, OpenOptions};
 use rhi::command::{Access, CommandList, LoadOp, Use};
 use rhi::resource::{Buffer, BufferDesc, BufferRange, Handle, ResourceRange, Texture, TextureRange};
-use rhi_framegraph::{FrameError, Frames, Gpu, Object, Pass, PlanError, Recorder, UploadError};
+use rhi_framegraph::{Alive, FrameError, Frames, Gpu, HostError, Object, Pass, PlanError, Recorder, UploadError, UsedPipelines};
 use rhi_null::{Null, NullDevice, NullList};
 
 const DESC: BufferDesc = BufferDesc { size: 64, host_visible: false };
@@ -31,16 +31,14 @@ fn copy_pass(copies: &Copies) -> Pass {
 }
 
 fn new_gpu() -> Arc<Gpu<NullDevice>> {
-    let Ok(device) = Null::open() else { panic!("the null device always opens") };
+    let Ok(device) = Null::open(&OpenOptions::DEFAULT) else { panic!("the null device always opens") };
     let Ok(gpu) = Gpu::new(device) else { panic!("the null device never fails") };
     Arc::new(gpu)
 }
 
 fn new_buffer(gpu: &Gpu<NullDevice>, host_visible: bool) -> Handle<Buffer> {
-    let Ok(buffer) = gpu.create_buffer(&BufferDesc { host_visible, ..DESC }) else { panic!("there is room") };
-    if host_visible {
-        assert!(gpu.device().write_buffer(buffer.key.index, 0, &[1, 2, 3, 4]).is_ok());
-    }
+    let made = if host_visible { gpu.create_filled_buffer(&[1; 64]) } else { gpu.create_buffer(&DESC) };
+    let Ok(buffer) = made else { panic!("there is room") };
     buffer
 }
 
@@ -186,4 +184,93 @@ fn a_surface_is_drawn_presented_and_resized() {
     assert!(frames.acquire(&mut surface).is_ok());
     assert!(frames.destroy_surface(surface) == Ok(()));
     assert!(gpu.device().violations().is_empty());
+}
+
+#[test]
+#[unconfined]
+fn the_cpu_touches_only_what_the_gpu_is_done_with() {
+    let gpu = new_gpu();
+    let Ok(mut frames) = Frames::new(gpu.clone(), 1, 64) else { panic!("the null device never fails") };
+    let mut copies = Copies { from: new_buffer(&gpu, true), to: new_buffer(&gpu, true) };
+    let mut bytes = [0u8; 4];
+    assert!(frames.write_buffer(copies.from, 0, &[5]) == Ok(()));
+    let Ok(empty) = gpu.create_buffer(&BufferDesc { host_visible: true, ..DESC }) else { panic!("there is room") };
+    assert!(frames.read_buffer(empty, 0, &mut bytes) == Err(HostError::Undefined));
+
+    let hand_over = Pass {
+        queue: QueueKind::Graphics,
+        uses: [Use { resource: ResourceRange::Buffer(copies.to), access: Access::HostRead }].to_vec(),
+    };
+    assert!(frames.run(&[copy_pass(&copies)], &mut copies) == Ok(()));
+    assert!(frames.write_buffer(copies.from, 0, &[6]) == Err(HostError::InUse));
+    assert!(frames.finish().is_ok());
+    // The GPU only read the one, but wrote the other, which nothing handed over.
+    assert!(frames.write_buffer(copies.from, 0, &[6]) == Ok(()));
+    assert!(frames.read_buffer(copies.to, 0, &mut bytes) == Err(HostError::InUse));
+
+    assert!(frames.run(&[hand_over], &mut Draws { uses: Vec::new() }) == Ok(()));
+    assert!(frames.finish().is_ok());
+    assert!(frames.read_buffer(copies.to, 0, &mut bytes) == Ok(()));
+    // The CPU may write it too, and the GPU use it again.
+    assert!(frames.write_buffer(copies.to, 0, &[7]) == Ok(()));
+    let mut back = Copies { from: copies.to, to: copies.from };
+    assert!(frames.run(&[copy_pass(&back)], &mut back) == Ok(()));
+    assert!(gpu.device().violations().is_empty());
+}
+
+#[test]
+#[unconfined]
+fn an_upload_to_something_destroyed_is_dropped() {
+    let gpu = new_gpu();
+    let Ok(mut frames) = Frames::new(gpu.clone(), 2, 64) else { panic!("the null device never fails") };
+    let mut copies = Copies { from: new_buffer(&gpu, true), to: new_buffer(&gpu, false) };
+    let gone = new_buffer(&gpu, false);
+    assert!(frames.upload_buffer(&[1; 4], gone, 0).is_ok());
+    assert!(gpu.destroy(Object::Buffer(gone)));
+    let error = frames.run(&[copy_pass(&copies)], &mut copies);
+    assert!(error == Err(FrameError::Upload(PlanError::Unknown { pass: 0 })));
+    assert!(frames.run(&[copy_pass(&copies)], &mut copies) == Ok(()));
+}
+
+#[test]
+#[unconfined]
+fn pipelines_fall_back_and_compile_once() {
+    let gpu = new_gpu();
+    let Ok(slow) = gpu.declare_compute_pipeline() else { panic!("there is room") };
+    let Ok(simple) = gpu.declare_compute_pipeline() else { panic!("there is room") };
+    assert!(gpu.compute_or(slow, Some(simple)).is_none());
+    assert!(gpu.compile_compute(simple, &[]).is_ok());
+    assert!(gpu.compute_or(slow, Some(simple)) == Some(simple));
+    assert!(gpu.compile_compute(slow, &[]).is_ok());
+    assert!(gpu.compile_compute(slow, &[]).is_err());
+    assert!(gpu.compute_or(slow, Some(simple)) == Some(slow));
+    assert!(gpu.destroy(Object::ComputePipeline(slow)));
+    assert!(gpu.compile_compute(slow, &[]).is_err());
+    assert!(gpu.compute_or(slow, Some(simple)) == Some(simple));
+}
+
+#[test]
+#[unconfined]
+fn what_leaked_is_listed_by_name() {
+    let gpu = new_gpu();
+    let (kept, gone) = (Object::Buffer(new_buffer(&gpu, false)), Object::Buffer(new_buffer(&gpu, false)));
+    gpu.name(kept, "kept");
+    gpu.name(gone, "gone");
+    assert!(gpu.destroy(gone));
+    assert!(gpu.alive() == [Alive { object: kept, name: Some("kept") }]);
+}
+
+#[test]
+#[unconfined]
+fn used_pipelines_last_from_run_to_run() {
+    let used = UsedPipelines::new();
+    for name in [7, 3, u64::MAX, 7] {
+        used.note(name);
+    }
+    let mut bytes = used.to_bytes();
+    // A file that was cut off keeps its whole names.
+    bytes.push(1);
+    let again = UsedPipelines::from_bytes(&bytes);
+    again.note(5);
+    assert!(again.names() == [3, 5, 7, u64::MAX]);
 }

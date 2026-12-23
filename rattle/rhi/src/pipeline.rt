@@ -1,0 +1,137 @@
+//! The state of a graphics pipeline that isn't in its shaders.
+
+use crate::resource::{Compare, Format};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Topology {
+    Triangles,
+    TriangleStrip,
+    Lines,
+    LineStrip,
+    Points,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cull {
+    Nothing,
+    Front,
+    Back,
+}
+
+/// Which order of a triangle's corners on the screen makes its front.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Front {
+    CounterClockwise,
+    Clockwise,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BlendFactor {
+    Zero,
+    One,
+    SourceColor,
+    OneMinusSourceColor,
+    SourceAlpha,
+    OneMinusSourceAlpha,
+    TargetColor,
+    OneMinusTargetColor,
+    TargetAlpha,
+    OneMinusTargetAlpha,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BlendOp {
+    Add,
+    Subtract,
+    ReverseSubtract,
+    Min,
+    Max,
+}
+
+/// What is written is `source * shaded op target * what was there`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BlendPart {
+    pub source: BlendFactor,
+    pub target: BlendFactor,
+    pub op: BlendOp,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Blend {
+    pub color: BlendPart,
+    pub alpha: BlendPart,
+}
+
+impl Blend {
+    /// For colors that aren't multiplied by their alpha yet.
+    pub const ALPHA: Blend = Blend {
+        color: BlendPart { source: BlendFactor::SourceAlpha, target: BlendFactor::OneMinusSourceAlpha, op: BlendOp::Add },
+        alpha: BlendPart { source: BlendFactor::One, target: BlendFactor::OneMinusSourceAlpha, op: BlendOp::Add },
+    };
+    pub const PREMULTIPLIED: Blend = Blend {
+        color: BlendPart { source: BlendFactor::One, target: BlendFactor::OneMinusSourceAlpha, op: BlendOp::Add },
+        alpha: BlendPart { source: BlendFactor::One, target: BlendFactor::OneMinusSourceAlpha, op: BlendOp::Add },
+    };
+    pub const ADDITIVE: Blend = Blend {
+        color: BlendPart { source: BlendFactor::One, target: BlendFactor::One, op: BlendOp::Add },
+        alpha: BlendPart { source: BlendFactor::One, target: BlendFactor::One, op: BlendOp::Add },
+    };
+}
+
+/// A color attachment. A pass that blends uses it as `Access::RenderTarget(LoadOp::Load)`, or clears it first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ColorTarget {
+    pub format: Format,
+    pub blend: Option<Blend>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct DepthTest {
+    pub format: Format,
+    pub compare: Compare,
+    /// Has to be off where the attachment is only read.
+    pub write: bool,
+    /// Added to each depth: a constant, and a factor of the triangle's slope. Shadow maps need it.
+    pub bias: f32,
+    pub slope_bias: f32,
+}
+
+impl DepthTest {
+    pub fn new(format: Format, compare: Compare, write: bool) -> DepthTest {
+        DepthTest { format, compare, write, bias: 0.0, slope_bias: 0.0 }
+    }
+}
+
+/// Shaders in the form that the backend's build step gives.
+#[derive(Clone, Copy)]
+pub struct GraphicsPipelineDesc<'a> {
+    pub vertex: &'a [u32],
+    /// `None` to draw only depth.
+    pub fragment: Option<&'a [u32]>,
+    pub topology: Topology,
+    pub cull: Cull,
+    pub front: Front,
+    pub colors: &'a [ColorTarget],
+    pub depth: Option<DepthTest>,
+    /// As the attachments'.
+    pub samples: u32,
+}
+
+/// How many color attachments there can be.
+pub const MAX_COLORS: usize = 8;
+
+impl<'a> GraphicsPipelineDesc<'a> {
+    /// Triangles seen from both sides, with one sample and no depth.
+    pub fn new(vertex: &'a [u32], fragment: &'a [u32], colors: &'a [ColorTarget]) -> GraphicsPipelineDesc<'a> {
+        GraphicsPipelineDesc {
+            vertex,
+            fragment: Some(fragment),
+            topology: Topology::Triangles,
+            cull: Cull::Nothing,
+            front: Front::CounterClockwise,
+            colors,
+            depth: None,
+            samples: 1,
+        }
+    }
+}

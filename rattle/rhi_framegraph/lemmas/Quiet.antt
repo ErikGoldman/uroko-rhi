@@ -1,0 +1,97 @@
+-- Commands that do nothing to a part leave it as safe as it was.
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, refl, true, ℕ, ⊤, ◌++◌, ◌≡◌, ◌∷◌
+from Rattle.rhi.types use backend-QueueKind as QueueKind, backend-Wait as Wait, command-Barrier as Barrier
+from Rattle.rhi_framegraph.specs.Streams use NoneCovers, accesses_of, barriers_of, onto, waits_of
+from Rattle.rhi_model.specs.Ordering use Event, History, IsTransition, Makes, accesses, transitions
+from Rattle.rhi_model.specs.Planning use Phase, Safe
+from Rattle.rhi_model.specs.State use covers
+use Rattle.rhi_model.types as model
+from Rattle.rhi_semantics.specs use barrier, is_image, queue, range
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub DoesNothing : model.stream-Subresource → model.stream-Command → Type 0
+DoesNothing at command = (event : Event) → ¬ Makes at command event
+
+abbrev pub Quiet : model.stream-Subresource → List model.stream-Command → Type 0
+Quiet _ [] = ⊤
+Quiet at (command ∷ rest) = DoesNothing at command × Quiet at rest
+
+pub quiet_append : (at : model.stream-Subresource) (one other : List model.stream-Command) → Quiet at one
+    → Quiet at other → Quiet at (one ++ other)
+quiet_append _ [] _ _ other = other
+quiet_append at (_ ∷ rest) other (first, one) more = (first, quiet_append at rest other one more)
+
+pub onto_append : (one other : List model.stream-Command) (history : History)
+    → onto (one ++ other) history ≡ onto other (onto one history)
+onto_append [] _ _ = refl
+onto_append (command ∷ rest) other history = onto_append rest other (command ∷ history)
+
+pub passes_by : {at : model.stream-Subresource} {image : Bool} {phase : Phase} (commands : List model.stream-Command)
+    (history : History) → Quiet at commands → Safe at image phase history → Safe at image phase (onto commands history)
+passes_by [] _ _ safe = safe
+passes_by (command ∷ rest) history (first, later) safe =
+    passes_by rest (command ∷ history) later (Safe.elsewhere command first safe)
+
+different : {T : Type 0} (it : Bool) → it ≡ true → it ≡ false → T
+different _ is isn't = absurd (grind only (is, isn't))
+
+pub access_elsewhere : (at : model.stream-Subresource) (access : model.stream-Access) → covers access.range at ≡ false
+    → DoesNothing at (model.Access access)
+access_elsewhere at access outside (accesses other) (same, inside) =
+    let is : access ≡ other = grind only same in
+    different (covers access.range at) (ap (λ a. covers a.range at) is ∙ inside) outside
+access_elsewhere _ _ _ (transitions _) (never, _, _) = absurd (grind only never)
+
+pub barrier_elsewhere : (at : model.stream-Subresource) (it : model.stream-Barrier) → covers it.range at ≡ false
+    → DoesNothing at (model.Barrier it)
+barrier_elsewhere _ _ _ (accesses _) (never, _) = absurd (grind only never)
+barrier_elsewhere at it outside (transitions other) (same, inside, _) =
+    let is : it ≡ other = grind only same in
+    different (covers it.range at) (ap (λ b. covers b.range at) is ∙ inside) outside
+
+-- A buffer has no layout to change.
+pub buffer_barrier : (at : model.stream-Subresource) (it : model.stream-Barrier) → it.transition ≡ None
+    → DoesNothing at (model.Barrier it)
+buffer_barrier _ _ _ (accesses _) (never, _) = absurd (grind only never)
+buffer_barrier _ it none (transitions other) (same, _, some) =
+    let is : it ≡ other = grind only same in
+    subst IsTransition (sym (ap (λ b. b.transition) is) ∙ none) some
+
+pub submit_quiet : (at : model.stream-Subresource) (to : model.stream-Queue) → DoesNothing at (model.Submit to)
+submit_quiet _ _ (accesses _) (never, _) = absurd (grind only never)
+submit_quiet _ _ (transitions _) (never, _, _) = absurd (grind only never)
+
+pub signal_quiet : (at : model.stream-Subresource) (by : model.stream-Queue) (timeline value : ℕ)
+    → DoesNothing at (model.Signal by timeline value)
+signal_quiet _ _ _ _ (accesses _) (never, _) = absurd (grind only never)
+signal_quiet _ _ _ _ (transitions _) (never, _, _) = absurd (grind only never)
+
+pub wait_quiet : (at : model.stream-Subresource) (to : model.stream-Queue) (timeline value stages : ℕ)
+    → DoesNothing at (model.Wait to timeline value stages)
+wait_quiet _ _ _ _ _ (accesses _) (never, _) = absurd (grind only never)
+wait_quiet _ _ _ _ _ (transitions _) (never, _, _) = absurd (grind only never)
+
+pub host_wait_quiet : (at : model.stream-Subresource) (timeline value : ℕ)
+    → DoesNothing at (model.HostWait timeline value)
+host_wait_quiet _ _ _ (accesses _) (never, _) = absurd (grind only never)
+host_wait_quiet _ _ _ (transitions _) (never, _, _) = absurd (grind only never)
+
+pub waits_quiet : (at : model.stream-Subresource) (on : QueueKind) (waits : List Wait) → Quiet at (waits_of on waits)
+waits_quiet _ _ [] = tt
+waits_quiet at on (wait ∷ rest) = (wait_quiet at (queue on) wait.timeline wait.value _, waits_quiet at on rest)
+
+pub accesses_quiet : (at : model.stream-Subresource) (made : List model.stream-Access) → NoneCovers at made
+    → Quiet at (accesses_of made)
+accesses_quiet _ [] _ = tt
+accesses_quiet at (first ∷ rest) (outside, later) = (access_elsewhere at first outside, accesses_quiet at rest later)
+
+pub accesses_append : (one other : List model.stream-Access)
+    → accesses_of (one ++ other) ≡ accesses_of one ++ accesses_of other
+accesses_append [] _ = refl
+accesses_append (first ∷ rest) other = ap (λ l. model.Access first ∷ l) (accesses_append rest other)
+
+pub barriers_append : (on : QueueKind) (one other : List Barrier)
+    → barriers_of on (one ++ other) ≡ barriers_of on one ++ barriers_of on other
+barriers_append _ [] _ = refl
+barriers_append on (first ∷ rest) other = ap (λ l. model.Barrier (barrier (queue on) first) ∷ l) (barriers_append on rest other)

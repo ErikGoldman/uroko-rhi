@@ -1,14 +1,14 @@
 -- A way to synchronize that is always safe (B1 and B2 of SPEC.md), which the frame graph's planner follows.
 --
 -- It remembers one use of a subresource, its current one, and orders each new use after that. These rules give every
--- history that this may lead to. `proofs/Planning.antt` proves that the checker takes them all.
+-- history that this may lead to. `lemmas/Safety.antt` proves that the checker takes them all.
 
 from RattleGenerated.Prelude use Bool, None, Some, [], bit_and, cond, false, not, true, ℕ, ⊤, ◌&&◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌≤◌
 from Rattle.rhi_model.specs.Ordering use Event, History, Makes
 from Rattle.rhi_model.specs.State use
-    ALL_ACCESS, ALL_STAGES, READ_ACCESS, WRITE_ACCESS, contains, covers, is_host, meets, same_layout, writes
+    ALL_ACCESS, ALL_STAGES, HOST_ACCESS, HOST_STAGE, READ_ACCESS, WRITE_ACCESS, contains, covers, is_host, meets, same_layout, writes
 from Rattle.rhi_model.types use
-    Signal, Undefined, Wait, stream-Access as Access, stream-Barrier as Barrier, stream-Command as Command,
+    General, Host, HostWait, Signal, Submit, Undefined, Wait, stream-Access as Access, stream-Barrier as Barrier, stream-Command as Command,
     stream-Layout as Layout, stream-Queue as Queue, stream-Range as Range, stream-Subresource as Subresource
 use Rattle.rhi_model.types as types
 
@@ -18,9 +18,13 @@ pub record Use : Type 0 where
   pub access : ℕ
   pub layout : Layout
 
--- What comes before the first use may be anything.
-abbrev pub unused : Use
-unused = record { stages = ALL_STAGES; access = WRITE_ACCESS; layout = Undefined }
+-- All that a barrier has to follow once a submission or a wait has ordered everything before it.
+abbrev pub waited_for : Layout → Use
+waited_for layout = record { stages = ALL_STAGES; access = 0; layout = layout }
+
+-- All that the CPU does.
+abbrev pub host_use : Use
+host_use = record { stages = HOST_STAGE; access = HOST_ACCESS; layout = General }
 
 abbrev pub OnlyReads : Use → Type 0
 OnlyReads use_ = meets use_.access WRITE_ACCESS ≡ false
@@ -65,9 +69,17 @@ pub data Phase : Type 0 where
   opened : Queue → Use → (defined : Bool) → Phase
   -- It is ready, and the timeline's value comes after everything so far.
   handed : Queue → Use → (defined : Bool) → (timeline value : ℕ) → Phase
+  -- The rest are of buffers that the CPU can map. The CPU has this one to itself. `only_host` is whether the GPU has
+  -- never written it.
+  hosted : (only_host defined : Bool) → Phase
+  -- The GPU has never written it, and may be reading what the CPU wrote.
+  lent : (defined : Bool) → Phase
+  -- The CPU can see what the GPU wrote once the timeline has the value.
+  offered : (defined : Bool) → (timeline value : ℕ) → Phase
 
 pub data Safe (at : Subresource) (is_image : Bool) : Phase → History → Type 0 where
-  begins : (queue : Queue) → is_host queue ≡ false → Safe at is_image (ready queue unused false) []
+  begins : (queue : Queue) (use_ : Use) → is_host queue ≡ false → use_.layout ≡ Undefined
+      → Safe at is_image (ready queue use_ false) []
   -- What happens to other subresources changes nothing here.
   elsewhere : {phase : Phase} {history : History} (command : Command)
       → ((event : Event) → ¬ Makes at command event)
@@ -77,8 +89,8 @@ pub data Safe (at : Subresource) (is_image : Bool) : Phase → History → Type 
       → Safe at is_image (ready queue before defined) history
       → Safe at is_image (opened queue after (keeps_contents is_image before defined))
           (types.Barrier (barrier_between is_image queue range before after) ∷ history)
-  -- `Present` has no stages, so nothing on the queue can follow it.
-  settles : {queue : Queue} {use_ : Use} {defined : Bool} {history : History} → OnlyReads use_ → use_.stages ≢ 0
+  -- What follows has to have a stage to be ordered by.
+  settles : {queue : Queue} {use_ : Use} {defined : Bool} {history : History} → use_.stages ≢ 0
       → Safe at is_image (opened queue use_ defined) history → Safe at is_image (ready queue use_ defined) history
   -- Reads need nothing between them.
   reads : {queue : Queue} {use_ : Use} {history : History} (access : Access) → OnlyReads use_
@@ -98,9 +110,45 @@ pub data Safe (at : Subresource) (is_image : Bool) : Phase → History → Type 
   stays : {queue : Queue} {use_ : Use} {defined : Bool} {timeline value : ℕ} {history : History}
       → Safe at is_image (handed queue use_ defined timeline value) history
       → Safe at is_image (ready queue use_ defined) history
-  -- Another queue waits for the signal.
+  -- Another queue waits for the signal, and may then go on from any stage.
   moves : {queue : Queue} {use_ : Use} {defined : Bool} {timeline value : ℕ} {history : History} (to : Queue)
-      (waited : ℕ) → is_host to ≡ false → use_.stages ≢ 0 → value ≤ waited
-      → contains ALL_STAGES use_.stages ≡ true → contains ALL_ACCESS use_.access ≡ true
+      (waited : ℕ) (next : Use) → is_host to ≡ false → next.stages ≢ 0 → value ≤ waited
+      → contains ALL_STAGES next.stages ≡ true → contains ALL_ACCESS next.access ≡ true → next.layout ≡ use_.layout
       → Safe at is_image (handed queue use_ defined timeline value) history
-      → Safe at is_image (ready to use_ defined) (Wait to timeline waited ALL_STAGES ∷ history)
+      → Safe at is_image (ready to next defined) (Wait to timeline waited ALL_STAGES ∷ history)
+  starts_hosted : is_image ≡ false → Safe at is_image (hosted true false) []
+  cpu_writes : {only_host defined : Bool} {history : History} (access : Access) → writes access ≡ true
+      → (meets access.access READ_ACCESS ≡ true → defined ≡ true)
+      → access.stages ≡ HOST_STAGE → IsPartOf at is_image Host host_use access
+      → Safe at is_image (hosted only_host defined) history
+      → Safe at is_image (hosted only_host true) (types.Access access ∷ history)
+  cpu_reads : {only_host : Bool} {history : History} (access : Access) → writes access ≡ false
+      → access.stages ≡ HOST_STAGE → IsPartOf at is_image Host host_use access
+      → Safe at is_image (hosted only_host true) history
+      → Safe at is_image (hosted only_host true) (types.Access access ∷ history)
+  -- A submission shows the CPU's writes to its queue. Those that the GPU made before them still need a barrier, which
+  -- a use that writes always gets.
+  submits : {only_host defined : Bool} {history : History} (to : Queue) (use_ : Use) → is_host to ≡ false
+      → use_.stages ≢ 0 → contains ALL_STAGES use_.stages ≡ true → contains ALL_ACCESS use_.access ≡ true
+      → (OnlyReads use_ → use_.access ≢ 0 → only_host ≡ true)
+      → Safe at is_image (hosted only_host defined) history
+      → Safe at is_image (ready to use_ defined) (Submit to ∷ history)
+  lends : {defined : Bool} {history : History}
+      → Safe at is_image (hosted true defined) history → Safe at is_image (lent defined) history
+  reads_lent : {queue : Queue} {use_ : Use} {history : History} (access : Access) → OnlyReads use_
+      → IsPartOf at is_image queue use_ access
+      → Safe at is_image (ready queue use_ true) history → Safe at is_image (lent true) history
+      → Safe at is_image (lent true) (types.Access access ∷ history)
+  -- The CPU waits until the GPU is done with it.
+  takes_back : {queue : Queue} {use_ : Use} {defined : Bool} {timeline value : ℕ} {history : History} (waited : ℕ)
+      → value ≤ waited → Safe at is_image (handed queue use_ defined timeline value) history
+      → Safe at is_image (lent defined) history
+      → Safe at is_image (hosted true defined) (HostWait timeline waited ∷ history)
+  offers : {queue : Queue} {use_ : Use} {defined : Bool} {history : History} (timeline value : ℕ) → is_image ≡ false
+      → use_.stages ≢ 0 → contains use_.stages HOST_STAGE ≡ true → contains use_.access HOST_ACCESS ≡ true
+      → AllBelow timeline value history → value < 2 ^ 64
+      → Safe at is_image (opened queue use_ defined) history
+      → Safe at is_image (offered defined timeline value) (Signal queue timeline value ∷ history)
+  accepts_offer : {defined : Bool} {timeline value : ℕ} {history : History} (waited : ℕ) → value ≤ waited
+      → Safe at is_image (offered defined timeline value) history
+      → Safe at is_image (hosted false defined) (HostWait timeline waited ∷ history)

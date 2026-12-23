@@ -1,0 +1,10 @@
+-- The model's theorems, for the proofs of other crates. `Safety` has the main ones.
+
+pub mod Masks
+pub mod Tracking
+pub mod Memory
+pub mod Recording
+pub mod Soundness
+pub mod Planning
+pub mod Strategy
+pub mod Safety

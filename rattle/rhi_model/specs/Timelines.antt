@@ -1,0 +1,26 @@
+-- When a stream can't deadlock: each wait comes after a signal that satisfies it, and each timeline's values increase.
+-- A stream is one order of all queues' commands, so waits can't go in a circle.
+
+from RattleGenerated.Prelude use [], ℕ, ⊤, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from Rattle.rhi_model.specs.Ordering use History
+from Rattle.rhi_model.types use Access, Barrier, HostWait, Signal, Submit, Wait
+
+-- The timeline starts at 0, and may be past the value.
+abbrev pub Reaches : (timeline value : ℕ) → History → Type 0
+Reaches _ value [] = value ≡ 0
+Reaches timeline value (Signal _ of_timeline signalled ∷ before) =
+    ((of_timeline ≡ timeline) × (value ≤ signalled)) ⊎ Reaches timeline value before
+Reaches timeline value (_ ∷ before) = Reaches timeline value before
+
+abbrev pub AllLess : (timeline value : ℕ) → History → Type 0
+AllLess _ _ [] = ⊤
+AllLess timeline value (Signal _ of_timeline signalled ∷ before) =
+    (of_timeline ≡ timeline → signalled < value) × AllLess timeline value before
+AllLess timeline value (_ ∷ before) = AllLess timeline value before
+
+abbrev pub Timely : History → Type 0
+Timely [] = ⊤
+Timely (Signal _ timeline value ∷ before) = AllLess timeline value before × Timely before
+Timely (Wait _ timeline value _ ∷ before) = Reaches timeline value before × Timely before
+Timely (HostWait timeline value ∷ before) = Reaches timeline value before × Timely before
+Timely (_ ∷ before) = Timely before

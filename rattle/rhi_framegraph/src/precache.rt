@@ -1,0 +1,52 @@
+//! Which pipelines earlier runs used, so that a level can compile them before it starts.
+
+use std::sync::Mutex;
+use std::vec::Vec;
+
+const NAME_BYTES: usize = 8;
+
+/// The names of pipelines, which are numbers of the caller's choice, such as a hash of all that a pipeline is made from.
+/// They have to mean the same in each run.
+#[derive(Drop)]
+pub struct UsedPipelines {
+    /// In order, each once.
+    names: Mutex<Vec<u64>>,
+}
+
+impl UsedPipelines {
+    pub fn new() -> UsedPipelines {
+        UsedPipelines { names: Mutex::new(Vec::new()) }
+    }
+
+    /// Takes what `to_bytes` gave in an earlier run. Bytes at the end that aren't a whole name are left out.
+    pub fn from_bytes(bytes: &[u8]) -> UsedPipelines {
+        let used = UsedPipelines::new();
+        for name in bytes.chunks_exact(NAME_BYTES) {
+            let mut number = [0; NAME_BYTES];
+            number.copy_from_slice(name);
+            used.note(u64::from_le_bytes(number));
+        }
+        used
+    }
+
+    /// Notes that a pipeline was wanted, from any thread.
+    pub fn note(&self, name: u64) {
+        let mut names = self.names.lock();
+        if let Err(place) = names.binary_search(&name) {
+            names.insert(place, name);
+        }
+    }
+
+    /// What to compile, together with what the level's materials name.
+    pub fn names(&self) -> Vec<u64> {
+        self.names.lock().clone()
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for name in &*self.names.lock() {
+            bytes.extend_from_slice(&name.to_le_bytes());
+        }
+        bytes
+    }
+}

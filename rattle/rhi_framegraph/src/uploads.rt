@@ -6,11 +6,10 @@ use std::task::{Context, Poll};
 use std::vec::Vec;
 
 use rhi::backend::{Device, DeviceError, QueueKind};
-use rhi::command::{Access, CommandList, TextureView, Use};
+use rhi::command::{Access, CommandList, TextureRegion, Use};
 use rhi::resource::{Buffer, BufferDesc, BufferRange, Handle, ResourceRange, Texture, TextureRange};
 use rhi::ring::Ring;
 
-use crate::execute::Recorder;
 use crate::gpu::Gpu;
 use crate::planner::{timeline_of, Pass};
 
@@ -21,6 +20,8 @@ const ALIGNMENT: u64 = 16;
 pub enum UploadError {
     /// The frame's staging memory is full. Try again after `Frames::next`.
     Full,
+    /// The frame's staging memory is in use by a `run`. Upload before that, or after `Frames::next`.
+    AlreadyRan,
     Device(DeviceError),
 }
 
@@ -78,7 +79,7 @@ impl<D: Device + Drop> Future for UploadDone<D> {
 #[derive(Clone, Copy)]
 enum Destination {
     Buffer(BufferRange),
-    Texture(TextureView),
+    Texture(TextureRegion),
 }
 
 #[derive(Clone, Copy)]
@@ -91,11 +92,11 @@ impl Upload {
     pub(crate) fn pass(&self) -> Pass {
         let to = match self.to {
             Destination::Buffer(range) => ResourceRange::Buffer(range.buffer),
-            Destination::Texture(view) => ResourceRange::Texture(TextureRange {
-                texture: view.texture,
-                first_mip: view.mip,
+            Destination::Texture(region) => ResourceRange::Texture(TextureRange {
+                texture: region.view.texture,
+                first_mip: region.view.mip,
                 mips: 1,
-                first_layer: view.layer,
+                first_layer: region.view.layer,
                 layers: 1,
             }),
         };
@@ -105,10 +106,10 @@ impl Upload {
         Pass { queue: QueueKind::Transfer, uses }
     }
 
-    fn record<L: CommandList>(&self, list: &mut L) {
+    pub(crate) fn record<L: CommandList>(&self, list: &mut L) {
         match self.to {
             Destination::Buffer(range) => list.copy_buffer(self.from, range),
-            Destination::Texture(view) => list.copy_buffer_to_texture(self.from, view),
+            Destination::Texture(region) => list.copy_buffer_to_texture(self.from, &region),
         }
     }
 }
@@ -127,6 +128,10 @@ impl Staging {
         }
         let buffer = gpu.create_buffer(&BufferDesc { size: capacity, host_visible: true })?;
         Ok(Staging { buffer, ring: Ring::new(capacity) })
+    }
+
+    pub(crate) fn buffer(&self) -> Handle<Buffer> {
+        self.buffer
     }
 
     /// The GPU has to be done with the frame.
@@ -150,7 +155,7 @@ impl Staging {
         &mut self,
         gpu: &Gpu<D>,
         bytes: &[u8],
-        to: TextureView,
+        to: TextureRegion,
     ) -> Result<Upload, UploadError> {
         Ok(Upload { from: self.write(gpu, bytes)?, to: Destination::Texture(to) })
     }
@@ -163,29 +168,6 @@ impl Staging {
         match gpu.device.write_buffer(self.buffer.key.index, region.offset, bytes) {
             Ok(()) => Ok(BufferRange { buffer: self.buffer, offset: region.offset, size }),
             Err(error) => Err(UploadError::Device(error)),
-        }
-    }
-}
-
-/// Records the uploads, which are the first passes, and then the frame's own.
-pub(crate) struct AfterUploads<'a, R> {
-    pub uploads: &'a [Upload],
-    pub recorder: &'a mut R,
-}
-
-impl<R> Drop for AfterUploads<'_, R> {
-    #[total]
-    fn drop(&mut self) {}
-}
-
-impl<List: CommandList, R: Recorder<List>> Recorder<List> for AfterUploads<'_, R> {
-    fn record(&mut self, pass: usize, list: &mut List) {
-        match self.uploads.get(pass) {
-            Some(upload) => upload.record(list),
-            None => {
-                let Some(own) = pass.checked_sub(self.uploads.len()) else { unreachable!() };
-                self.recorder.record(own, list)
-            }
         }
     }
 }

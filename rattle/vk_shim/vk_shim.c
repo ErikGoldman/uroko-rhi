@@ -20,6 +20,7 @@
   X(EnumeratePhysicalDevices)            \
   X(GetPhysicalDeviceProperties2)        \
   X(GetPhysicalDeviceFeatures2)          \
+  X(GetPhysicalDeviceImageFormatProperties2) \
   X(GetPhysicalDeviceQueueFamilyProperties) \
   X(CreateDevice)                        \
   X(EnumerateDeviceExtensionProperties)  \
@@ -79,9 +80,12 @@
   X(CmdBindDescriptorSets)        \
   X(CmdBindIndexBuffer)           \
   X(CmdPushConstants)             \
+  X(CmdDraw)                      \
+  X(CmdDrawIndexed)               \
   X(CmdDrawIndexedIndirectCount)  \
   X(CmdDispatch)                  \
   X(CmdDispatchIndirect)          \
+  X(CmdClearColorImage)           \
   X(CmdCopyBuffer)                \
   X(CmdCopyBufferToImage)         \
   X(CmdCopyImageToBuffer)
@@ -115,6 +119,9 @@ typedef struct {
   VkPipelineLayout layout;
   VkPipelineCache cache;
   bool can_present;
+  ShimCapabilities can;
+  // What stands in the table for a texture that isn't there, if anything does.
+  ShimImage poison;
   PFN_vkGetInstanceProcAddr GetInstanceProcAddr;
 #define X(name) PFN_vk##name name;
   INSTANCE_FUNCTIONS(X)
@@ -176,6 +183,14 @@ static void link_features(Features *features) {
 #define HARDWARE_FLOOR(X)                                  \
   X(base.features.multiDrawIndirect)                       \
   X(base.features.shaderInt64)                             \
+  X(base.features.drawIndirectFirstInstance)               \
+  X(base.features.independentBlend)                        \
+  X(base.features.imageCubeArray)                          \
+  X(base.features.vertexPipelineStoresAndAtomics)          \
+  X(base.features.fragmentStoresAndAtomics)                \
+  X(base.features.shaderStorageImageReadWithoutFormat)     \
+  X(base.features.shaderStorageImageWriteWithoutFormat)    \
+  X(v12.scalarBlockLayout)                                 \
   X(v12.runtimeDescriptorArray)                            \
   X(v12.shaderSampledImageArrayNonUniformIndexing)         \
   X(v12.shaderStorageImageArrayNonUniformIndexing)         \
@@ -263,39 +278,80 @@ static VkResult make_instance(Device *d, bool validation) {
   return listen(d->instance, &listener, NULL, &d->messenger);
 }
 
-// Takes the first discrete GPU that meets the floor, or else the first of any type.
-static uint32_t choose_adapter(Device *d) {
-  VkPhysicalDevice adapters[16];
-  uint32_t count = COUNT(adapters);
+#define MAX_ADAPTERS 16
+
+static uint32_t list_adapters(Device *d, VkPhysicalDevice *adapters) {
+  uint32_t count = MAX_ADAPTERS;
   VkResult result = d->EnumeratePhysicalDevices(d->instance, &count, adapters);
-  if ((result != VK_SUCCESS && result != VK_INCOMPLETE) || count == 0) {
-    record(&opening, "there is no Vulkan device", true);
+  return result == VK_SUCCESS || result == VK_INCOMPLETE ? count : 0;
+}
+
+static void describe_adapter(Device *d, VkPhysicalDevice adapter, ShimAdapter *about) {
+  VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+  d->GetPhysicalDeviceProperties2(adapter, &properties);
+  *about = (ShimAdapter){.is_discrete = properties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU};
+  snprintf((char *)about->name, sizeof about->name, "%s", properties.properties.deviceName);
+  const char *missing = "Vulkan 1.3";
+  if (properties.properties.apiVersion >= VK_API_VERSION_1_3) {
+    Features has = {0};
+    link_features(&has);
+    d->GetPhysicalDeviceFeatures2(adapter, &has.base);
+    missing = missing_feature(&has);
+  }
+  if (missing) snprintf((char *)about->lacks, sizeof about->lacks, "%s", missing);
+}
+
+static uint32_t choose_adapter(Device *d, uint32_t wanted) {
+  VkPhysicalDevice adapters[MAX_ADAPTERS];
+  uint32_t count = list_adapters(d, adapters);
+  if (count == 0 || (wanted != UINT32_MAX && wanted >= count)) {
+    record(&opening, "there is no such Vulkan device", true);
     return SHIM_NO_DEVICE;
   }
   for (uint32_t i = 0; i < count; i++) {
-    VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-    d->GetPhysicalDeviceProperties2(adapters[i], &properties);
-    char reason[512];
-    const char *name = properties.properties.deviceName;
-    if (properties.properties.apiVersion < VK_API_VERSION_1_3) {
-      snprintf(reason, sizeof reason, "%s lacks Vulkan 1.3", name);
+    if (wanted != UINT32_MAX && wanted != i) continue;
+    ShimAdapter about;
+    describe_adapter(d, adapters[i], &about);
+    if (about.lacks[0]) {
+      char reason[512];
+      snprintf(reason, sizeof reason, "%s lacks %s", (char *)about.name, (char *)about.lacks);
       record(&opening, reason, true);
       continue;
     }
-    Features has = {0};
-    link_features(&has);
-    d->GetPhysicalDeviceFeatures2(adapters[i], &has.base);
-    const char *missing = missing_feature(&has);
-    if (missing) {
-      snprintf(reason, sizeof reason, "%s lacks %s", name, missing);
-      record(&opening, reason, true);
-      continue;
-    }
-    bool discrete = properties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-    if (!d->adapter || discrete) d->adapter = adapters[i];
-    if (discrete) break;
+    if (!d->adapter || about.is_discrete) d->adapter = adapters[i];
+    if (about.is_discrete) break;
   }
   return d->adapter ? SHIM_OK : SHIM_MISSING_FEATURE;
+}
+
+static uint32_t least(uint32_t a, uint32_t b) { return a < b ? a : b; }
+
+static void find_limits(Device *d, const VkPhysicalDeviceFeatures *optional) {
+  VkPhysicalDeviceVulkan12Properties v12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+  VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &v12};
+  d->GetPhysicalDeviceProperties2(d->adapter, &properties);
+  const VkPhysicalDeviceLimits *limits = &properties.properties.limits;
+  VkSampleCountFlags samples = limits->framebufferColorSampleCounts & limits->framebufferDepthSampleCounts;
+  d->can = (ShimCapabilities){
+      .max_flat_size = limits->maxImageDimension2D,
+      .max_cube_size = limits->maxImageDimensionCube,
+      .max_volume_size = limits->maxImageDimension3D,
+      .max_layers = limits->maxImageArrayLayers,
+      .max_samples = samples & VK_SAMPLE_COUNT_8_BIT ? 8 : samples & VK_SAMPLE_COUNT_4_BIT ? 4 : 1,
+      .max_anisotropy = optional->samplerAnisotropy ? (uint32_t)limits->maxSamplerAnisotropy : 1,
+      .compressed_textures = optional->textureCompressionBC,
+      .async_compute = d->families[1] != d->families[0],
+      .async_transfer = d->families[2] != d->families[0],
+      .tables = {least(v12.maxDescriptorSetUpdateAfterBindSampledImages,
+                       v12.maxPerStageDescriptorUpdateAfterBindSampledImages),
+                 least(v12.maxDescriptorSetUpdateAfterBindStorageImages,
+                       v12.maxPerStageDescriptorUpdateAfterBindStorageImages),
+                 least(v12.maxDescriptorSetUpdateAfterBindSamplers, v12.maxPerStageDescriptorUpdateAfterBindSamplers)}};
+  // All of the tables together count against one more limit, of which each can always have a third.
+  uint32_t share = v12.maxPerStageUpdateAfterBindResources / 3;
+  d->can.tables.sampled_images = least(d->can.tables.sampled_images, share);
+  d->can.tables.storage_images = least(d->can.tables.storage_images, share);
+  d->can.tables.samplers = least(d->can.tables.samplers, share);
 }
 
 // The family with these flags and the fewest others, or `otherwise`.
@@ -341,6 +397,12 @@ static uint32_t make_device(Device *d) {
   Features wanted = {0};
   link_features(&wanted);
   ask_for_floor(&wanted);
+  Features has = {0};
+  link_features(&has);
+  d->GetPhysicalDeviceFeatures2(d->adapter, &has.base);
+  wanted.base.features.samplerAnisotropy = has.base.features.samplerAnisotropy;
+  wanted.base.features.textureCompressionBC = has.base.features.textureCompressionBC;
+  find_limits(d, &wanted.base.features);
   const char *swapchain[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
   VkDeviceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                              .pNext = &wanted.base,
@@ -366,7 +428,7 @@ static uint32_t make_device(Device *d) {
   return status_of(vmaCreateAllocator(&allocator, &d->allocator));
 }
 
-static uint32_t make_tables(Device *d, const ShimTableSizes *sizes) {
+static uint32_t make_set(Device *d, const ShimTableSizes *sizes) {
   VkDescriptorPoolSize counts[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, sizes->sampled_images},
                                    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, sizes->storage_images},
                                    {VK_DESCRIPTOR_TYPE_SAMPLER, sizes->samplers}};
@@ -420,11 +482,11 @@ static uint32_t make_cache(Device *d, const uint8_t *bytes, size_t size) {
   return status_of(d->CreatePipelineCache(d->device, &info, NULL, &d->cache));
 }
 
-uint64_t shim_open(bool validation, const ShimTableSizes *sizes, const uint8_t *cache, size_t cache_size,
-                   uint32_t *status) {
+// A device with no more than an instance.
+static Device *begin_device(bool validation, uint32_t *status) {
   *status = SHIM_OUT_OF_MEMORY;
   Device *d = calloc(1, sizeof *d);
-  if (!d) return 0;
+  if (!d) return NULL;
   pthread_mutex_init(&d->log.lock, NULL);
   pthread_mutex_init(&d->submitting, NULL);
   pthread_mutex_init(&d->updating, NULL);
@@ -432,25 +494,45 @@ uint64_t shim_open(bool validation, const ShimTableSizes *sizes, const uint8_t *
   if (!d->loader) {
     record(&opening, dlerror(), true);
     *status = SHIM_NO_LOADER;
-  } else {
-    d->GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(d->loader, "vkGetInstanceProcAddr");
-    VkResult made = make_instance(d, validation);
-    *status = status_of(made);
-    if (made == VK_ERROR_LAYER_NOT_PRESENT) record(&opening, "the validation layer isn't installed", true);
-    if (*status == SHIM_OK) *status = choose_adapter(d);
-    if (*status == SHIM_OK) *status = make_device(d);
-    if (*status == SHIM_OK) *status = make_tables(d, sizes);
-    if (*status == SHIM_OK) *status = make_cache(d, cache, cache_size);
+    return d;
   }
+  d->GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(d->loader, "vkGetInstanceProcAddr");
+  VkResult made = make_instance(d, validation);
+  if (made == VK_ERROR_LAYER_NOT_PRESENT) record(&opening, "the validation layer isn't installed", true);
+  *status = status_of(made);
+  return d;
+}
+
+size_t shim_adapters(ShimAdapter *all, size_t count, uint32_t *status) {
+  Device *d = begin_device(false, status);
+  if (!d) return 0;
+  VkPhysicalDevice adapters[MAX_ADAPTERS];
+  uint32_t found = *status == SHIM_OK ? list_adapters(d, adapters) : 0;
+  for (uint32_t i = 0; i < found && i < count; i++) describe_adapter(d, adapters[i], &all[i]);
+  shim_close((uintptr_t)d);
+  return found;
+}
+
+uint64_t shim_open(uint32_t adapter, bool validation, const uint8_t *cache, size_t cache_size, uint32_t *status) {
+  Device *d = begin_device(validation, status);
+  if (!d) return 0;
+  if (*status == SHIM_OK) *status = choose_adapter(d, adapter);
+  if (*status == SHIM_OK) *status = make_device(d);
+  if (*status == SHIM_OK) *status = make_cache(d, cache, cache_size);
   if (*status == SHIM_OK) return (uintptr_t)d;
   shim_close((uintptr_t)d);
   return 0;
 }
 
+void shim_describe_device(uint64_t device, ShimCapabilities *can) { *can = of(device)->can; }
+
+void shim_device_adapter(uint64_t device, ShimAdapter *about) { describe_adapter(of(device), of(device)->adapter, about); }
+
 void shim_close(uint64_t device) {
   Device *d = of(device);
   if (d->device) {
     d->DeviceWaitIdle(d->device);
+    if (d->poison.image) shim_destroy_image(device, d->poison.image, d->poison.view, d->poison.allocation);
     d->DestroyPipelineLayout(d->device, d->layout, NULL);
     d->DestroyDescriptorPool(d->device, d->descriptors, NULL);
     d->DestroyDescriptorSetLayout(d->device, d->set_layout, NULL);
@@ -541,10 +623,11 @@ uint32_t shim_read_buffer(uint64_t device, uint64_t allocation, uint64_t offset,
       vmaCopyAllocationToMemory(of(device)->allocator, (VmaAllocation)allocation, offset, bytes, size));
 }
 
-static VkResult make_view(Device *d, VkImage image, uint32_t format, VkImageSubresourceRange range, uint64_t *view) {
+static VkResult make_view(Device *d, VkImage image, VkImageViewType type, uint32_t format, VkImageSubresourceRange range,
+                          uint64_t *view) {
   VkImageViewCreateInfo info = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
                                 .image = image,
-                                .viewType = range.layerCount > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
+                                .viewType = type,
                                 .format = format,
                                 .subresourceRange = range};
   VkImageView made;
@@ -553,22 +636,46 @@ static VkResult make_view(Device *d, VkImage image, uint32_t format, VkImageSubr
   return result;
 }
 
+// How shaders see all of an image.
+static VkImageViewType whole_view(const ShimImageDesc *desc) {
+  if (desc->kind == 2) return VK_IMAGE_VIEW_TYPE_3D;
+  if (desc->kind == 1) return desc->layers > 6 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE;
+  return desc->layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+}
+
+static bool can_make(Device *d, const VkImageCreateInfo *image) {
+  VkPhysicalDeviceImageFormatInfo2 info = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+                                           .format = image->format,
+                                           .type = image->imageType,
+                                           .tiling = image->tiling,
+                                           .usage = image->usage,
+                                           .flags = image->flags};
+  VkImageFormatProperties2 can = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+  if (d->GetPhysicalDeviceImageFormatProperties2(d->adapter, &info, &can) != VK_SUCCESS) return false;
+  const VkImageFormatProperties *most = &can.imageFormatProperties;
+  return image->extent.width <= most->maxExtent.width && image->extent.height <= most->maxExtent.height &&
+         image->extent.depth <= most->maxExtent.depth && image->mipLevels <= most->maxMipLevels &&
+         image->arrayLayers <= most->maxArrayLayers && (image->samples & most->sampleCounts);
+}
+
 uint32_t shim_create_image(uint64_t device, const ShimImageDesc *desc, ShimImage *made) {
   Device *d = of(device);
   uint32_t families[QUEUES];
   uint32_t count = sharing_families(d, families);
   VkImageCreateInfo info = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-                            .imageType = VK_IMAGE_TYPE_2D,
+                            .flags = desc->kind == 1 ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
+                            .imageType = desc->kind == 2 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
                             .format = desc->format,
-                            .extent = {desc->width, desc->height, 1},
+                            .extent = {desc->width, desc->height, desc->depth},
                             .mipLevels = desc->mips,
                             .arrayLayers = desc->layers,
-                            .samples = VK_SAMPLE_COUNT_1_BIT,
+                            .samples = (VkSampleCountFlagBits)desc->samples,
                             .tiling = VK_IMAGE_TILING_OPTIMAL,
                             .usage = desc->usage,
                             .sharingMode = count > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
                             .queueFamilyIndexCount = count,
                             .pQueueFamilyIndices = families};
+  if (!can_make(d, &info)) return SHIM_FAILED;
   VmaAllocationCreateInfo place = {.usage = VMA_MEMORY_USAGE_AUTO};
   VkImage image;
   VmaAllocation allocation;
@@ -576,7 +683,7 @@ uint32_t shim_create_image(uint64_t device, const ShimImageDesc *desc, ShimImage
   if (result != VK_SUCCESS) return status_of(result);
   VkImageSubresourceRange all = {desc->aspect, 0, desc->mips, 0, desc->layers};
   uint64_t view;
-  result = make_view(d, image, desc->format, all, &view);
+  result = make_view(d, image, whole_view(desc), desc->format, all, &view);
   if (result != VK_SUCCESS) {
     vmaDestroyImage(d->allocator, image, allocation);
     return status_of(result);
@@ -591,10 +698,10 @@ void shim_destroy_image(uint64_t device, uint64_t image, uint64_t view, uint64_t
   vmaDestroyImage(d->allocator, (VkImage)image, (VmaAllocation)allocation);
 }
 
-uint32_t shim_create_view(uint64_t device, uint64_t image, uint32_t format, uint32_t aspect, uint32_t mip,
-                          uint32_t layer, uint64_t *view) {
-  return status_of(
-      make_view(of(device), (VkImage)image, format, (VkImageSubresourceRange){aspect, mip, 1, layer, 1}, view));
+uint32_t shim_create_view(uint64_t device, uint64_t image, uint32_t type, uint32_t format, uint32_t aspect, uint32_t mip,
+                          uint32_t layer, uint32_t layers, uint64_t *view) {
+  return status_of(make_view(of(device), (VkImage)image, (VkImageViewType)type, format,
+                             (VkImageSubresourceRange){aspect, mip, 1, layer, layers}, view));
 }
 
 void shim_destroy_view(uint64_t device, uint64_t view) {
@@ -620,6 +727,10 @@ void shim_write_sampled_image(uint64_t device, uint32_t slot, uint64_t view) {
                                       .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
 }
 
+void shim_poison_sampled_image(uint64_t device, uint32_t slot) {
+  if (of(device)->poison.view) shim_write_sampled_image(device, slot, of(device)->poison.view);
+}
+
 void shim_write_storage_image(uint64_t device, uint32_t slot, uint64_t view) {
   write_image(of(device), STORAGE_IMAGES, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, slot,
               (VkDescriptorImageInfo){.imageView = (VkImageView)view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL});
@@ -627,19 +738,21 @@ void shim_write_storage_image(uint64_t device, uint32_t slot, uint64_t view) {
 
 // ---- Samplers
 
-uint32_t shim_create_sampler(uint64_t device, uint32_t slot, bool linear, bool repeat, uint64_t *sampler) {
+uint32_t shim_create_sampler(uint64_t device, uint32_t slot, const ShimSamplerDesc *desc, uint64_t *sampler) {
   Device *d = of(device);
-  VkFilter filter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-  VkSamplerAddressMode address = repeat ? VK_SAMPLER_ADDRESS_MODE_REPEAT : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-  VkSamplerCreateInfo info = {
-      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-      .magFilter = filter,
-      .minFilter = filter,
-      .mipmapMode = linear ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST,
-      .addressModeU = address,
-      .addressModeV = address,
-      .addressModeW = address,
-      .maxLod = VK_LOD_CLAMP_NONE};
+  VkSamplerCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                              .magFilter = (VkFilter)desc->magnify,
+                              .minFilter = (VkFilter)desc->minify,
+                              .mipmapMode = (VkSamplerMipmapMode)desc->between_mips,
+                              .addressModeU = (VkSamplerAddressMode)desc->address[0],
+                              .addressModeV = (VkSamplerAddressMode)desc->address[1],
+                              .addressModeW = (VkSamplerAddressMode)desc->address[2],
+                              .anisotropyEnable = desc->anisotropy > 1,
+                              .maxAnisotropy = (float)desc->anisotropy,
+                              .compareEnable = desc->compares,
+                              .compareOp = (VkCompareOp)desc->compare,
+                              .borderColor = (VkBorderColor)desc->border,
+                              .maxLod = VK_LOD_CLAMP_NONE};
   VkSampler made;
   VkResult result = d->CreateSampler(d->device, &info, NULL, &made);
   if (result != VK_SUCCESS) return status_of(result);
@@ -772,8 +885,8 @@ uint32_t shim_resize_surface(uint64_t device, uint64_t surface, uint32_t width, 
   if (result != VK_SUCCESS) return result == VK_INCOMPLETE ? SHIM_FAILED : status_of(result);
   for (; s->count < count; s->count++) {
     uint64_t view;
-    result = make_view(d, s->images[s->count], s->format, (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
-                       &view);
+    result = make_view(d, s->images[s->count], VK_IMAGE_VIEW_TYPE_2D, s->format,
+                       (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, &view);
     if (result != VK_SUCCESS) return status_of(result);
     s->views[s->count] = (VkImageView)view;
   }
@@ -929,37 +1042,54 @@ uint32_t shim_create_compute_pipeline(uint64_t device, const uint32_t *code, siz
   return status_of(result);
 }
 
+#define MAX_COLORS 8
+
+static VkPipelineColorBlendAttachmentState blend_of(const ShimColorTarget *color) {
+  return (VkPipelineColorBlendAttachmentState){.blendEnable = color->blends,
+                                               .srcColorBlendFactor = (VkBlendFactor)color->source_color,
+                                               .dstColorBlendFactor = (VkBlendFactor)color->target_color,
+                                               .colorBlendOp = (VkBlendOp)color->color_op,
+                                               .srcAlphaBlendFactor = (VkBlendFactor)color->source_alpha,
+                                               .dstAlphaBlendFactor = (VkBlendFactor)color->target_alpha,
+                                               .alphaBlendOp = (VkBlendOp)color->alpha_op,
+                                               .colorWriteMask = 0xf};
+}
+
 static VkResult make_graphics_pipeline(Device *d, VkShaderModule vertex, VkShaderModule fragment,
-                                       const uint32_t *colors, uint32_t color_count, uint32_t depth, VkPipeline *made) {
+                                       const ShimColorTarget *colors, uint32_t color_count,
+                                       const ShimPipelineState *state, VkPipeline *made) {
   VkPipelineShaderStageCreateInfo stages[] = {stage(VK_SHADER_STAGE_VERTEX_BIT, vertex),
                                               stage(VK_SHADER_STAGE_FRAGMENT_BIT, fragment)};
-  VkFormat formats[8];
-  VkPipelineColorBlendAttachmentState blends[COUNT(formats)] = {0};
-  if (color_count > COUNT(formats)) return VK_ERROR_FEATURE_NOT_PRESENT;
+  VkFormat formats[MAX_COLORS];
+  VkPipelineColorBlendAttachmentState blends[MAX_COLORS];
+  if (color_count > MAX_COLORS) return VK_ERROR_FEATURE_NOT_PRESENT;
   for (uint32_t i = 0; i < color_count; i++) {
-    formats[i] = (VkFormat)colors[i];
-    blends[i].colorWriteMask = 0xf;
+    formats[i] = (VkFormat)colors[i].format;
+    blends[i] = blend_of(&colors[i]);
   }
   VkPipelineVertexInputStateCreateInfo no_vertices = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-  VkPipelineInputAssemblyStateCreateInfo triangles = {
+  VkPipelineInputAssemblyStateCreateInfo assembly = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-      .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+      .topology = (VkPrimitiveTopology)state->topology};
   VkPipelineViewportStateCreateInfo viewport = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
                                                 .viewportCount = 1,
                                                 .scissorCount = 1};
   VkPipelineRasterizationStateCreateInfo raster = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
                                                    .polygonMode = VK_POLYGON_MODE_FILL,
-                                                   .cullMode = VK_CULL_MODE_NONE,
+                                                   .cullMode = (VkCullModeFlags)state->cull,
+                                                   .frontFace = (VkFrontFace)state->front,
+                                                   .depthBiasEnable = state->depth_bias != 0 || state->slope_bias != 0,
+                                                   .depthBiasConstantFactor = state->depth_bias,
+                                                   .depthBiasSlopeFactor = state->slope_bias,
                                                    .lineWidth = 1};
-  VkPipelineMultisampleStateCreateInfo one_sample = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+  VkPipelineMultisampleStateCreateInfo samples = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                                                  .rasterizationSamples = (VkSampleCountFlagBits)state->samples};
   VkPipelineDepthStencilStateCreateInfo depth_test = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-      .depthTestEnable = depth != 0,
-      .depthWriteEnable = depth != 0,
-      .depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL};
+      .depthTestEnable = state->depth_format != 0,
+      .depthWriteEnable = state->depth_write,
+      .depthCompareOp = (VkCompareOp)state->depth_compare};
   VkPipelineColorBlendStateCreateInfo blend = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                                                .attachmentCount = color_count,
                                                .pAttachments = blends};
@@ -970,16 +1100,16 @@ static VkResult make_graphics_pipeline(Device *d, VkShaderModule vertex, VkShade
   VkPipelineRenderingCreateInfo rendering = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
                                              .colorAttachmentCount = color_count,
                                              .pColorAttachmentFormats = formats,
-                                             .depthAttachmentFormat = (VkFormat)depth};
+                                             .depthAttachmentFormat = (VkFormat)state->depth_format};
   VkGraphicsPipelineCreateInfo info = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
                                        .pNext = &rendering,
-                                       .stageCount = COUNT(stages),
+                                       .stageCount = fragment ? 2 : 1,
                                        .pStages = stages,
                                        .pVertexInputState = &no_vertices,
-                                       .pInputAssemblyState = &triangles,
+                                       .pInputAssemblyState = &assembly,
                                        .pViewportState = &viewport,
                                        .pRasterizationState = &raster,
-                                       .pMultisampleState = &one_sample,
+                                       .pMultisampleState = &samples,
                                        .pDepthStencilState = &depth_test,
                                        .pColorBlendState = &blend,
                                        .pDynamicState = &dynamic,
@@ -987,16 +1117,18 @@ static VkResult make_graphics_pipeline(Device *d, VkShaderModule vertex, VkShade
   return d->CreateGraphicsPipelines(d->device, d->cache, 1, &info, NULL, made);
 }
 
+// No fragment shader if it has no words.
 uint32_t shim_create_graphics_pipeline(uint64_t device, const uint32_t *vertex, size_t vertex_words,
-                                       const uint32_t *fragment, size_t fragment_words, const uint32_t *colors,
-                                       size_t color_count, uint32_t depth, uint64_t *pipeline) {
+                                       const uint32_t *fragment, size_t fragment_words,
+                                       const ShimColorTarget *colors, size_t color_count,
+                                       const ShimPipelineState *state, uint64_t *pipeline) {
   Device *d = of(device);
   VkShaderModule vertex_module = VK_NULL_HANDLE, fragment_module = VK_NULL_HANDLE;
   VkPipeline made;
   VkResult result = make_module(d, vertex, vertex_words, &vertex_module);
-  if (result == VK_SUCCESS) result = make_module(d, fragment, fragment_words, &fragment_module);
+  if (result == VK_SUCCESS && fragment_words) result = make_module(d, fragment, fragment_words, &fragment_module);
   if (result == VK_SUCCESS) {
-    result = make_graphics_pipeline(d, vertex_module, fragment_module, colors, (uint32_t)color_count, depth, &made);
+    result = make_graphics_pipeline(d, vertex_module, fragment_module, colors, (uint32_t)color_count, state, &made);
   }
   d->DestroyShaderModule(d->device, vertex_module, NULL);
   d->DestroyShaderModule(d->device, fragment_module, NULL);
@@ -1110,6 +1242,11 @@ static VkRenderingAttachmentInfo attachment(const ShimAttachment *from, bool dep
                                     .imageLayout = (VkImageLayout)from->layout,
                                     .loadOp = (VkAttachmentLoadOp)from->load,
                                     .storeOp = (VkAttachmentStoreOp)from->store};
+  if (from->resolve) {
+    info.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+    info.resolveImageView = (VkImageView)from->resolve;
+    info.resolveImageLayout = (VkImageLayout)from->layout;
+  }
   if (depth) {
     info.clearValue.depthStencil.depth = from->clear[0];
   } else {
@@ -1122,8 +1259,8 @@ void shim_begin_rendering(uint64_t device, uint64_t list, uint32_t width, uint32
                           const ShimAttachment *colors, size_t color_count, const ShimAttachment *depth,
                           size_t depth_count) {
   Device *d = of(device);
-  VkRenderingAttachmentInfo on_colors[8];
-  uint32_t count = color_count < COUNT(on_colors) ? (uint32_t)color_count : COUNT(on_colors);
+  VkRenderingAttachmentInfo on_colors[MAX_COLORS];
+  uint32_t count = least((uint32_t)color_count, MAX_COLORS);
   for (uint32_t i = 0; i < count; i++) on_colors[i] = attachment(&colors[i], false);
   VkRenderingAttachmentInfo on_depth;
   if (depth_count) on_depth = attachment(depth, true);
@@ -1135,9 +1272,29 @@ void shim_begin_rendering(uint64_t device, uint64_t list, uint32_t width, uint32
                           .pColorAttachments = on_colors,
                           .pDepthAttachment = depth_count ? &on_depth : NULL};
   d->CmdBeginRendering(commands(list), &info);
-  VkViewport viewport = {0, 0, (float)width, (float)height, 0, 1};
-  d->CmdSetViewport(commands(list), 0, 1, &viewport);
-  d->CmdSetScissor(commands(list), 0, 1, &area);
+  shim_set_viewport(device, list, 0, 0, (float)width, (float)height, 0, 1);
+  shim_set_scissor(device, list, 0, 0, width, height);
+}
+
+void shim_set_viewport(uint64_t device, uint64_t list, float left, float top, float width, float height, float near,
+                       float far) {
+  VkViewport viewport = {left, top, width, height, near, far};
+  of(device)->CmdSetViewport(commands(list), 0, 1, &viewport);
+}
+
+void shim_set_scissor(uint64_t device, uint64_t list, uint32_t left, uint32_t top, uint32_t width, uint32_t height) {
+  VkRect2D area = {{(int32_t)left, (int32_t)top}, {width, height}};
+  of(device)->CmdSetScissor(commands(list), 0, 1, &area);
+}
+
+void shim_draw(uint64_t device, uint64_t list, uint32_t first_vertex, uint32_t vertices, uint32_t first_instance,
+               uint32_t instances) {
+  of(device)->CmdDraw(commands(list), vertices, instances, first_vertex, first_instance);
+}
+
+void shim_draw_indexed(uint64_t device, uint64_t list, uint32_t first_index, uint32_t indices, int32_t base,
+                       uint32_t first_instance, uint32_t instances) {
+  of(device)->CmdDrawIndexed(commands(list), indices, instances, first_index, base, first_instance);
 }
 
 void shim_end_rendering(uint64_t device, uint64_t list) { of(device)->CmdEndRendering(commands(list)); }
@@ -1181,7 +1338,8 @@ void shim_copy_buffer(uint64_t device, uint64_t list, uint64_t source, uint64_t 
 static VkBufferImageCopy image_region(const ShimImageCopy *copy) {
   return (VkBufferImageCopy){.bufferOffset = copy->buffer_offset,
                              .imageSubresource = {copy->aspect, copy->mip, copy->layer, 1},
-                             .imageExtent = {copy->width, copy->height, 1}};
+                             .imageOffset = {(int32_t)copy->origin[0], (int32_t)copy->origin[1], (int32_t)copy->origin[2]},
+                             .imageExtent = {copy->size[0], copy->size[1], copy->size[2]}};
 }
 
 void shim_copy_buffer_to_image(uint64_t device, uint64_t list, const ShimImageCopy *copy) {
@@ -1245,4 +1403,65 @@ uint32_t shim_wait_idle(uint64_t device) {
   VkResult result = d->DeviceWaitIdle(d->device);
   pthread_mutex_unlock(&d->submitting);
   return status_of(result);
+}
+
+// ---- The bindless tables
+
+static void clear_to_poison(Device *d, VkCommandBuffer list) {
+  VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  VkImageMemoryBarrier2 before = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                  .dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                                  .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                  .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                  .image = (VkImage)d->poison.image,
+                                  .subresourceRange = all};
+  VkImageMemoryBarrier2 after = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                 .srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                                 .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                 .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                 .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+                                 .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                 .image = (VkImage)d->poison.image,
+                                 .subresourceRange = all};
+  VkDependencyInfo info = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1};
+  VkClearColorValue magenta = {.float32 = {1, 0, 1, 1}};
+  info.pImageMemoryBarriers = &before;
+  d->CmdPipelineBarrier2(list, &info);
+  d->CmdClearColorImage(list, (VkImage)d->poison.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &magenta, 1, &all);
+  info.pImageMemoryBarriers = &after;
+  d->CmdPipelineBarrier2(list, &info);
+}
+
+static uint32_t make_poison(Device *d) {
+  uint64_t device = (uintptr_t)d, pool = 0, list = 0;
+  ShimImageDesc desc = {.width = 1,
+                        .height = 1,
+                        .depth = 1,
+                        .mips = 1,
+                        .layers = 1,
+                        .samples = 1,
+                        .format = VK_FORMAT_R8G8B8A8_UNORM,
+                        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                        .aspect = VK_IMAGE_ASPECT_COLOR_BIT};
+  uint32_t status = shim_create_image(device, &desc, &d->poison);
+  if (status == SHIM_OK) status = shim_create_pool(device, 0, &pool);
+  if (status == SHIM_OK) status = shim_begin_list(device, pool, 0, &list);
+  if (status == SHIM_OK) {
+    clear_to_poison(d, commands(list));
+    status = shim_end_list(device, list);
+  }
+  if (status == SHIM_OK) status = shim_submit(device, 0, &list, 1, NULL, 0, NULL, 0);
+  if (status == SHIM_OK) status = shim_wait_idle(device);
+  if (pool) shim_destroy_pool(device, pool);
+  return status;
+}
+
+uint32_t shim_make_tables(uint64_t device, const ShimTableSizes *sizes, bool poison) {
+  Device *d = of(device);
+  uint32_t status = make_set(d, sizes);
+  if (status != SHIM_OK || !poison) return status;
+  status = make_poison(d);
+  for (uint32_t slot = 0; status == SHIM_OK && slot < sizes->sampled_images; slot++) shim_poison_sampled_image(device, slot);
+  return status;
 }

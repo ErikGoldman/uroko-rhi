@@ -1,18 +1,162 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from RattleGenerated.Prelude use length, ⊤, ◌+◌, ◌≡◌
-from Rattle.rhi_framegraph.crate.given use planner-impl-Planner-plan-given, planner-is_waited_for-given
-from Rattle.rhi_framegraph.specs use Waits
+from RattleGenerated.Prelude use List, length, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌≡◌
+from Rattle.rhi.types use backend-Wait as Wait, command-Barrier as Barrier, command-Use as Use
+from Rattle.rhi_framegraph.crate.given use
+    frames-delete_after-given, recording-chunks-given,
+    planner-any_overlap-given, planner-impl-Planner-track-given, planner-overlaps_any-given, planner-plan_pass-given,
+    planner-plan_passes-given, planner-restore-given, planner-with_later_readers-given, tracked-await_row-given,
+    tracked-impl-Tracked-after-given, tracked-impl-Tracked-all_have-given, tracked-impl-Tracked-await_parts-given,
+    tracked-impl-Tracked-barriers-given, tracked-impl-Tracked-refusing-given, tracked-is_waited_for-given,
+    tracked-new_parts-given, tracked-new_row-given, tracked-refusing_in-given, tracked-row_after-given,
+    tracked-row_barriers-given, tracked-row_has-given
+from Rattle.rhi_framegraph.specs use
+    LayersHave, Planned, RowHas, Uses, any_overlap, covers_stages, each_until, has_stages, is_waited_for, joined, layer_barriers, layer_waits,
+    layers_after, new_parts, new_row, no_layer_refuses, no_part_refuses, overlaps_any, padding, place_of, restored,
+    row_after, row_barriers, row_waits, values_of, within
+from Rattle.rhi_framegraph.types use planner-Pass as Pass
 
-abbrev pub planner-impl-Planner-plan {𝓁} : planner-impl-Planner-plan-given {𝓁, _}
-planner-impl-Planner-plan = record {
-  loop-tracked = λ now. ⊤;
-  loop-rest = λ now. now.index + length now.rest.now ≡ length now.args.passes.now;
+-- ---- One resource
+
+abbrev pub tracked-new_parts {𝓁} : tracked-new_parts-given {𝓁, _}
+tracked-new_parts = record { loop-_layer = λ now. now.parts ≡ new_parts now._layer now.args.mips }
+
+abbrev pub tracked-new_row {𝓁} : tracked-new_row-given {𝓁, _}
+tracked-new_row = record { loop-_mip = λ now. now.row ≡ new_row now._mip }
+
+abbrev pub tracked-impl-Tracked-refusing {𝓁} : tracked-impl-Tracked-refusing-given {𝓁, _}
+tracked-impl-Tracked-refusing = record {
+  loop-row = λ now. (now.layer + length now.row-iterator ≡ length now.self.now.layers)
+    × (no_layer_refuses now.window now.access now.layer now.row-iterator ≡ true
+      → no_layer_refuses now.window now.access 0 now.self.now.layers ≡ true);
 }
 
-abbrev pub planner-is_waited_for {𝓁} : planner-is_waited_for-given {𝓁, _}
-planner-is_waited_for = record {
-  loop-wait = λ now. Waits now.needed.timeline now.needed.value now.wait-iterator
-    → Waits now.needed.timeline now.needed.value now.waits.now;
+abbrev pub tracked-impl-Tracked-await_parts {𝓁} : tracked-impl-Tracked-await_parts-given {𝓁, _}
+tracked-impl-Tracked-await_parts = record {
+  loop-row = λ now. (now.layer + length now.row-iterator ≡ length now.self.now.layers)
+    × (layer_waits now.window now.queue now.layer now.row-iterator now.waits.old
+      ≡ layer_waits now.window now.queue 0 now.self.now.layers now.args.waits.old);
+}
+
+abbrev pub tracked-impl-Tracked-barriers {𝓁} : tracked-impl-Tracked-barriers-given {𝓁, _}
+tracked-impl-Tracked-barriers = record {
+  loop-row = λ now. (now.layer + length now.row-iterator ≡ length now.self.now.layers)
+    × (now.barriers ++ layer_barriers now.resource now.window now.step.now now.layer now.row-iterator
+      ≡ layer_barriers now.resource now.window now.step.now 0 now.self.now.layers);
+}
+
+abbrev pub tracked-impl-Tracked-all_have {𝓁} : tracked-impl-Tracked-all_have-given {𝓁, _}
+tracked-impl-Tracked-all_have = record {
+  loop-row = λ now. (now.layer + length now.row-iterator ≡ length now.self.now.layers)
+    × (LayersHave now.window now.step.now now.source now.layer now.row-iterator
+      → LayersHave now.window now.step.now now.source 0 now.self.now.layers);
+}
+
+abbrev pub tracked-impl-Tracked-after {𝓁} : tracked-impl-Tracked-after-given {𝓁, _}
+tracked-impl-Tracked-after = record {
+  loop-row = λ now. (now.layer + length now.row-iterator ≡ length now.self.now.layers)
+    × (now.layers ++ layers_after now.window now.step.now now.layer now.row-iterator
+      ≡ layers_after now.window now.step.now 0 now.self.now.layers);
+}
+
+abbrev pub tracked-refusing_in {𝓁} : tracked-refusing_in-given {𝓁, _}
+tracked-refusing_in = record {
+  loop-part = λ now. (now.mip + length now.part-iterator ≡ length now.row.now)
+    × (no_part_refuses now.window now.access now.mip now.part-iterator ≡ true
+      → no_part_refuses now.window now.access 0 now.row.now ≡ true);
+}
+
+abbrev pub tracked-await_row {𝓁} : tracked-await_row-given {𝓁, _}
+tracked-await_row = record {
+  loop-part = λ now. (now.mip + length now.part-iterator ≡ length now.row.now)
+    × (row_waits now.window now.queue now.mip now.part-iterator now.waits.old
+      ≡ row_waits now.window now.queue 0 now.row.now now.args.waits.old);
+}
+
+abbrev pub tracked-is_waited_for {𝓁} : tracked-is_waited_for-given {𝓁, _}
+tracked-is_waited_for = record {
+  loop-wait = λ now. is_waited_for now.wait-iterator now.needed ≡ is_waited_for now.waits.now now.needed;
+}
+
+abbrev pub tracked-row_barriers {𝓁} : tracked-row_barriers-given {𝓁, _}
+tracked-row_barriers = record {
+  loop-part = λ now. (now.mip + length now.part-iterator ≡ length now.row.now)
+    × (now.barriers.old ++ row_barriers now.resource now.window now.step.now now.layer now.mip now.part-iterator
+      ≡ now.args.barriers.old ++ row_barriers now.resource now.window now.step.now now.layer 0 now.row.now);
+}
+
+abbrev pub tracked-row_has {𝓁} : tracked-row_has-given {𝓁, _}
+tracked-row_has = record {
+  loop-part = λ now. (now.mip + length now.part-iterator ≡ length now.row.now)
+    × (RowHas now.window now.step.now now.source now.mip now.part-iterator
+      → RowHas now.window now.step.now now.source 0 now.row.now);
+}
+
+abbrev pub tracked-row_after {𝓁} : tracked-row_after-given {𝓁, _}
+tracked-row_after = record {
+  loop-part = λ now. (now.mip + length now.part-iterator ≡ length now.row.now)
+    × (now.after ++ row_after now.is_used now.window now.step.now now.mip now.part-iterator
+      ≡ row_after now.is_used now.window now.step.now 0 now.row.now);
+}
+
+-- ---- The planner
+
+abbrev pub planner-impl-Planner-track {𝓁} : planner-impl-Planner-track-given {𝓁, _}
+planner-impl-Planner-track = record {
+  loop-self = λ now. (now.self.old.resources ++ padding (now.id + 1 - length now.self.old.resources)
+      ≡ now.args.self.old.resources ++ padding (now.id + 1 - length now.args.self.old.resources))
+    × (now.self.old.signalled ≡ now.args.self.old.signalled);
+}
+
+abbrev pub planner-restore {𝓁} : planner-restore-given {𝓁, _}
+planner-restore = record {
+  loop-undo = λ now. restored now.resources.old now.undo ≡ restored now.args.resources.old now.args.undo;
+}
+
+abbrev pub planner-any_overlap {𝓁} : planner-any_overlap-given {𝓁, _}
+planner-any_overlap = record { loop-rest = λ now. any_overlap now.rest.now ≡ any_overlap now.uses.now }
+
+abbrev pub planner-overlaps_any {𝓁} : planner-overlaps_any-given {𝓁, _}
+planner-overlaps_any = record {
+  loop-used = λ now. overlaps_any now.resource now.used-iterator ≡ overlaps_any now.resource now.uses.now;
+}
+
+abbrev pub planner-with_later_readers {𝓁} : planner-with_later_readers-given {𝓁, _}
+planner-with_later_readers = record {
+  loop-pass = λ now. (covers_stages now.all now.stages ≡ true)
+    × (has_stages now.queue now.stages ≡ true → has_stages now.queue now.all ≡ true);
+  loop-next = λ now. (covers_stages now.all now.stages ≡ true)
+    × (has_stages now.queue now.stages ≡ true → has_stages now.queue now.all ≡ true);
+}
+
+abbrev pub planner-plan_pass {𝓁} : planner-plan_pass-given {𝓁, _}
+planner-plan_pass = record {
+  loop-used = λ now. (restored now.resources.old now.undo.old ≡ restored now.args.resources.old now.args.undo.old)
+    × (now.batch.old.queue ≡ now.args.batch.old.queue) × (now.batch.old.signal ≡ now.args.batch.old.signal)
+    × (now.batch.old.passes ≡ now.args.batch.old.passes)
+    × (done : List Use) × (done ++ now.used-iterator ≡ now.pass.now.uses)
+    × Uses now.place now.args.resources.old now.args.batch.old.waits done now.resources.old now.batch.old.waits
+        now.barriers;
+}
+
+abbrev pub planner-plan_passes {𝓁} : planner-plan_passes-given {𝓁, _}
+planner-plan_passes = record {
+  loop-rest = λ now. (now.index + length now.rest.now ≡ length now.passes.now)
+    × (restored now.resources.old now.undo.old ≡ restored now.args.resources.old now.args.undo.old)
+    × (done : List Pass) × (done ++ now.rest.now ≡ now.passes.now) × (length done ≡ now.index)
+    × Planned now.args.resources.old now.args.signalled.old done now.resources.old now.signalled.old now.batches;
+}
+
+-- ---- The frame loop
+
+abbrev pub frames-delete_after {𝓁} : frames-delete_after-given {𝓁, _}
+frames-delete_after = record {
+  loop-object = λ now. now.deletions.old.waiting ++ each_until (values_of now.end) now.object-iterator
+    ≡ now.args.deletions.old.waiting ++ each_until (values_of now.end) now.args.destroyed;
+}
+
+abbrev pub recording-chunks {𝓁} : recording-chunks-given {𝓁, _}
+recording-chunks = record {
+  loop-pass = λ now. (joined now.done ++ now.last) ++ now.pass-iterator ≡ now.args.passes;
 }

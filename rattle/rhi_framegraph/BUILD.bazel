@@ -6,6 +6,8 @@ rattle_library(
     visibility = ["//visibility:public"],
     deps = [
         "//rhi",
+        "//rhi_model",
+        "//rhi_semantics",
         "@rattle//library/std",
     ],
 )

@@ -1,0 +1,107 @@
+//! What a device can do beyond the hardware floor. Ask here, and never by a platform's name.
+
+use std::string::String;
+
+use crate::resource::{TextureDesc, TextureKind};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Capabilities {
+    /// The longest side of a texture, of a cube's face and of a volume.
+    pub max_flat_size: u32,
+    pub max_cube_size: u32,
+    pub max_volume_size: u32,
+    pub max_layers: u32,
+    /// The most samples that both a color and a depth attachment can have.
+    pub max_samples: u32,
+    /// 1 if there is no anisotropic filtering.
+    pub max_anisotropy: u32,
+    pub compressed_textures: bool,
+    /// Whether these queues are the GPU's own, or stand for the graphics queue.
+    pub async_compute: bool,
+    pub async_transfer: bool,
+    /// The sizes of the bindless tables.
+    pub sampled_images: u32,
+    pub storage_images: u32,
+    pub samplers: u32,
+    /// How many buffers there can be at once, and how many pipelines of each kind.
+    pub buffers: u32,
+    pub pipelines: u32,
+    /// Always false in v0, which has no commands for them.
+    pub mesh_shaders: bool,
+    pub ray_tracing: bool,
+    pub work_graphs: bool,
+}
+
+/// A GPU that a device can be opened on.
+#[derive(Drop)]
+pub struct Adapter {
+    pub name: String,
+    pub is_discrete: bool,
+    /// The part of the hardware floor that it lacks, so that it can't be opened.
+    pub lacks: Option<String>,
+}
+
+impl Capabilities {
+    /// Whether the device can make the texture. What a backend is asked for beyond this is undefined.
+    pub fn allows_texture(&self, desc: &TextureDesc) -> bool
+        ensures { result ≡ true → specs.TextureFits self.now desc.now }
+    {
+        let longest = max(max(desc.width, desc.height), desc.depth);
+        if desc.width == 0 || desc.height == 0 || desc.depth == 0 || desc.mips == 0 || desc.layers == 0 {
+            return false;
+        }
+        desc.layers <= self.max_layers
+            && desc.mips <= mips_of(longest)
+            && self.allows_shape(desc, longest)
+            && self.allows_samples(desc)
+            && self.allows_format(desc)
+    }
+
+    fn allows_shape(&self, desc: &TextureDesc, longest: u32) -> bool {
+        match desc.kind {
+            TextureKind::Flat => longest <= self.max_flat_size && desc.depth == 1,
+            TextureKind::Cube => {
+                longest <= self.max_cube_size && desc.depth == 1 && desc.width == desc.height && desc.layers % 6 == 0
+            }
+            TextureKind::Volume => longest <= self.max_volume_size && desc.layers == 1,
+        }
+    }
+
+    fn allows_samples(&self, desc: &TextureDesc) -> bool {
+        match desc.samples {
+            1 => true,
+            2 | 4 | 8 => {
+                desc.samples <= self.max_samples
+                    && desc.kind == TextureKind::Flat
+                    && desc.mips == 1
+                    && !desc.storage
+                    && !desc.format.is_compressed()
+            }
+            _ => false,
+        }
+    }
+
+    fn allows_format(&self, desc: &TextureDesc) -> bool {
+        let block = desc.format.block_size();
+        if desc.format.is_compressed() && !(self.compressed_textures && desc.width % block == 0 && desc.height % block == 0) {
+            return false;
+        }
+        if desc.format.is_depth() && desc.kind == TextureKind::Volume {
+            return false;
+        }
+        !desc.storage || desc.format.is_storable()
+    }
+}
+
+fn max(one: u32, other: u32) -> u32
+    ensures { (one ≤ result) × (other ≤ result) }
+{
+    if one < other { other } else { one }
+}
+
+/// How many mips there are down to a single texel.
+fn mips_of(longest: u32) -> u32
+    ensures { result ≤ 32 }
+{
+    32 - longest.leading_zeros()
+}

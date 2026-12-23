@@ -4,8 +4,10 @@
 
 use std::vec::Vec;
 
+use crate::capabilities::{Adapter, Capabilities};
 use crate::command::{CommandList, Stages};
-use crate::resource::{BufferDesc, Format, SamplerDesc, TextureDesc};
+use crate::pipeline::GraphicsPipelineDesc;
+use crate::resource::{BufferDesc, SamplerDesc, TextureDesc};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DeviceError {
@@ -82,13 +84,31 @@ pub enum SurfaceError {
     Device(DeviceError),
 }
 
-/// Shaders in the form that the backend's build step gives.
+/// How to open a device.
 #[derive(Clone, Copy)]
-pub struct GraphicsPipelineDesc<'a> {
-    pub vertex: &'a [u32],
-    pub fragment: &'a [u32],
-    pub colors: &'a [Format],
-    pub depth: Option<Format>,
+pub struct OpenOptions<'a> {
+    /// Its place in what `Backend::adapters` gives, or `None` for the first that meets the hardware floor, with discrete
+    /// ones before others.
+    pub adapter: Option<usize>,
+    /// Has the API check how it is used, which is slow. It takes the API's validation layer to be installed.
+    pub validation: bool,
+    /// Shows a bright color where a shader reads a texture that was destroyed or never made.
+    pub poison: bool,
+    /// What `Device::pipeline_cache` gave in an earlier run, or empty.
+    pub pipeline_cache: &'a [u8],
+}
+
+impl OpenOptions<'_> {
+    pub const DEFAULT: OpenOptions<'static> =
+        OpenOptions { adapter: None, validation: false, poison: false, pipeline_cache: &[] };
+}
+
+/// A table that shaders index.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BindlessTable {
+    SampledImages,
+    StorageImages,
+    Samplers,
 }
 
 pub trait Device {
@@ -98,17 +118,32 @@ pub trait Device {
     /// The memory of command lists for one queue. One thread uses it at a time.
     type Pool: Drop;
 
+    /// That a timeline is at a value or past it. It stays so, since a timeline never goes back.
+    ghost Passed: { Self → (timeline value : ℕ) → Type 0 };
+    /// That the slot has its descriptor in the table.
+    ghost Described: { Self → types.backend-BindlessTable → (slot : ℕ) → Type 0 };
+
+    fn capabilities(&self) -> Capabilities;
+    /// The pipelines compiled so far, for `OpenOptions` in a later run.
+    fn pipeline_cache(&self) -> Vec<u8>;
+    /// How often the API was used wrongly, if it checks.
+    fn validation_errors(&self) -> u64;
+
     fn create_buffer(&self, slot: u32, desc: &BufferDesc) -> Result<(), DeviceError>;
-    fn create_texture(&self, slot: u32, desc: &TextureDesc) -> Result<(), DeviceError>;
+    /// The capabilities have to allow it.
+    fn create_texture(&self, slot: u32, desc: &TextureDesc) -> Result<(), DeviceError>
+        ensures { result ≡ Ok tt → Described self.now types.SampledImages slot };
     /// Call this only once the GPU is done with the buffer.
     fn destroy_buffer(&self, slot: u32);
     /// Call this only once the GPU is done with the texture.
     fn destroy_texture(&self, slot: u32);
 
-    fn create_sampler(&self, slot: u32, desc: &SamplerDesc) -> Result<(), DeviceError>;
+    fn create_sampler(&self, slot: u32, desc: &SamplerDesc) -> Result<(), DeviceError>
+        ensures { result ≡ Ok tt → Described self.now types.Samplers slot };
     fn destroy_sampler(&self, slot: u32);
-    /// Shows one mip of the texture's first layer in the table of storage images.
-    fn write_storage_image(&self, slot: u32, texture: u32, mip: u32);
+    /// Shows one mip of the texture, with all of its layers, in the table of storage images.
+    fn write_storage_image(&self, slot: u32, texture: u32, mip: u32)
+        ensures { Described self.now types.StorageImages slot };
     fn create_compute_pipeline(&self, slot: u32, code: &[u32]) -> Result<(), DeviceError>;
     fn create_graphics_pipeline(&self, slot: u32, desc: &GraphicsPipelineDesc<'_>) -> Result<(), DeviceError>;
     fn destroy_compute_pipeline(&self, slot: u32);
@@ -138,14 +173,18 @@ pub trait Device {
     fn present(&self, surface: &mut Self::Surface) -> Result<(), SurfaceError>;
 
     /// The timeline's value now, which may already be behind.
-    fn reached(&self, timeline: u32) -> Result<u64, DeviceError>;
+    fn reached(&self, timeline: u32) -> Result<u64, DeviceError>
+        ensures { (value : ℕ) → result ≡ Ok value → Passed self.now timeline value };
     /// Blocks until the timeline is at the value or past it.
-    fn wait(&self, timeline: u32, value: u64) -> Result<(), DeviceError>;
+    fn wait(&self, timeline: u32, value: u64) -> Result<(), DeviceError>
+        ensures { result ≡ Ok tt → Passed self.now timeline value };
 }
 
 /// A graphics API, which the engine is generic over.
 pub trait Backend {
     type Device: Device + Drop;
 
-    fn open() -> Result<Self::Device, DeviceError>;
+    /// The GPUs, including those below the hardware floor.
+    fn adapters() -> Result<Vec<Adapter>, DeviceError>;
+    fn open(options: &OpenOptions<'_>) -> Result<Self::Device, DeviceError>;
 }

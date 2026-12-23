@@ -9,17 +9,37 @@ mod lowering;
 mod shim;
 mod table;
 
-use rhi::backend::{Backend, DeviceError};
+use std::env;
+use std::vec::Vec;
+
+use rhi::backend::{Backend, DeviceError, OpenOptions};
+use rhi::capabilities::Adapter;
 
 pub use device::{opening_message, VulkanDevice, VulkanSurface};
 pub use list::{VulkanList, VulkanPool};
 
+#[derive(Drop)]
 pub struct Vulkan;
+
+/// For tests and samples: `RHI_VALIDATION` turns validation on, and `RHI_ADAPTER` is the place of the GPU to use among
+/// `Vulkan::adapters`.
+#[unconfined]
+pub fn options_from_env() -> OpenOptions<'static> {
+    let adapter = match env::var("RHI_ADAPTER") {
+        Ok(place) => place.parse::<usize>().ok(),
+        Err(_) => None,
+    };
+    OpenOptions { adapter, validation: env::var("RHI_VALIDATION").is_ok(), ..OpenOptions::DEFAULT }
+}
 
 impl Backend for Vulkan {
     type Device = VulkanDevice;
 
-    fn open() -> Result<VulkanDevice, DeviceError> {
-        VulkanDevice::open(false, &[])
+    fn adapters() -> Result<Vec<Adapter>, DeviceError> {
+        device::adapters()
+    }
+
+    fn open(options: &OpenOptions<'_>) -> Result<VulkanDevice, DeviceError> {
+        VulkanDevice::open(options)
     }
 }
