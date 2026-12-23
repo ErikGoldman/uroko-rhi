@@ -49,9 +49,12 @@ jobs:
             echo "build --sandbox_add_mount_pair=$toolchain"
           } > rattle/user.bazelrc
 
-      # Mesa's driver for the CPU, since the runner has no GPU.
-      - name: Install a Vulkan driver
-        run: sudo apt-get update && sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
+      # Mesa's driver for the CPU, since the runner has no GPU, and the X11 headers that GLFW and the shims compile against.
+      - name: Install a Vulkan driver and X11's headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan1 mesa-vulkan-drivers \
+            libx11-dev libxcursor-dev libxext-dev libxi-dev libxinerama-dev libxrandr-dev
 
       # Proving Rattle's standard library is most of a first build, and its results only change with the compiler.
       - name: Restore Bazel's disk cache

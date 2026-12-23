@@ -70,7 +70,8 @@ shows a window.
 
 ## Building
 
-You need x86-64 Linux with AVX2, Bazelisk installed as `bazel`, and a checkout of Rattle at commit
+You need x86-64 Linux with AVX2, the X11 development headers (`xorg-dev` on Debian and Ubuntu), Bazelisk installed as
+`bazel`, and a checkout of Rattle at commit
 `3237c1496bb7566637d2bacf51c67d8c984d4e56` with its compiler at `rattle/build/rattle`. Bootstrapping that compiler takes
 hours. [The CI workflow](.github/workflows/ci.yml) shows how to fetch a community build and check its hash instead.
 
