@@ -75,7 +75,9 @@ pub enum Format {
 }
 
 impl Format {
-    pub fn is_depth(self) -> bool {
+    pub fn is_depth(self) -> bool
+        ensures { result ≡ specs.is_depth self }
+    {
         self == Format::Depth32Float
     }
 

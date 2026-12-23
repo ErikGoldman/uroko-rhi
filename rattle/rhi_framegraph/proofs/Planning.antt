@@ -14,8 +14,10 @@ from Rattle.rhi_framegraph.crate.needs use
     tracked-new_row-loop-_mip-preserved-goal
 from Rattle.rhi_framegraph.crate.proofs.Listing use
     moved_over, new_parts_pushed, new_row_pushed, planned_grows, popped, restored_pushed, undone
+from Rattle.rhi_framegraph.specs.Lemmas.Frames use same_end
 from Rattle.rhi_framegraph.specs.Lemmas.Meanings use same_queue_is
-from Rattle.rhi_framegraph.specs use Joins, Opens, Planned, UseOf, UseStep, Uses, Widens, place_of, new_part, new_parts, new_row, put_back, restored
+from Rattle.rhi_framegraph.specs.Lemmas.Passes use same_queue_refl
+from Rattle.rhi_framegraph.specs use Joins, Opens, Planned, TurnsFrom, UseOf, UseStep, Uses, Widens, place_of, new_part, new_parts, new_row, put_back, restored
 use Rattle.rhi_semantics.specs as specs
 from Rattle.rhi_framegraph.types use planner-Batch as Batch, planner-Signalled as Signalled
 from native.List use get_elem?, length-append, set, set-set, set_of_length-le
@@ -67,7 +69,17 @@ planner-batch_on-returns known =
           ∙ sym (popped known.args.batches.old (sym known.pop.ensures.last ∙ way.in-Some.is))
       | inr way ↦ grind (way.end-batches, known.pop.ensures.rest, known.pop.ensures.some way.in-None.is)
     ] in
-    inr (kept,
+    let turns : TurnsFrom known.args.batches.old known.args.queue = elim known.after-match-pop.branch [
+      | inl way ↦ λ init last is same.
+          let was = popped known.args.batches.old (sym known.pop.ensures.last ∙ way.in-Some.is) in
+          let last_is = (same_end init _ (sym is ∙ was)).1 in
+          absurd (grind only (way.if-same_queue.is, way.same_queue.ensures.value,
+            same_queue_refl known.args.queue, last_is, same))
+      | inr way ↦ λ init last is _.
+          let none_there = known.pop.ensures.some way.in-None.is in
+          absurd (omega only (none_there, ap length is, length-append init [ last ]))
+    ] in
+    inr (kept, turns,
       record {
         queue_is = refl;
         waits_are = known.new-3.ensures.value;
@@ -182,13 +194,14 @@ planner-plan_passes-loop-rest-preserved known =
                (Planned.joins known.in-Some.field-0.0.now
                  (subst (Planned known.args.resources.old known.args.signalled.old done known.loop-rest.resources
                    known.loop-rest.signalled) was planned) joined)
-         | inr (was, fresh, below, signalled_) ↦
+         | inr (was, turns, fresh, below, signalled_) ↦
              subst (λ s. Planned known.args.resources.old known.args.signalled.old (done ++ [ known.in-Some.field-0.0.now ])
                  known.borrow-plan_pass-in-Some.new s (known.borrow-batch_on.new ++ [ known.borrow-plan_pass.new ]))
                (sym signalled_)
                (Planned.starts known.in-Some.field-0.0.now
                  (subst (Planned known.args.resources.old known.args.signalled.old done known.loop-rest.resources
-                   known.loop-rest.signalled) (sym was) planned) fresh below joined)
+                   known.loop-rest.signalled) (sym was) planned)
+                 (subst (λ b. TurnsFrom b known.in-Some.field-0.0.now.queue) (sym was) turns) fresh below joined)
        ]))
 
 pub planner-impl-Planner-plan-invariant_of-self {𝓁} : planner-impl-Planner-plan-invariant_of-self-goal {𝓁}

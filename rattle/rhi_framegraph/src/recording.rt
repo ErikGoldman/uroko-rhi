@@ -6,6 +6,7 @@ use std::vec::{IntoIter, Vec};
 
 use rhi::backend::{Device, DeviceError, QueueKind, Submission};
 use rhi::command::{Access, CommandList, Use};
+use rhi::evidence::SubmissionLog;
 
 use crate::part::same_queue;
 use crate::pass_list::PassList;
@@ -40,6 +41,7 @@ struct Frame {
     uploads: Vec<Upload>,
     /// One for each group.
     chunks: Vec<Chunk>,
+    ghost callers: { specs.AreCallers (length uploads) (specs.joined (specs.planned_of chunks)) },
 }
 
 /// A chunk of the frame's passes that is still to be recorded.
@@ -85,14 +87,13 @@ fn record_pass<List: CommandList + Drop, R: Recorder<List>>(
     recorder: &mut R,
 ) -> List
     ensures added { (uses : _) × specs.PassAdded List-CommandList.Adds list pass.now.planned uses result }
-    ensures callers { uploads ≤ pass.now.planned.pass }
+    requires { uploads ≤ pass.now.planned.pass }
 {
-    let Some(place) = pass.planned.pass.checked_sub(uploads) else { panic!("an upload is in a group") };
     let mut list = list;
     list.barrier(&pass.planned.barriers);
     let mut own = PassList::new(list);
     own.declare(&pass.shader_uses);
-    recorder.record(place, &mut own);
+    recorder.record(pass.planned.pass - uploads, &mut own);
     own.into_list()
 }
 
@@ -194,6 +195,7 @@ pub(crate) fn split<D: Device + Drop>(
     uploads: Vec<Upload>,
     most: usize,
 ) -> Result<(Vec<Group<D>>, Outline<D>), DeviceError>
+    requires { specs.UploadsLead (length uploads) plan.batches }
     ensures {
         (split : _) → result ≡ Ok split → (split.1.plan.1 ≡ plan) × (split.1.frame.uploads ≡ uploads)
     }
@@ -206,9 +208,8 @@ pub(crate) fn split<D: Device + Drop>(
         let queue = batch.queue;
         let mut planned = std::mem::replace(&mut batch.passes, Vec::new());
         let mut recorded = None;
-        // The planner keeps passes that follow each other on one queue together, so the first submission has them all.
         if orders.is_empty() && !uploads.is_empty() {
-            let own = planned.split_off(uploads.len().min(planned.len()));
+            let own = planned.split_off(uploads.len());
             recorded = Some(record_uploads(device, pools, queue, &uploads, &planned)?);
             planned = own;
         }
@@ -233,6 +234,7 @@ fn record_uploads<D: Device + Drop>(
     uploads: &Vec<Upload>,
     planned: &Vec<PlannedPass>,
 ) -> Result<D::List, DeviceError>
+    requires { specs.AreUploads (length uploads.now) planned.now }
     ensures {
         (list : _) → result ≡ Ok list
           → specs.Held D-List-CommandList.Fresh D-List-CommandList.Adds uploads.now queue planned.now list
@@ -243,9 +245,8 @@ fn record_uploads<D: Device + Drop>(
     pools.give_back(pool);
     let mut list = list?;
     for pass in planned {
-        let Some(upload) = uploads.get(pass.pass) else { panic!("a pass of the caller is among the uploads") };
         list.barrier(&pass.barriers);
-        upload.record(&mut list);
+        uploads[pass.pass].record(&mut list);
     }
     Ok(list)
 }
@@ -296,12 +297,19 @@ fn new_group<D: Device + Drop>(
 /// Submits the frame. The groups may be in any order, but have to be all of the frame's.
 pub(crate) fn submit<D: Device + Drop>(
     device: &D,
+    log: &mut SubmissionLog<D::List>,
     pools: &mut Pools<D>,
     outline: Outline<D>,
     recorded: Vec<Recorded<D>>,
-) -> Result<(), DeviceError> {
+) -> Result<(), DeviceError>
+    ensures {
+        result ≡ Ok tt
+          → specs.Takes (specs.Held D-List-CommandList.Fresh D-List-CommandList.Adds outline.frame.uploads) log.old
+            outline.plan.1.batches log.new
+    }
+{
     for (queue, submission) in submissions(pools, outline, recorded) {
-        device.submit(queue, submission)?;
+        device.submit(log, queue, submission)?;
     }
     Ok(())
 }

@@ -1,0 +1,7 @@
+-- Where a table of objects has each slot's place.
+
+from RattleGenerated.Prelude use List, Some, ℕ, ◌≡◌
+from native.List use get_elem?
+
+abbrev pub AreInOrder : {A : Type 0} → (slot_of : A → ℕ) → List A → Type 0
+AreInOrder slot_of places = (index : ℕ) (place : _) → get_elem? places index ≡ Some place → slot_of place ≡ index

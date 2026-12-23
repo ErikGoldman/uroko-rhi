@@ -10,9 +10,10 @@ use std::sync::Mutex;
 use std::vec::Vec;
 
 use rhi::backend::{
-    Backend, Device, DeviceError, NativeWindow, OpenOptions, QueueKind, Submission, SurfaceError,
+    Backend, BindlessTable, Device, DeviceError, NativeWindow, OpenOptions, QueueKind, Submission, SurfaceError,
 };
 use rhi::capabilities::{Adapter, Capabilities};
+use rhi::evidence::{Described, Reached, SubmissionLog};
 use rhi::pipeline::GraphicsPipelineDesc;
 use rhi::resource::{BufferDesc, Format, SamplerDesc, TextureDesc};
 ghost { from Rattle.rhi_semantics.specs use queue };
@@ -160,9 +161,6 @@ impl Device for NullDevice {
     type Surface = NullSurface;
     type Pool = NullPool;
 
-    // Its work is over as soon as it is submitted.
-    ghost Passed = { λ _ _ _. ⊤ };
-    ghost Described = { λ _ _ _. ⊤ };
     ghost Serves = { λ on pool. pool.queue ≡ queue on };
 
     fn capabilities(&self) -> Capabilities {
@@ -182,9 +180,9 @@ impl Device for NullDevice {
         Ok(())
     }
 
-    fn create_texture(&self, slot: u32, desc: &TextureDesc) -> Result<(), DeviceError> {
+    fn create_texture(&self, slot: u32, desc: &TextureDesc) -> Result<Described, DeviceError> {
         self.state.lock().checker.create(rhi_semantics::texture_id(slot), desc.mips, desc.layers);
-        Ok(())
+        Ok(Described::written(BindlessTable::SampledImages, slot))
     }
 
     fn destroy_buffer(&self, slot: u32) {
@@ -195,13 +193,15 @@ impl Device for NullDevice {
         self.state.lock().checker.destroy(rhi_semantics::texture_id(slot));
     }
 
-    fn create_sampler(&self, _slot: u32, _desc: &SamplerDesc) -> Result<(), DeviceError> {
-        Ok(())
+    fn create_sampler(&self, slot: u32, _desc: &SamplerDesc) -> Result<Described, DeviceError> {
+        Ok(Described::written(BindlessTable::Samplers, slot))
     }
 
     fn destroy_sampler(&self, _slot: u32) {}
 
-    fn write_storage_image(&self, _slot: u32, _texture: u32, _mip: u32) {}
+    fn write_storage_image(&self, slot: u32, _texture: u32, _mip: u32) -> Described {
+        Described::written(BindlessTable::StorageImages, slot)
+    }
 
     fn create_compute_pipeline(&self, _slot: u32, _code: &[u32]) -> Result<(), DeviceError> {
         Ok(())
@@ -247,7 +247,13 @@ impl Device for NullDevice {
         Ok(NullList::new(pool.queue))
     }
 
-    fn submit(&self, queue: QueueKind, submission: Submission<NullList>) -> Result<(), DeviceError> {
+    fn submit(
+        &self,
+        log: &mut SubmissionLog<NullList>,
+        queue: QueueKind,
+        submission: Submission<NullList>,
+    ) -> Result<(), DeviceError> {
+        log.note(queue, &submission)?;
         let queue = rhi_semantics::queue(queue);
         let mut state = self.state.lock();
         state.run(&Command::Submit { queue });
@@ -296,12 +302,18 @@ impl Device for NullDevice {
         self.surface_result()
     }
 
-    fn reached(&self, timeline: u32) -> Result<u64, DeviceError> {
-        Ok(self.state.lock().value(timeline))
+    fn reached(&self, timeline: u32) -> Result<Reached, DeviceError> {
+        Ok(Reached::reported(timeline, self.state.lock().value(timeline)))
     }
 
-    fn wait(&self, timeline: u32, value: u64) -> Result<(), DeviceError> {
-        self.state.lock().run(&Command::HostWait { timeline, value });
-        Ok(())
+    fn wait(&self, timeline: u32, value: u64) -> Result<Reached, DeviceError> {
+        let mut state = self.state.lock();
+        state.run(&Command::HostWait { timeline, value });
+        // Submissions finish at once, so on a GPU this would never end.
+        let reached = state.value(timeline);
+        if reached < value {
+            return Err(DeviceError::Refused);
+        }
+        Ok(Reached::reported(timeline, reached))
     }
 }

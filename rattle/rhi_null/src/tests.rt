@@ -2,6 +2,7 @@ use std::vec::Vec;
 
 use rhi::backend::{Backend, Device, QueueKind, Signal, Submission, Wait, WaitScope, OpenOptions};
 use rhi::command::{Access, Barrier, CommandList, Stages, Use};
+use rhi::evidence::{Reached, SubmissionLog};
 use rhi::resource::{Buffer, BufferDesc, BufferRange, Handle, ResourceRange};
 use rhi::slots::Key;
 use rhi_model::Problem;
@@ -47,7 +48,7 @@ fn copy_then_read(barriers: &[Barrier]) -> NullDevice {
     list.dispatch([1, 1, 1]);
     let mut lists = Vec::new();
     lists.push(list);
-    let _ = device.submit(QueueKind::Graphics, submission(lists, Vec::new(), Vec::new()));
+    let _ = device.submit(&mut SubmissionLog::new(), QueueKind::Graphics, submission(lists, Vec::new(), Vec::new()));
     device
 }
 
@@ -78,13 +79,13 @@ fn copy_across_queues(waits: Vec<Wait>) -> NullDevice {
     uploads.push(upload);
     let mut signals = Vec::new();
     signals.push(Signal { timeline: TIMELINE, value: 1 });
-    let _ = device.submit(QueueKind::Transfer, submission(uploads, Vec::new(), signals));
+    let _ = device.submit(&mut SubmissionLog::new(), QueueKind::Transfer, submission(uploads, Vec::new(), signals));
 
     let mut frame = list_on(&device, QueueKind::Graphics);
     frame.copy_buffer(bytes(1), bytes(2));
     let mut frames = Vec::new();
     frames.push(frame);
-    let _ = device.submit(QueueKind::Graphics, submission(frames, waits, Vec::new()));
+    let _ = device.submit(&mut SubmissionLog::new(), QueueKind::Graphics, submission(frames, waits, Vec::new()));
     device
 }
 
@@ -93,6 +94,13 @@ fn another_queue_has_to_wait() {
     let wait = Wait { timeline: TIMELINE, value: 1, scope: WaitScope::Copies };
     let device = copy_across_queues([wait].to_vec());
     assert!(device.violations().is_empty());
-    assert!(device.reached(TIMELINE) == Ok(1));
+    assert!(device.reached(TIMELINE) == Ok(Reached::reported(TIMELINE, 1)));
     assert!(copy_across_queues(Vec::new()).violations().len() == 1);
+}
+
+#[test]
+fn a_wait_for_what_no_submission_signals_fails() {
+    let device = copy_across_queues(Vec::new());
+    assert!(device.wait(TIMELINE, 1) == Ok(Reached::reported(TIMELINE, 1)));
+    assert!(device.wait(TIMELINE, 2).is_err());
 }

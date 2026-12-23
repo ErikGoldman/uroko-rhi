@@ -35,7 +35,7 @@ pub struct UploadTicket {
 
 impl UploadTicket {
     pub fn is_done<D: Device + Drop>(&self, gpu: &Gpu<D>) -> Result<bool, DeviceError> {
-        Ok(gpu.device.reached(timeline_of(QueueKind::Transfer))? >= self.value)
+        Ok(gpu.device.reached(timeline_of(QueueKind::Transfer))?.value() >= self.value)
     }
 
     /// The texture once it is uploaded, and the placeholder until then. Ask as you write each frame's materials.
@@ -111,7 +111,8 @@ impl Upload {
     }
 
     pub(crate) fn record<L: CommandList>(&self, list: &mut L)
-        ensures { L-CommandList.Adds list.old (specs.steps_of_upload self.now) list.new }
+        ensures touches { L-CommandList.Adds list.old (specs.steps_of_upload self.now) list.new }
+        ensures does { L-CommandList.Does list.old (specs.copy_of self.now) list.new }
     {
         match self.to {
             Destination::Buffer(range) => list.copy_buffer(self.from, range),

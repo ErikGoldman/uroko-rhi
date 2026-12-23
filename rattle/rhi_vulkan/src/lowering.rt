@@ -138,7 +138,9 @@ pub fn format(of: Format) -> u32 {
 const COLOR_ASPECT: u32 = 1;
 const DEPTH_ASPECT: u32 = 2;
 
-pub fn aspect(of: Format) -> u32 {
+pub fn aspect(of: Format) -> u32
+    ensures { result ≡ specs.aspect of }
+{
     if of.is_depth() { DEPTH_ASPECT } else { COLOR_ASPECT }
 }
 

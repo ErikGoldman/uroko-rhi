@@ -6,12 +6,13 @@ from RattleGenerated.Prelude use
 from Rattle.rhi.types use
     AsyncCompute, Graphics, Transfer, backend-QueueKind as QueueKind, backend-Signal as Signal, backend-Wait as Wait,
     command-Barrier as Barrier, command-Stages as Stages, command-Use as Use, resource-ResourceRange as ResourceRange,
-    deletion-Deletion as Deletion, slots-Key as Key
+    deletion-Deletion as Deletion, evidence-Reached as Reached, slots-Key as Key
+from Rattle.rhi.specs use timeline_of_report, value_of_report
 use Rattle.rhi.types as rhi
 from Rattle.rhi_framegraph.specs.Parts use Widens, is_hosts, is_supported, same_queue, timeline_of, value_on
 from Rattle.rhi_framegraph.specs.Resources use Barriers, IsWindow, layer_waits, new_parts, no_layer_refuses, tracked_after, within
 from Rattle.rhi_framegraph.types use
-    Read, gpu-Object as Object, tracked-HostAccess as HostAccess, part-Part as Part, part-Place as Place, part-Step as Step, planner-Batch as Batch, planner-Pass as Pass, planner-Plan as Plan,
+    Read, frames-Passed as Passed, gpu-Object as Object, tracked-HostAccess as HostAccess, part-Part as Part, part-Place as Place, part-Step as Step, planner-Batch as Batch, planner-Pass as Pass, planner-Plan as Plan,
     planner-PlannedPass as PlannedPass, planner-Planner as Planner, planner-Signalled as Signalled,
     planner-Undo as Undo, tracked-Role as Role, tracked-Tracked as Tracked, tracked-Window as Window
 from Rattle.rhi_semantics.specs use range
@@ -27,8 +28,20 @@ abbrev pub IsBehind : (one other : Signalled) → Type 0
 IsBehind one other = (one.graphics ≤ other.graphics) × (one.async_compute ≤ other.async_compute)
     × (one.transfer ≤ other.transfer)
 
-abbrev pub AllPassed : ((timeline value : ℕ) → Type 0) → Signalled → Type 0
-AllPassed Passed signalled = (on : QueueKind) → Passed (timeline_of on) (value_on signalled on)
+abbrev pub AreTimelines : (graphics async_compute transfer : Reached) → Type 0
+AreTimelines graphics async_compute transfer = (timeline_of_report graphics ≡ timeline_of Graphics)
+    × (timeline_of_report async_compute ≡ timeline_of AsyncCompute)
+    × (timeline_of_report transfer ≡ timeline_of Transfer)
+
+abbrev pub values_passed : Passed → Signalled
+values_passed passed = record {
+  graphics = value_of_report passed.graphics;
+  async_compute = value_of_report passed.async_compute;
+  transfer = value_of_report passed.transfer;
+}
+
+abbrev pub AllPassed : Passed → Signalled → Type 0
+AllPassed passed signalled = IsBehind signalled (values_passed passed)
 
 -- By `timeline_of`.
 abbrev pub values_of : Signalled → List ℕ
@@ -143,11 +156,15 @@ pub record IsNew (queue : QueueKind) (signalled : Signalled) (batch : Batch) : T
   pub timeline_is : batch.signal.timeline ≡ timeline_of queue
   pub value_is : batch.signal.value ≡ value_on signalled queue + 1
 
--- A pass goes on with the last submission or starts one.
+-- The last submission, if there is one, is on another queue.
+abbrev pub TurnsFrom : List Batch → QueueKind → Type 0
+TurnsFrom batches queue = (init : List Batch) (last : Batch) → batches ≡ init ++ [ last ] → last.queue ≢ queue
+
+-- A pass goes on with the last submission or, if that is on another queue, starts one.
 abbrev pub Opens : QueueKind → (batches : List Batch) → Signalled → Batch → (batches' : List Batch) → Signalled → Type 0
 Opens queue batches signalled batch batches' signalled' =
     ((batches ≡ batches' ++ [ batch ]) × (batch.queue ≡ queue) × (signalled' ≡ signalled))
-      ⊎ ((batches' ≡ batches) × IsNew queue signalled batch × (batch.signal.value < 2 ^ 64)
+      ⊎ ((batches' ≡ batches) × TurnsFrom batches queue × IsNew queue signalled batch × (batch.signal.value < 2 ^ 64)
           × (signalled' ≡ with_value signalled queue batch.signal.value))
 
 pub data Planned (resources : Table) (signalled : Signalled)
@@ -160,7 +177,7 @@ pub data Planned (resources : Table) (signalled : Signalled)
       → Planned resources signalled (done ++ [ pass ]) after signalled_now (batches ++ [ batch' ])
   starts : {done : List Pass} {now after : Table} {signalled_now : Signalled} {batches : List Batch}
       {batch batch' : Batch} (pass : Pass)
-      → Planned resources signalled done now signalled_now batches
+      → Planned resources signalled done now signalled_now batches → TurnsFrom batches pass.queue
       → IsNew pass.queue signalled_now batch → batch.signal.value < 2 ^ 64
       → Joins pass (length done) now batch after batch'
       → Planned resources signalled (done ++ [ pass ]) after (with_value signalled_now pass.queue batch.signal.value)

@@ -6,6 +6,10 @@ use std::ops::Range;
 use rhi::command::{CommandList, IndexFormat, RenderingDesc, Scissor, TextureRegion, Use, Viewport};
 use rhi::resource::{BufferRange, ComputePipeline, GraphicsPipeline, Handle};
 
+ghost { from Rattle.rhi.specs use CopyBuffer, CopyBufferToTexture, CopyTextureToBuffer, Dispatch, DispatchIndirect };
+ghost { from Rattle.rhi.specs use Draw, DrawIndexed, DrawIndexedIndirectCount };
+ghost { from Rattle.rhi.specs use SetComputePipeline, SetGraphicsPipeline, SetIndexBuffer, SetScissor };
+
 /// The command list of one pass. It is a `CommandList` without barriers, since those are the planner's.
 #[derive(Drop)]
 #[keyed_by(CommandList)]
@@ -59,25 +63,29 @@ impl<List: CommandList> PassList<List> {
     }
 
     pub fn set_scissor(&mut self, scissor: &Scissor)
-        ensures { self.new.start ≡ self.old.start }
+        ensures kept { self.new.start ≡ self.old.start }
+        ensures does { List-CommandList.Does self.old.list (SetScissor scissor.now) self.new.list }
     {
         self.list.set_scissor(scissor);
     }
 
     pub fn set_graphics_pipeline(&mut self, pipeline: Handle<GraphicsPipeline>)
-        ensures { self.new.start ≡ self.old.start }
+        ensures kept { self.new.start ≡ self.old.start }
+        ensures does { List-CommandList.Does self.old.list (SetGraphicsPipeline pipeline.key) self.new.list }
     {
         self.list.set_graphics_pipeline(pipeline);
     }
 
     pub fn set_compute_pipeline(&mut self, pipeline: Handle<ComputePipeline>)
-        ensures { self.new.start ≡ self.old.start }
+        ensures kept { self.new.start ≡ self.old.start }
+        ensures does { List-CommandList.Does self.old.list (SetComputePipeline pipeline.key) self.new.list }
     {
         self.list.set_compute_pipeline(pipeline);
     }
 
     pub fn set_index_buffer(&mut self, indices: BufferRange, format: IndexFormat)
-        ensures { self.new.start ≡ self.old.start }
+        ensures kept { self.new.start ≡ self.old.start }
+        ensures does { List-CommandList.Does self.old.list (SetIndexBuffer indices format) self.new.list }
     {
         self.list.set_index_buffer(indices, format);
     }
@@ -91,51 +99,59 @@ impl<List: CommandList> PassList<List> {
     }
 
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>)
-        ensures { self.new.start ≡ self.old.start }
+        ensures kept { self.new.start ≡ self.old.start }
+        ensures does { List-CommandList.Does self.old.list (Draw vertices instances) self.new.list }
     {
         self.list.draw(vertices, instances);
     }
 
     /// `base` is added to each index.
     pub fn draw_indexed(&mut self, indices: Range<u32>, base: i32, instances: Range<u32>)
-        ensures { self.new.start ≡ self.old.start }
+        ensures kept { self.new.start ≡ self.old.start }
+        ensures does { List-CommandList.Does self.old.list (DrawIndexed indices base instances) self.new.list }
     {
         self.list.draw_indexed(indices, base, instances);
     }
 
     pub fn draw_indexed_indirect_count(&mut self, args: BufferRange, count: BufferRange, max: u32)
-        ensures { self.new.start ≡ self.old.start }
+        ensures kept { self.new.start ≡ self.old.start }
+        ensures does { List-CommandList.Does self.old.list (DrawIndexedIndirectCount args count max) self.new.list }
     {
         self.list.draw_indexed_indirect_count(args, count, max);
     }
 
     pub fn dispatch(&mut self, groups: [u32; 3])
-        ensures { self.new.start ≡ self.old.start }
+        ensures kept { self.new.start ≡ self.old.start }
+        ensures does { List-CommandList.Does self.old.list (Dispatch groups) self.new.list }
     {
         self.list.dispatch(groups);
     }
 
     pub fn dispatch_indirect(&mut self, args: BufferRange)
-        ensures { self.new.start ≡ self.old.start }
+        ensures kept { self.new.start ≡ self.old.start }
+        ensures does { List-CommandList.Does self.old.list (DispatchIndirect args) self.new.list }
     {
         self.list.dispatch_indirect(args);
     }
 
     pub fn copy_buffer(&mut self, source: BufferRange, destination: BufferRange)
-        ensures { self.new.start ≡ self.old.start }
+        ensures kept { self.new.start ≡ self.old.start }
+        ensures does { List-CommandList.Does self.old.list (CopyBuffer source destination) self.new.list }
     {
         self.list.copy_buffer(source, destination);
     }
 
     /// The buffer has `Format::copy_bytes` bytes for the region.
     pub fn copy_buffer_to_texture(&mut self, source: BufferRange, destination: &TextureRegion)
-        ensures { self.new.start ≡ self.old.start }
+        ensures kept { self.new.start ≡ self.old.start }
+        ensures does { List-CommandList.Does self.old.list (CopyBufferToTexture source destination.now) self.new.list }
     {
         self.list.copy_buffer_to_texture(source, destination);
     }
 
     pub fn copy_texture_to_buffer(&mut self, source: &TextureRegion, destination: BufferRange)
-        ensures { self.new.start ≡ self.old.start }
+        ensures kept { self.new.start ≡ self.old.start }
+        ensures does { List-CommandList.Does self.old.list (CopyTextureToBuffer source.now destination) self.new.list }
     {
         self.list.copy_texture_to_buffer(source, destination);
     }

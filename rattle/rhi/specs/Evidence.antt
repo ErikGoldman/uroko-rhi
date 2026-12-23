@@ -1,0 +1,26 @@
+-- What a device's evidence says.
+
+from RattleGenerated.Prelude use ℕ, ◌+◌, ◌≡◌, ◌≤◌
+from Rattle.rhi.types use
+    backend-BindlessTable as BindlessTable, backend-QueueKind as QueueKind, backend-Submission as Submission,
+    evidence-Described as Described, evidence-Reached as Reached, evidence-SubmissionLog as SubmissionLog
+
+abbrev pub timeline_of_report : Reached → ℕ
+timeline_of_report it = it.timeline
+
+abbrev pub value_of_report : Reached → ℕ
+value_of_report it = it.value
+
+abbrev pub Describes : Described → BindlessTable → (slot : ℕ) → Type 0
+Describes it table slot = (it.table ≡ table) × (it.slot ≡ slot)
+
+-- The timeline has passed the value.
+abbrev pub Passes : Reached → (timeline value : ℕ) → Type 0
+Passes it timeline value = (it.timeline ≡ timeline) × (value ≤ it.value)
+
+-- The device took this submission and no other. The count is what tells a step from two.
+pub record Submitted {L : Type 0} (before : SubmissionLog L) (queue : QueueKind) (submission : Submission L)
+    (after : SubmissionLog L) : Type 0 where
+  pub one_more : after.count ≡ before.count + 1
+  pub queue_is : after.queue.1 ≡ queue
+  pub last_is : after.last.1 ≡ submission

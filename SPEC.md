@@ -415,11 +415,15 @@ v0 has to prove the 9 properties in the first table, and does. Together they rul
 
 | ID | Statement |
 | --- | --- |
-| H1, H2, H3 | The contracts of `SlotTable` in `rhi/src/slots.rt`, and `rhi/proofs/Stale.antt`. `settle_described` in `rhi_framegraph/src/gpu.rt` requires that a slot's descriptor is written before its handle is out |
-| D1 | `freed_only_when_passed` in `rhi/lemmas/Deleting.antt`, and the contracts of `delete_after` and `reached_by` in `rhi_framegraph/src/frames.rt` |
+| H1, H2, H3 | The contracts of `SlotTable` in `rhi/src/slots.rt`, and `rhi/proofs/Stale.antt`. `settle_described` in `rhi_framegraph/src/gpu.rt` requires the backend's evidence (`Described` in `rhi/src/evidence.rt`) that a slot's descriptor is written before its handle is out |
+| D1 | `freed_only_when_passed` in `rhi/lemmas/Deleting.antt`, and `delete_after` and `Passed` in `rhi_framegraph/src/frames.rt` |
 | B1, B2 | `never_a_hazard` and `always_accepted` in `rhi_framegraph/lemmas/Safety.antt`, for all that `specs/Lives.antt` says can happen to a part of a resource: any plans of any passes, the CPU's waits and the CPU's accesses. The planner's code meets `specs/Planning.antt` by its contract |
 | B1, B2 for what is recorded | `submitted_is_safe` in `rhi_framegraph/lemmas/Recording.antt`: lists that hold what the plan says, submitted as it says, are a stream that B1 and B2 are about. The contracts of `begin` and `submissions` give its premises, whoever records the groups. It asks `Performs` only of the caller's passes, since the uploads' copies are proved to do what they declare (`lemmas/Uploads.antt`). Each list was begun for its submission's queue. A pass's own commands can't add a barrier, since `PassList` has none |
-| F1 | `reuse` in `rhi_framegraph/src/frames.rt` requires that the frame's timelines have passed |
+| F1 | `reuse` in `rhi_framegraph/src/frames.rt` requires evidence that the frame's timelines have passed, which only the backend's `wait` and `reached` give (`Reached` in `rhi/src/evidence.rt`) |
+| Submitting | `Takes` in `rhi_framegraph/specs/Recording.antt`, the contract of `Frames::submit`: the device took the plan's submissions, all of them, in order, with nothing between |
+| Uploads come first | `uploads_lead` in `rhi_framegraph/lemmas/Leading.antt`: the first submission of a plan starts with all of the frame's uploads, and nothing else has any. `split` requires it |
+| What a call asks for | `Does` in `rhi_vulkan/specs/Commands.antt`: a draw's ranges, a dispatch's group counts, the offsets and sizes of a copy, the pipeline, the index buffer and the scissor are recorded as the caller gave them. `PassList` and an upload's `record` have the same contracts |
+| A slot's object is its own | `Table` in `rhi_vulkan/src/table.rt`: whatever threads put in or take out, `get` and `take` give only an object that was made for that slot. The lock's invariant says so. A surface texture's semaphores have its slot by an invariant of `Texture` |
 | F2 | `rhi/specs/Ring.antt` |
 | Q1 | `never_deadlocks` in `rhi_framegraph/lemmas/Timing.antt`, for all that `specs/Runs.antt` says can happen |
 | L1, L2 | `rhi_vulkan/proofs/Lowering.antt` |
@@ -429,11 +433,11 @@ v0 has to prove the 9 properties in the first table, and does. Together they rul
 
 - A pass touches what it says it does, and writes once what it says it writes (`Performs` in `specs/Streams.antt`). Nothing can check that of a bindless shader but validation.
 - Proofs see the Vulkan commands only in a ghost record that `rhi_vulkan/src/commands.rt` keeps beside its calls of the shim. That each of its functions makes the call that it records, and that `vk_shim.c` passes it on to Vulkan, is read and tested, not proved.
-- That a slot's handle is the one that was made for it is read too, in `Shared` in `rhi_vulkan/src/device.rt`. So is an image barrier's aspect.
-- The commands that draw, dispatch, render or set a state are recorded only as no barrier and no copy, as `CommandList`'s contracts say no more of them. Nor do those contracts mention the offsets and size of a copy between buffers.
-- `submit` hands the proved submissions to the device in a loop that is read, not proved. No contract of `Device` says what `submit` does. The Vulkan backend's is one call of the shim with what `Tells` is about.
-- `submit` panics if a group is missing or is of another frame, and recording panics if the planner put an upload outside the first submission. The planner doesn't, since it keeps passes that follow each other on one queue together, but no proof says so.
-- `Device`'s `Passed` is a promise of the backend. The Vulkan backend trusts the shim for it.
+- Each Vulkan object is given its slot, and an image its aspect, in the few places of `rhi_vulkan/src` where Vulkan gives the handle. That those places name the right slot is read, as no contract sees which handle Vulkan makes.
+- What starts and ends rendering, with its attachments, and what sets the viewport or the push constants is recorded only as no barrier and no copy, as `CommandList`'s contracts say no more of it. `Does` is a contract of each call by itself. The theorems about whole frames are still about what is touched, and not about what is drawn or copied.
+- That a backend passes on what it notes in the `SubmissionLog` is trusted. The Vulkan backend's `submit` notes the submission and then makes one call of the shim, with what `Tells` is about.
+- `submit` panics if a group is missing or is of another frame.
+- Evidence is as good as the backend that gives it. The Vulkan backend makes `Reached` and `Described` only in `rhi_vulkan/src/reports.rt`, each beside the call of the shim that it is about, and that file is trusted with the shim. Any code can call the constructors, so that only backends do is read. Evidence doesn't name its device, and a frame loop has only one.
 - The timelines and slots of a whole frame loop are threads' shared state, whose invariants are those of the types behind the locks.
 
 **Required before the Vulkan backend ships**

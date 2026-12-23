@@ -13,7 +13,9 @@ use rhi::backend::DeviceError;
 use crate::shim::{self, check, Attachment, BufferBarrier, ImageBarrier, ImageCopy, Object};
 
 ghost { from Rattle.rhi_vulkan.specs.Commands use Begin, CopyBuffer, CopyBufferToImage, CopyImageToBuffer };
-ghost { from Rattle.rhi_vulkan.specs.Commands use PipelineBarrier, Work };
+ghost { from Rattle.rhi_vulkan.specs.Commands use BindIndexBuffer, BindPipeline, PipelineBarrier, SetScissor, Work };
+ghost { from Rattle.rhi_vulkan.specs.Commands use Dispatch, DispatchIndirect };
+ghost { from Rattle.rhi_vulkan.specs.Commands use Draw, DrawIndexed, DrawIndexedIndirectCount };
 ghost { from Rattle.rhi_vulkan.specs.Commands use Command, Extends, Grew, Holds, unshared };
 
 /// The record has one owner, so its parts never compose.
@@ -138,24 +140,24 @@ impl CommandBuffer {
     }
 
     pub fn set_scissor(&mut self, left: u32, top: u32, width: u32, height: u32)
-        ensures { Grew self.old [ Work ] self.new }
+        ensures { Grew self.old [ SetScissor left top width height ] self.new }
     {
         shim::shim_set_scissor(self.device, self.handle, left, top, width, height);
-        self.note_work();
+        self.note();
     }
 
-    pub fn bind_pipeline(&mut self, compute: bool, pipeline: u64)
-        ensures { Grew self.old [ Work ] self.new }
+    pub fn bind_pipeline(&mut self, compute: bool, pipeline: Object)
+        ensures { Grew self.old [ BindPipeline compute pipeline ] self.new }
     {
-        shim::shim_bind_pipeline(self.device, self.handle, compute, pipeline);
-        self.note_work();
+        shim::shim_bind_pipeline(self.device, self.handle, compute, pipeline.handle());
+        self.note();
     }
 
-    pub fn bind_index_buffer(&mut self, buffer: u64, offset: u64, wide: bool)
-        ensures { Grew self.old [ Work ] self.new }
+    pub fn bind_index_buffer(&mut self, buffer: Object, offset: u64, wide: bool)
+        ensures { Grew self.old [ BindIndexBuffer buffer offset wide ] self.new }
     {
-        shim::shim_bind_index_buffer(self.device, self.handle, buffer, offset, wide);
-        self.note_work();
+        shim::shim_bind_index_buffer(self.device, self.handle, buffer.handle(), offset, wide);
+        self.note();
     }
 
     pub fn push_constants(&mut self, bytes: &[u8])
@@ -166,44 +168,52 @@ impl CommandBuffer {
     }
 
     pub fn draw(&mut self, first_vertex: u32, vertices: u32, first_instance: u32, instances: u32)
-        ensures { Grew self.old [ Work ] self.new }
+        ensures { Grew self.old [ Draw first_vertex vertices first_instance instances ] self.new }
     {
         shim::shim_draw(self.device, self.handle, first_vertex, vertices, first_instance, instances);
-        self.note_work();
+        self.note();
     }
 
     pub fn draw_indexed(&mut self, first_index: u32, indices: u32, base: i32, first_instance: u32, instances: u32)
-        ensures { Grew self.old [ Work ] self.new }
+        ensures { Grew self.old [ DrawIndexed first_index indices base first_instance instances ] self.new }
     {
         shim::shim_draw_indexed(self.device, self.handle, first_index, indices, base, first_instance, instances);
-        self.note_work();
+        self.note();
     }
 
     pub fn draw_indexed_indirect_count(
         &mut self,
-        args: u64,
+        args: Object,
         args_offset: u64,
-        count: u64,
+        count: Object,
         count_offset: u64,
         max: u32,
     )
-        ensures { Grew self.old [ Work ] self.new }
+        ensures { Grew self.old [ DrawIndexedIndirectCount args args_offset count count_offset max ] self.new }
     {
-        shim::shim_draw_indexed_indirect_count(self.device, self.handle, args, args_offset, count, count_offset, max);
-        self.note_work();
+        shim::shim_draw_indexed_indirect_count(
+            self.device,
+            self.handle,
+            args.handle(),
+            args_offset,
+            count.handle(),
+            count_offset,
+            max,
+        );
+        self.note();
     }
 
     pub fn dispatch(&mut self, groups: [u32; 3])
-        ensures { Grew self.old [ Work ] self.new }
+        ensures { Grew self.old [ Dispatch groups ] self.new }
     {
         shim::shim_dispatch(self.device, self.handle, groups[0], groups[1], groups[2]);
-        self.note_work();
+        self.note();
     }
 
-    pub fn dispatch_indirect(&mut self, args: u64, offset: u64)
-        ensures { Grew self.old [ Work ] self.new }
+    pub fn dispatch_indirect(&mut self, args: Object, offset: u64)
+        ensures { Grew self.old [ DispatchIndirect args offset ] self.new }
     {
-        shim::shim_dispatch_indirect(self.device, self.handle, args, offset);
-        self.note_work();
+        shim::shim_dispatch_indirect(self.device, self.handle, args.handle(), offset);
+        self.note();
     }
 }

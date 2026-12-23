@@ -33,7 +33,7 @@ impl NativeSubmission {
         let mut waits = Vec::new();
         for wait in &submission.waits {
             waits.push(SemaphorePoint {
-                semaphore: shared.timeline(wait.timeline),
+                semaphore: *shared.timelines.get(wait.timeline),
                 value: wait.value,
                 stages: lowering::semaphore_stages(rhi_semantics::wait_stages(wait.scope)),
             });
@@ -47,7 +47,7 @@ impl NativeSubmission {
         }
         for signal in &submission.signals {
             signals.push(SemaphorePoint {
-                semaphore: shared.timeline(signal.timeline),
+                semaphore: *shared.timelines.get(signal.timeline),
                 value: signal.value,
                 stages: lowering::semaphore_stages(rhi_model::stage::ALL),
             });

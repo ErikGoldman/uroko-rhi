@@ -7,6 +7,7 @@ use std::vec::Vec;
 use rhi::backend::{Device, DeviceError, QueueKind};
 use rhi::deletion::DeletionQueue;
 use rhi::command::TextureRegion;
+use rhi::evidence::{Reached, SubmissionLog};
 use rhi::resource::{Buffer, Handle, Texture};
 
 use crate::gpu::{Change, Gpu, Object};
@@ -34,6 +35,27 @@ struct Slot<D: Device> {
     end: Signalled,
 }
 
+/// That each queue's timeline has reached a value.
+#[derive(Clone, Copy)]
+struct Passed {
+    graphics: Reached,
+    async_compute: Reached,
+    transfer: Reached,
+    ghost timelines: { specs.AreTimelines graphics async_compute transfer },
+}
+
+impl Passed {
+    fn values(&self) -> Signalled
+        ensures { result ≡ specs.values_passed self.now }
+    {
+        Signalled {
+            graphics: self.graphics.value(),
+            async_compute: self.async_compute.value(),
+            transfer: self.transfer.value(),
+        }
+    }
+}
+
 /// Belongs to the thread that submits.
 #[derive(Drop)]
 pub struct Frames<D: Device> {
@@ -47,6 +69,7 @@ pub struct Frames<D: Device> {
     destroyed: Vec<Object>,
     /// The next `run` copies these.
     uploads: Vec<Upload>,
+    log: SubmissionLog<D::List>,
 }
 
 impl<D: Device + Drop> Frames<D> {
@@ -65,6 +88,7 @@ impl<D: Device + Drop> Frames<D> {
             deletions: DeletionQueue::new(),
             destroyed: Vec::new(),
             uploads: Vec::new(),
+            log: SubmissionLog::new(),
         })
     }
 
@@ -167,8 +191,14 @@ impl<D: Device + Drop> Frames<D> {
         }
     }
 
-    pub fn submit(&mut self, outline: Outline<D>, recorded: Vec<Recorded<D>>) -> Result<(), DeviceError> {
-        submit(&self.gpu.device, &mut self.current.pools, outline, recorded)
+    pub fn submit(&mut self, outline: Outline<D>, recorded: Vec<Recorded<D>>) -> Result<(), DeviceError>
+        ensures {
+            result ≡ Ok tt
+              → specs.Takes (specs.Held D-List-CommandList.Fresh D-List-CommandList.Adds outline.frame.uploads)
+                self.old.log outline.plan.1.batches self.new.log
+        }
+    {
+        submit(&self.gpu.device, &mut self.log, &mut self.current.pools, outline, recorded)
     }
 
     /// Goes on to the next frame. It waits for the oldest one's work, takes over its memory, and frees what no frame
@@ -184,9 +214,9 @@ impl<D: Device + Drop> Frames<D> {
             let finished = std::mem::replace(&mut self.current, oldest);
             self.earlier.push_back(finished);
         }
-        wait_for(&self.gpu.device, self.current.end)?;
+        let passed = wait_for(&self.gpu.device, self.current.end)?;
         self.planner.note_waited(self.current.end);
-        reuse(&self.gpu.device, &mut self.current)?;
+        reuse(&self.gpu.device, &mut self.current, &passed)?;
         self.gpu.wake_sleepers()?;
         self.free_what_is_done()
     }
@@ -235,7 +265,7 @@ impl<D: Device + Drop> Frames<D> {
     }
 
     fn free_what_is_done(&mut self) -> Result<(), DeviceError> {
-        let reached = values_of(reached_by(&self.gpu.device)?);
+        let reached = values_of(reached_by(&self.gpu.device)?.values());
         for object in self.deletions.collect(&reached) {
             if self.gpu.is_busy(object) {
                 // The GPU never used it, so any later frame will do.
@@ -252,11 +282,8 @@ fn new_slot<D: Device + Drop>(gpu: &Gpu<D>, staging: u64) -> Result<Slot<D>, Dev
     Ok(Slot { pools: Pools::new(), staging: Staging::new(gpu, staging)?, end: Signalled::NONE })
 }
 
-/// The values that each timeline has passed.
-fn reached_by<D: Device>(device: &D) -> Result<Signalled, DeviceError>
-    ensures { (now : _) → result ≡ Ok now → specs.AllPassed (D-Device.Passed device.now) now }
-{
-    Ok(Signalled {
+fn reached_by<D: Device>(device: &D) -> Result<Passed, DeviceError> {
+    Ok(Passed {
         graphics: device.reached(timeline_of(QueueKind::Graphics))?,
         async_compute: device.reached(timeline_of(QueueKind::AsyncCompute))?,
         transfer: device.reached(timeline_of(QueueKind::Transfer))?,
@@ -282,18 +309,20 @@ fn values_of(signalled: Signalled) -> [u64; 3]
 }
 
 /// Takes back the memory of a frame that the GPU is done with.
-fn reuse<D: Device + Drop>(device: &D, slot: &mut Slot<D>) -> Result<(), DeviceError>
-    requires { specs.AllPassed (D-Device.Passed device.now) slot.old.end }
+fn reuse<D: Device + Drop>(device: &D, slot: &mut Slot<D>, _passed: &Passed) -> Result<(), DeviceError>
+    requires { specs.AllPassed _passed.now slot.old.end }
 {
     slot.pools.reset(device)?;
     slot.staging.reuse();
     Ok(())
 }
 
-fn wait_for<D: Device>(device: &D, end: Signalled) -> Result<(), DeviceError>
-    ensures { result ≡ Ok tt → specs.AllPassed (D-Device.Passed device.now) end }
+fn wait_for<D: Device>(device: &D, end: Signalled) -> Result<Passed, DeviceError>
+    ensures { (passed : _) → result ≡ Ok passed → specs.AllPassed passed end }
 {
-    device.wait(timeline_of(QueueKind::Graphics), end.graphics)?;
-    device.wait(timeline_of(QueueKind::AsyncCompute), end.async_compute)?;
-    device.wait(timeline_of(QueueKind::Transfer), end.transfer)
+    Ok(Passed {
+        graphics: device.wait(timeline_of(QueueKind::Graphics), end.graphics)?,
+        async_compute: device.wait(timeline_of(QueueKind::AsyncCompute), end.async_compute)?,
+        transfer: device.wait(timeline_of(QueueKind::Transfer), end.transfer)?,
+    })
 }

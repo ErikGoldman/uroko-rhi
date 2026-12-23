@@ -59,7 +59,7 @@ pub planned_grows : {table : Table} {first : Signalled} {done : List Pass} {now 
     → Planned table first done now signalled batches → IsBehind first signalled
 planned_grows nothing = (omega, omega, omega)
 planned_grows (joins _ planned _) = planned_grows planned
-planned_grows (starts {signalled_now = middle} {batch = batch} pass planned new _ _) =
+planned_grows (starts {signalled_now = middle} {batch = batch} pass planned _ new _ _) =
     let (graphics, compute, transfer) = planned_grows planned in
     let (graphics', compute', transfer') = value_grows middle pass.queue batch.signal.value new.value_is in
     (omega only (graphics, graphics'), omega only (compute, compute'), omega only (transfer, transfer'))

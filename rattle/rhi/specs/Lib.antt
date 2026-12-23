@@ -4,14 +4,21 @@ from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, false, leb, length, true, ℕ, ◌&&◌, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌≤◌, ◌⊎◌
 from Rattle.rhi.types use
-    Exhausted, Free, Live, Reserved, Retired, deletion-Deletion as Deletion, capabilities-Capabilities as Capabilities, resource-TextureDesc as TextureDesc, slots-Phase as Phase, slots-Slot as Slot
+    Depth32Float, Exhausted, Free, Live, Reserved, Retired, deletion-Deletion as Deletion, capabilities-Capabilities as Capabilities,
+    resource-Format as Format, resource-TextureDesc as TextureDesc, slots-Phase as Phase, slots-Slot as Slot
 from native.List use get_elem?
 
 pub mod Ring
 pub from Ring use *
 pub mod Recording
 pub from Recording use *
+pub mod Evidence
+pub from Evidence use *
 pub mod Lemmas
+
+abbrev pub is_depth : Format → Bool
+is_depth Depth32Float = true
+is_depth _ = false
 
 abbrev pub phase_of : Option Slot → Option Phase
 phase_of None = None

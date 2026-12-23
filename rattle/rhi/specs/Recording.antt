@@ -4,7 +4,10 @@
 from RattleGenerated.Prelude use List, [], ℕ, ◌++◌, ◌∷◌
 from Rattle.rhi.types use
     Buffer, CopyDst, CopySrc, Texture, command-Access as Access, command-Barrier as Barrier,
-    command-TextureView as TextureView, command-Use as Use, resource-BufferRange as BufferRange
+    command-IndexFormat as IndexFormat, command-Scissor as Scissor, command-TextureRegion as TextureRegion,
+    command-TextureView as TextureView, command-Use as Use, resource-BufferRange as BufferRange, slots-Key as Key
+from Rattle.core.types use ops-range-Range as Range
+from RattleIntegers.Integer use ℤ
 
 pub data Step : Type 0 where
   Synced : Barrier → Step
@@ -18,6 +21,22 @@ synced (first ∷ rest) = Synced first ∷ synced rest
 abbrev pub touched : List Use → List Step
 touched [] = []
 touched (first ∷ rest) = Touched first ∷ touched rest
+
+-- What a call that draws, dispatches or copies asks for, and the calls that set what those use. The viewport, the push
+-- constants and the attachments are left out.
+pub data Call : Type 0 where
+  SetScissor : Scissor → Call
+  SetGraphicsPipeline : Key → Call
+  SetComputePipeline : Key → Call
+  SetIndexBuffer : BufferRange → IndexFormat → Call
+  Draw : (vertices instances : Range ℕ) → Call
+  DrawIndexed : (indices : Range ℕ) → (base : ℤ) → (instances : Range ℕ) → Call
+  DrawIndexedIndirectCount : (args count : BufferRange) → (max : ℕ) → Call
+  Dispatch : (groups : List ℕ) → Call
+  DispatchIndirect : (args : BufferRange) → Call
+  CopyBuffer : (from to : BufferRange) → Call
+  CopyBufferToTexture : (from : BufferRange) → (to : TextureRegion) → Call
+  CopyTextureToBuffer : (from : TextureRegion) → (to : BufferRange) → Call
 
 -- `Adds before steps after` says that a list went from one state to the other by recording the steps.
 abbrev pub Adding : Type 0 → Type 1

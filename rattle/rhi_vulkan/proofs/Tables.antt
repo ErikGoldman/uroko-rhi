@@ -1,0 +1,41 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Tables ⦃this_target : ThisTarget⦄ where
+
+-- That a table that grows by the next slot stays in order.
+
+from RattleGenerated.Prelude use List, Some, [], inl, inr, length, ℕ, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_front, same_or_not
+from Rattle.rhi_vulkan.specs.Tables use AreInOrder
+from Rattle.rhi_vulkan.crate.needs use table-impl-Table-T-new-loop-slot-preserved-goal
+from Rattle.std.contracts use
+    sync-keyed_mutex-KeyedMutex-kept_invariants-Hidden, sync-keyed_mutex-KeyedMutex-read-Hidden
+from native.List use get_elem?, length-append
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub next_in_order : {A : Type 0} (slot_of : A → ℕ) (places : List A) (next : A)
+    → AreInOrder slot_of places → slot_of next ≡ length places → AreInOrder slot_of (places ++ [ next ])
+next_in_order slot_of places next in_order is_next index place found =
+    elim (same_or_not index (length places)) [
+      | inl last ↦
+          let is_it : Some place ≡ Some next = sym found ∙ ap (get_elem? (places ++ [ next ])) last ∙ at_end places next in
+          grind only (is_it, is_next, last)
+      | inr before ↦
+          let bound = at_bound (places ++ [ next ]) index found in
+          let below : index < length places = omega only (bound, before, length-append places [ next ]) in
+          in_order index place (sym (at_front places [ next ] index below) ∙ found)
+    ]
+
+pub table-impl-Table-T-new-loop-slot-preserved {𝓁}
+    : ⦃the-sync-keyed_mutex-KeyedMutex-read : sync-keyed_mutex-KeyedMutex-read-Hidden {𝓁}⦄
+    → ⦃the-sync-keyed_mutex-KeyedMutex-kept_invariants : sync-keyed_mutex-KeyedMutex-kept_invariants-Hidden {𝓁}⦄
+    → table-impl-Table-T-new-loop-slot-preserved-goal {𝓁}
+table-impl-Table-T-new-loop-slot-preserved generics known =
+    let (count, in_order) = known.loop-slot.invariant in
+    let places = known.loop-slot.places in
+    let next = known.new.result in
+    let is_next : next.first.slot ≡ length places = ap (λ place. place.slot) known.new.ensures.value ∙ sym count in
+    ( omega only (
+        ap length known.push.ensures.value, length-append places [ next ], count, known.loop-slot-test.is,
+        known.ranges.capacity),
+      subst (AreInOrder (λ place. place.first.slot)) (sym known.push.ensures.value)
+        (next_in_order (λ place. place.first.slot) places next in_order is_next) )

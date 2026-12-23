@@ -91,6 +91,8 @@ fn whole_buffer(range: BufferRange) -> ResourceRange
 impl CommandList for NullList {
     ghost Fresh = { λ on list. (list.commands ≡ []) × (list.queue ≡ queue on) };
     ghost Adds = { specs.Adds };
+    // It keeps only what the checker reads.
+    ghost Does = { λ _ _ _. ⊤ };
 
     fn begin_rendering(&mut self, desc: &RenderingDesc) {
         for color in &desc.colors {

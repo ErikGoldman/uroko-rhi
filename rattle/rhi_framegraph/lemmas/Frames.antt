@@ -372,7 +372,7 @@ mod _ (at : model.stream-Subresource) (image mapped : Bool) (odd : is_odd at.res
             }
       ]
   frame {history = history} tracks between counted within performs
-      (starts {done = done} {signalled_now = signalled_now} {batches = batches} {batch = batch} {batch' = batch'} pass planned new small join) =
+      (starts {done = done} {signalled_now = signalled_now} {batches = batches} {batch = batch} {batch' = batch'} pass planned _ new small join) =
       let so = frame tracks between counted within (before_all done pass performs) planned in
       let (between', counted') = closes so.state in
       let within' : value_on waited pass.queue ≤ value_on signalled_now pass.queue =

@@ -1,0 +1,185 @@
+-- That the uploads, which come first among a frame's passes, are the start of its first submission.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, Some, [], inl, inr, length, refl, ℕ, ⊤, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_front
+from Rattle.rhi.types use Transfer
+from Rattle.rhi_framegraph.specs.Lemmas.Frames use none_at_end, same_end
+from Rattle.rhi_framegraph.specs.Lemmas.Uploads use upload_pass
+from Rattle.rhi_framegraph.specs.Planning use Planned, Table, TurnsFrom, joins, nothing, starts
+from Rattle.rhi_framegraph.specs.Recording use
+    All, AreCallers, AreUploads, CallersOnly, Leads, UploadsLead, upload_passes
+from Rattle.rhi_framegraph.types use
+    planner-Batch as Batch, planner-Pass as Pass, planner-PlannedPass as PlannedPass, planner-Signalled as Signalled,
+    uploads-Upload as Upload
+from native.List use get_elem?, length-append
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub all_append : {A : Type 0} (P : A → Type 0) (some others : List A) → All P some → All P others → All P (some ++ others)
+all_append _ [] _ _ rest = rest
+all_append P (_ ∷ some) others (first, more) rest = (first, all_append P some others more rest)
+
+-- ---- While only uploads are planned
+
+-- One submission has them all.
+record Alone (count planned : ℕ) (batches : List Batch) : Type 0 where
+  batch : Batch
+  only : batches ≡ [ batch ]
+  on_transfer : batch.queue ≡ Transfer
+  uploads : AreUploads count batch.passes
+  all_there : length batch.passes ≡ planned
+
+abbrev Early : (count planned : ℕ) → List Batch → Type 0
+Early count planned batches = ((planned ≡ 0) × (batches ≡ [])) ⊎ Alone count planned batches
+
+early_leads : {count : ℕ} {batches : List Batch} → Early count count batches → UploadsLead count batches
+early_leads {count} (inl (none, are)) = subst (UploadsLead count) (sym are) none
+early_leads {count} (inr it) = subst (UploadsLead count) (sym it.only)
+    (record {
+      own = it.batch.passes;
+      later = [];
+      passes_are = sym (append-nil it.batch.passes);
+      all_there = it.all_there;
+      uploads = it.uploads;
+      callers = tt;
+    }, tt)
+
+-- ---- Once a pass of the caller joins
+
+leads_more : {count : ℕ} (before after : Batch) (last : PlannedPass) → after.passes ≡ before.passes ++ [ last ]
+    → count ≤ last.pass → Leads count before.passes → Leads count after.passes
+leads_more before after last is callers it = record {
+  own = it.own;
+  later = it.later ++ [ last ];
+  passes_are = is ∙ ap (λ l. l ++ [ last ]) it.passes_are ∙ append_assoc it.own it.later [ last ];
+  all_there = it.all_there;
+  uploads = it.uploads;
+  callers = all_append _ it.later [ last ] it.callers (callers, tt);
+}
+
+only_more : {count : ℕ} (batches : List Batch) (before after : Batch) (last : PlannedPass)
+    → after.passes ≡ before.passes ++ [ last ] → count ≤ last.pass → CallersOnly count (batches ++ [ before ])
+    → CallersOnly count (batches ++ [ after ])
+only_more {count} [] before after last is callers (own, _) =
+    (subst (AreCallers count) (sym is) (all_append _ before.passes [ last ] own (callers, tt)), tt)
+only_more (_ ∷ rest) before after last is callers (first, others) = (first, only_more rest before after last is callers others)
+
+joins_lead : {count : ℕ} (batches : List Batch) (before after : Batch) (last : PlannedPass)
+    → after.passes ≡ before.passes ++ [ last ] → count ≤ last.pass → UploadsLead count (batches ++ [ before ])
+    → UploadsLead count (batches ++ [ after ])
+joins_lead [] before after last is callers (own, _) = (leads_more before after last is callers own, tt)
+joins_lead (_ ∷ rest) before after last is callers (first, others) = (first, only_more rest before after last is callers others)
+
+starts_lead : {count : ℕ} (batches : List Batch) (batch : Batch) (only : PlannedPass) → batch.passes ≡ [ only ]
+    → count ≤ only.pass → UploadsLead count batches → UploadsLead count (batches ++ [ batch ])
+starts_lead {count} [] batch only is callers none = (record {
+      own = [];
+      later = batch.passes;
+      passes_are = refl;
+      all_there = sym none;
+      uploads = tt;
+      callers = subst (AreCallers count) (sym is) (callers, tt);
+    }, tt)
+starts_lead {count} (_ ∷ rest) batch only is callers (first, others) =
+    (first, all_append _ rest [ batch ] others (subst (AreCallers count) (sym is) (callers, tt), tt))
+
+-- ---- The whole plan
+
+abbrev FirstOnTransfer : (count : ℕ) → List Pass → Type 0
+FirstOnTransfer count passes =
+    (index : ℕ) (pass : Pass) → index < count → get_elem? passes index ≡ Some pass → pass.queue ≡ Transfer
+
+before_last : {count : ℕ} (done : List Pass) (last : Pass) → FirstOnTransfer count (done ++ [ last ])
+    → FirstOnTransfer count done
+before_last done last first index pass within found =
+    first index pass within (at_front done [ last ] index (at_bound done index found) ∙ found)
+
+-- Either the last pass is the caller's, or only uploads are planned yet.
+most : (count before : ℕ) {after : ℕ} {batches : List Batch} → after ≡ before + 1
+    → (after ≤ count → Early count after batches) → (count ≤ before → UploadsLead count batches)
+    → count ≤ after → UploadsLead count batches
+most count before {after} {batches} more early grown enough = elim (either count before) [
+      inl callers ↦ grown callers
+    | inr uploads ↦
+        let all_ : after ≡ count = omega only (more, enough, uploads) in
+        early_leads (subst (λ n. Early count n batches) all_ (early (omega only all_)))
+  ]
+  where
+    either : (one other : ℕ) → (one ≤ other) ⊎ (other < one)
+    either zero _ = inl omega
+    either (suc _) zero = inr omega
+    either (suc one) (suc other) = elim (either one other) [ inl it ↦ inl (omega only it) | inr it ↦ inr (omega only it) ]
+
+leading : {table : Table} {before : Signalled} {passes : List Pass} {after : Table} {signalled : Signalled}
+    {batches : List Batch} (count : ℕ) → Planned table before passes after signalled batches
+    → FirstOnTransfer count passes
+    → (count ≤ length passes → UploadsLead count batches) × (length passes ≤ count → Early count (length passes) batches)
+leading count nothing _ = ((λ none. omega only none), (λ _. inl (refl, refl)))
+leading count (joins {done} {batches} {batch} {batch'} pass planned it) first =
+    let (leads, early) = leading count planned (before_last done pass first) in
+    let last : PlannedPass = record { pass = length done; barriers = it.barriers } in
+    let more : length (done ++ [ pass ]) ≡ length done + 1 = length-append done [ pass ] in
+    let early' : length (done ++ [ pass ]) ≤ count → Early count (length (done ++ [ pass ])) (batches ++ [ batch' ]) =
+      λ within. elim (early (omega only (within, more))) [
+          inl none ↦ elim (none_at_end batches batch none.1) [ ]
+        | inr alone ↦
+            let (no_others, same) = same_end batches [] {last = batch} {last' = alone.batch} alone.only in
+            inr (record {
+              batch = batch';
+              only = ap (λ l. l ++ [ batch' ]) no_others;
+              on_transfer = it.queue_kept ∙ ap (λ b. b.queue) same ∙ alone.on_transfer;
+              uploads = subst (AreUploads count) (sym it.passes_are)
+                (all_append _ batch.passes [ last ] (subst (λ b. AreUploads count b.passes) (sym same) alone.uploads)
+                  (omega only (within, more), tt));
+              all_there = ap length it.passes_are ∙ length-append batch.passes [ last ]
+                ∙ ap (λ n. n + 1) (ap (λ b. length b.passes) same ∙ alone.all_there) ∙ sym more;
+            })
+      ] in
+    (most count (length done) more early'
+        (λ callers. joins_lead batches batch batch' last it.passes_are callers (leads callers)),
+      early')
+leading count (starts {done} {batches} {batch} {batch'} pass planned turns new _ it) first =
+    let (leads, early) = leading count planned (before_last done pass first) in
+    let last : PlannedPass = record { pass = length done; barriers = it.barriers } in
+    let more : length (done ++ [ pass ]) ≡ length done + 1 = length-append done [ pass ] in
+    let passes_are : batch'.passes ≡ [ last ] = it.passes_are ∙ ap (λ l. l ++ [ last ]) new.passes_are in
+    let early' : length (done ++ [ pass ]) ≤ count → Early count (length (done ++ [ pass ])) (batches ++ [ batch' ]) =
+      λ within.
+        let on_transfer = first (length done) pass (omega only (within, more)) (at_end done pass) in
+        elim (early (omega only (within, more))) [
+          inl none ↦ inr (record {
+              batch = batch';
+              only = ap (λ l. l ++ [ batch' ]) none.1;
+              on_transfer = it.queue_kept ∙ it.same_queue_ ∙ on_transfer;
+              uploads = subst (AreUploads count) (sym passes_are) (omega only (within, more), tt);
+              all_there = ap length passes_are ∙ ap (λ n. n + 1) (sym none.0) ∙ sym more;
+            })
+          -- The planner would have gone on with it.
+        | inr alone ↦ elim (turns [] alone.batch alone.only (alone.on_transfer ∙ sym on_transfer)) [ ]
+      ] in
+    (most count (length done) more early'
+        (λ callers. starts_lead batches batch' last passes_are callers (leads callers)),
+      early')
+
+uploads_on_transfer : (uploads : List Upload) (passes : List Pass)
+    → FirstOnTransfer (length uploads) (upload_passes uploads ++ passes)
+uploads_on_transfer [] _ _ _ never _ = absurd (omega only never)
+uploads_on_transfer (first ∷ _) _ zero pass _ is =
+    let same : Some (upload_pass first) ≡ Some pass = is in
+    let pass_is : upload_pass first ≡ pass = grind only same in
+    ap (λ p. p.queue) (sym pass_is)
+uploads_on_transfer (_ ∷ rest) passes (suc index) pass within is =
+    uploads_on_transfer rest passes index pass (omega only within) is
+
+length-upload_passes : (uploads : List Upload) → length (upload_passes uploads) ≡ length uploads
+length-upload_passes [] = refl
+length-upload_passes (_ ∷ rest) = ap suc (length-upload_passes rest)
+
+pub uploads_lead : {table after : Table} {before signalled : Signalled} {batches : List Batch} (uploads : List Upload)
+    (passes : List Pass) → Planned table before (upload_passes uploads ++ passes) after signalled batches
+    → UploadsLead (length uploads) batches
+uploads_lead uploads passes planned =
+    (leading (length uploads) planned (uploads_on_transfer uploads passes)).0
+      (omega only (length-append (upload_passes uploads) passes, length-upload_passes uploads))

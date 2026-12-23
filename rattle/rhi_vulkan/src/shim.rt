@@ -83,26 +83,40 @@ pub struct ImageDesc {
     pub aspect: u32,
 }
 
-/// One of Vulkan's objects, and the slot that the RHI knows it by. C reads only the handle. The slot is for the proofs,
-/// which can't tell whose a handle is, so only the functions that look one up may make this.
+/// One of Vulkan's objects, and the slot that the RHI knows it by, which is for the proofs: they can't tell whose a handle
+/// is. So make one only where Vulkan gives the handle.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Object {
     handle: u64,
-    slot: u64,
+    slot: u32,
+    /// An image's. Nothing else has one.
+    aspect: u32,
 }
 
 impl Object {
-    pub fn found(handle: u64, slot: u32) -> Object
-        ensures { result.slot ≡ slot }
+    pub fn new(handle: u64, slot: u32) -> Object
+        ensures { result ≡ record { handle = handle; slot = slot; aspect = 0 } }
     {
-        Object { handle, slot: slot as u64 }
+        Object { handle, slot, aspect: 0 }
+    }
+
+    pub fn image(handle: u64, slot: u32, aspect: u32) -> Object
+        ensures { result ≡ record { handle = handle; slot = slot; aspect = aspect } }
+    {
+        Object { handle, slot, aspect }
     }
 
     pub fn handle(&self) -> u64
         ensures { result ≡ self.now.handle }
     {
         self.handle
+    }
+
+    pub fn slot(&self) -> u32
+        ensures { result ≡ self.now.slot }
+    {
+        self.slot
     }
 }
 
@@ -126,12 +140,10 @@ pub struct ImageBarrier {
     pub destination_access: u64,
     pub old_layout: u32,
     pub new_layout: u32,
-    pub aspect: u32,
     pub first_mip: u32,
     pub mips: u32,
     pub first_layer: u32,
     pub layers: u32,
-    pub reserved: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -152,12 +164,10 @@ pub struct ImageCopy {
     pub buffer: Object,
     pub image: Object,
     pub buffer_offset: u64,
-    pub aspect: u32,
     pub mip: u32,
     pub layer: u32,
     pub origin: [u32; 3],
     pub size: [u32; 3],
-    pub reserved: u32,
 }
 
 #[derive(Clone, Copy)]

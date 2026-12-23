@@ -6,6 +6,7 @@ use std::task::Waker;
 use std::vec::Vec;
 
 use rhi::backend::{BindlessTable, Device, DeviceError, QueueKind};
+use rhi::evidence::Described;
 use rhi::pipeline::{GraphicsPipelineDesc, MAX_COLORS};
 use rhi::resource::{
     Buffer, BufferDesc, ComputePipeline, GraphicsPipeline, Handle, Sampler, SamplerDesc, StorageImage, Texture,
@@ -14,6 +15,8 @@ use rhi::resource::{
 use rhi::slots::{Key, Phase, SlotTable};
 
 use crate::planner::timeline_of;
+
+ghost { from Rattle.rhi.specs use Describes };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Object {
@@ -106,16 +109,18 @@ fn recycle(table: &mut SlotTable, slot: u32) {
 
 /// As `Slots::settle`, for a slot that shaders index. They may use it as soon as its handle is out, so its descriptor has
 /// to be there.
-fn settle_described<D: Device>(
+fn settle_described(
     slots: &Slots,
-    _device: &D,
-    table: BindlessTable,
+    _table: BindlessTable,
     slot: u32,
-    made: Result<(), DeviceError>,
+    made: Result<Described, DeviceError>,
 ) -> Result<Key, DeviceError>
-    requires { made ≡ Ok tt → D-Device.Described _device.now table slot }
+    requires { (it : _) → made ≡ Ok it → Describes it _table slot }
 {
-    slots.settle(slot, made)
+    match made {
+        Ok(_described) => slots.settle(slot, Ok(())),
+        Err(error) => slots.settle(slot, Err(error)),
+    }
 }
 
 /// Where a pipeline is on its way from a handle to something that draws.
@@ -330,8 +335,7 @@ impl<D: Device + Drop> Gpu<D> {
         }
         let slot = self.textures.reserve()?;
         let made = self.device.create_texture(slot, desc);
-        let texture =
-            Handle::new(settle_described(&self.textures, &self.device, BindlessTable::SampledImages, slot, made)?);
+        let texture = Handle::new(settle_described(&self.textures, BindlessTable::SampledImages, slot, made)?);
         self.changes.lock().push(Change::TextureCreated(texture, *desc));
         Ok(texture)
     }
@@ -339,7 +343,7 @@ impl<D: Device + Drop> Gpu<D> {
     pub fn create_sampler(&self, desc: &SamplerDesc) -> Result<Handle<Sampler>, DeviceError> {
         let slot = self.samplers.reserve()?;
         let made = self.device.create_sampler(slot, desc);
-        Ok(Handle::new(settle_described(&self.samplers, &self.device, BindlessTable::Samplers, slot, made)?))
+        Ok(Handle::new(settle_described(&self.samplers, BindlessTable::Samplers, slot, made)?))
     }
 
     /// Lets shaders write a mip of the texture, with all of its layers or slices. Its `storage` has to be set. Destroy it no later than the texture.
@@ -352,9 +356,8 @@ impl<D: Device + Drop> Gpu<D> {
             return Err(DeviceError::Refused);
         }
         let slot = self.storage_images.reserve()?;
-        self.device.write_storage_image(slot, texture.key.index, mip);
-        let made = Ok(());
-        Ok(Handle::new(settle_described(&self.storage_images, &self.device, BindlessTable::StorageImages, slot, made)?))
+        let made = Ok(self.device.write_storage_image(slot, texture.key.index, mip));
+        Ok(Handle::new(settle_described(&self.storage_images, BindlessTable::StorageImages, slot, made)?))
     }
 
     /// A slot for what a surface gives, which has no descriptor since the planner refuses to have shaders use it. The frame
@@ -478,7 +481,7 @@ impl<D: Device + Drop> Gpu<D> {
 
     /// Wakes the tasks whose value the transfer queue's timeline has reached.
     pub(crate) fn wake_sleepers(&self) -> Result<(), DeviceError> {
-        let reached = self.device.reached(timeline_of(QueueKind::Transfer))?;
+        let reached = self.device.reached(timeline_of(QueueKind::Transfer))?.value();
         let sleepers = mem::replace(&mut *self.sleepers.lock(), Vec::new());
         // A waker may run any code, so none is called under the lock.
         for sleeper in sleepers {

@@ -4,5 +4,7 @@ pub mod Lowering
 pub from Lowering use *
 pub mod Commands
 pub use Commands as commands
+pub mod Tables
+pub from Tables use *
 pub mod Submission
 pub use Submission as submission

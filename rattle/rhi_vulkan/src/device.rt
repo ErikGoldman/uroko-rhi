@@ -7,17 +7,19 @@ use rhi::backend::{
 };
 use rhi::capabilities::{Adapter, Capabilities};
 use rhi::command::TextureRegion;
+use rhi::evidence::{Described, Reached, SubmissionLog};
 use rhi::pipeline::GraphicsPipelineDesc;
 use rhi::resource::{BufferDesc, Format, SamplerDesc, TextureDesc, TextureKind};
 
 use crate::list::{VulkanList, VulkanPool};
 use crate::lowering;
+use crate::reports;
 use crate::shim::{
     self, check, check_surface, ImageDesc, NativeAdapter, NativeBuffer, NativeCapabilities, NativeImage, Object,
     SurfaceImage, TableSizes,
 };
 use crate::submission::NativeSubmission;
-use crate::table::Table;
+use crate::table::{Slotted, Table};
 
 /// How many resources of each kind there can be at once.
 const CAPACITY: u32 = 16_384;
@@ -26,8 +28,18 @@ const TIMELINES: u32 = 64;
 
 #[derive(Clone, Copy)]
 pub struct Buffer {
-    pub native: NativeBuffer,
+    pub object: Object,
+    allocation: u64,
+    address: u64,
     size: u64,
+}
+
+impl Slotted for Buffer {
+    ghost slot_of = { λ it. it.object.slot };
+
+    fn slot(&self) -> u32 {
+        self.object.slot()
+    }
 }
 
 impl Buffer {
@@ -36,9 +48,11 @@ impl Buffer {
     }
 }
 
-#[derive(Clone, Drop)]
+#[derive(Drop)]
 pub struct Texture {
-    pub native: NativeImage,
+    pub image: Object,
+    view: u64,
+    allocation: u64,
     pub desc: TextureDesc,
     /// A view of each mip of each layer, by layer and then by mip.
     pub views: Vec<u64>,
@@ -46,12 +60,24 @@ pub struct Texture {
     storage_views: Vec<u64>,
     /// For a texture that belongs to a surface, what orders it with the window.
     pub presentation: Option<Presentation>,
+    ghost aspect_is: { image.aspect ≡ specs.aspect desc.format },
+    ghost same_slot: {
+        (it : _) → presentation ≡ Some it → (it.acquired.slot ≡ image.slot) × (it.drawn.slot ≡ image.slot)
+    },
+}
+
+impl Slotted for Texture {
+    ghost slot_of = { λ it. it.image.slot };
+
+    fn slot(&self) -> u32 {
+        self.image.slot()
+    }
 }
 
 #[derive(Clone, Copy)]
 pub struct Presentation {
-    acquired: u64,
-    drawn: u64,
+    acquired: Object,
+    drawn: Object,
 }
 
 impl Texture {
@@ -83,47 +109,25 @@ pub struct Shared {
     pub can: Capabilities,
     pub buffers: Table<Buffer>,
     pub textures: Table<Texture>,
-    pub compute_pipelines: Table<u64>,
-    pub graphics_pipelines: Table<u64>,
-    samplers: Table<u64>,
-    timelines: Table<u64>,
+    pub compute_pipelines: Table<Object>,
+    pub graphics_pipelines: Table<Object>,
+    samplers: Table<Object>,
+    pub timelines: Table<Object>,
 }
 
-/// What gives each handle its slot. That a table has under a slot what was made for it is read here and not proved,
-/// since no contract sees what a lock holds.
 impl Shared {
-    pub fn buffer(&self, slot: u32) -> (Object, Buffer)
-        ensures { (result.0).slot ≡ slot }
-    {
-        let buffer = self.buffers.get(slot);
-        (Object::found(buffer.native.buffer, slot), buffer)
-    }
-
-    pub fn texture(&self, slot: u32) -> (Object, Texture)
-        ensures { (result.0).slot ≡ slot }
-    {
-        let texture = self.textures.get(slot);
-        (Object::found(texture.native.image, slot), texture)
-    }
-
-    pub fn timeline(&self, slot: u32) -> Object
-        ensures { result.slot ≡ slot }
-    {
-        Object::found(self.timelines.get(slot), slot)
-    }
-
     /// What says that the window is done with a texture of its surface.
     pub fn acquired(&self, slot: u32) -> Object
         ensures { result.slot ≡ slot }
     {
-        Object::found(presentation_of(&self.textures.get(slot)).acquired, slot)
+        presentation_of(&self.textures.get(slot)).acquired
     }
 
     /// What tells the window that the GPU is done with it.
     pub fn drawn(&self, slot: u32) -> Object
         ensures { result.slot ≡ slot }
     {
-        Object::found(presentation_of(&self.textures.get(slot)).drawn, slot)
+        presentation_of(&self.textures.get(slot)).drawn
     }
 }
 
@@ -132,22 +136,22 @@ impl Drop for Shared {
         // If the device is lost, there is nothing to wait for.
         let _ = shim::shim_wait_idle(self.device);
         for buffer in self.buffers.take_all() {
-            shim::shim_destroy_buffer(self.device, buffer.native.buffer, buffer.native.allocation);
+            shim::shim_destroy_buffer(self.device, buffer.object.handle(), buffer.allocation);
         }
         for texture in self.textures.take_all() {
             destroy_texture(self.device, &texture);
         }
         for pipeline in self.compute_pipelines.take_all() {
-            shim::shim_destroy_pipeline(self.device, pipeline);
+            shim::shim_destroy_pipeline(self.device, pipeline.handle());
         }
         for pipeline in self.graphics_pipelines.take_all() {
-            shim::shim_destroy_pipeline(self.device, pipeline);
+            shim::shim_destroy_pipeline(self.device, pipeline.handle());
         }
         for sampler in self.samplers.take_all() {
-            shim::shim_destroy_sampler(self.device, sampler);
+            shim::shim_destroy_sampler(self.device, sampler.handle());
         }
         for timeline in self.timelines.take_all() {
-            shim::shim_destroy_timeline(self.device, timeline);
+            shim::shim_destroy_timeline(self.device, timeline.handle());
         }
         shim::shim_close(self.device);
     }
@@ -159,7 +163,7 @@ fn destroy_texture(device: u64, texture: &Texture) {
     }
     destroy_views(device, &texture.views);
     destroy_views(device, &texture.storage_views);
-    shim::shim_destroy_image(device, texture.native.image, texture.native.view, texture.native.allocation);
+    shim::shim_destroy_image(device, texture.image.handle(), texture.view, texture.allocation);
 }
 
 fn destroy_views(device: u64, views: &Vec<u64>) {
@@ -356,7 +360,9 @@ fn desc_of(image: &SurfaceImage) -> TextureDesc {
     TextureDesc::flat(image.width, image.height, format)
 }
 
-fn presentation_of(texture: &Texture) -> Presentation {
+fn presentation_of(texture: &Texture) -> Presentation
+    ensures { (result.acquired.slot ≡ texture.now.image.slot) × (result.drawn.slot ≡ texture.now.image.slot) }
+{
     match texture.presentation {
         Some(presentation) => presentation,
         None => panic!("this texture isn't a surface's"),
@@ -379,9 +385,6 @@ impl Device for VulkanDevice {
     type Surface = VulkanSurface;
     type Pool = VulkanPool;
 
-    // No contract says what Vulkan's semaphores do, so that they count is trusted, as all of the shim is.
-    ghost Passed = { λ _ _ _. ⊤ };
-    ghost Described = { λ _ _ _. ⊤ };
     ghost Serves = { λ queue pool. pool.queue ≡ specs.queue_index queue };
 
     fn capabilities(&self) -> Capabilities {
@@ -410,15 +413,21 @@ impl Device for VulkanDevice {
         }
         let mut made = NativeBuffer { buffer: 0, allocation: 0, address: 0 };
         check(shim::shim_create_buffer(self.shared.device, desc.size, desc.host_visible, &mut made))?;
-        self.shared.buffers.set(slot, Buffer { native: made, size: desc.size });
+        self.shared.buffers.put(Buffer {
+            object: Object::new(made.buffer, slot),
+            allocation: made.allocation,
+            address: made.address,
+            size: desc.size,
+        });
         Ok(())
     }
 
-    fn create_texture(&self, slot: u32, desc: &TextureDesc) -> Result<(), DeviceError> {
+    fn create_texture(&self, slot: u32, desc: &TextureDesc) -> Result<Described, DeviceError> {
         let device = self.shared.device;
         if !self.shared.can.allows_texture(desc) {
             return Err(DeviceError::Refused);
         }
+        let aspect = lowering::aspect(desc.format);
         let image = ImageDesc {
             kind: lowering::image_kind(desc.kind),
             width: desc.width,
@@ -429,7 +438,7 @@ impl Device for VulkanDevice {
             samples: desc.samples,
             format: lowering::format(desc.format),
             usage: lowering::image_usage(desc.format, desc.storage),
-            aspect: lowering::aspect(desc.format),
+            aspect,
         };
         let mut native = NativeImage { image: 0, view: 0, allocation: 0 };
         check(shim::shim_create_image(device, &image, &mut native))?;
@@ -448,14 +457,22 @@ impl Device for VulkanDevice {
                 return Err(error);
             }
         };
-        shim::shim_write_sampled_image(device, slot, native.view);
-        self.shared.textures.set(slot, Texture { native, desc: *desc, views, storage_views, presentation: None });
-        Ok(())
+        let described = reports::write_sampled_image(device, slot, native.view);
+        self.shared.textures.put(Texture {
+            image: Object::image(native.image, slot, aspect),
+            view: native.view,
+            allocation: native.allocation,
+            desc: *desc,
+            views,
+            storage_views,
+            presentation: None,
+        });
+        Ok(described)
     }
 
     fn destroy_buffer(&self, slot: u32) {
         if let Some(buffer) = self.shared.buffers.take(slot) {
-            shim::shim_destroy_buffer(self.shared.device, buffer.native.buffer, buffer.native.allocation);
+            shim::shim_destroy_buffer(self.shared.device, buffer.object.handle(), buffer.allocation);
         }
     }
 
@@ -466,23 +483,22 @@ impl Device for VulkanDevice {
         }
     }
 
-    fn create_sampler(&self, slot: u32, desc: &SamplerDesc) -> Result<(), DeviceError> {
-        let mut made = 0;
+    fn create_sampler(&self, slot: u32, desc: &SamplerDesc) -> Result<Described, DeviceError> {
         let native = lowering::sampler(desc, self.shared.can.max_anisotropy);
-        check(shim::shim_create_sampler(self.shared.device, slot, &native, &mut made))?;
-        self.shared.samplers.set(slot, made);
-        Ok(())
+        let (sampler, described) = reports::create_sampler(self.shared.device, slot, &native)?;
+        self.shared.samplers.put(sampler);
+        Ok(described)
     }
 
     fn destroy_sampler(&self, slot: u32) {
         if let Some(sampler) = self.shared.samplers.take(slot) {
-            shim::shim_destroy_sampler(self.shared.device, sampler);
+            shim::shim_destroy_sampler(self.shared.device, sampler.handle());
         }
     }
 
-    fn write_storage_image(&self, slot: u32, texture: u32, mip: u32) {
+    fn write_storage_image(&self, slot: u32, texture: u32, mip: u32) -> Described {
         match self.shared.textures.get(texture).storage_views.get(mip as usize) {
-            Some(view) => shim::shim_write_storage_image(self.shared.device, slot, *view),
+            Some(view) => reports::write_storage_image(self.shared.device, slot, *view),
             None => panic!("shaders can't write this texture, or it has no such mip"),
         }
     }
@@ -490,7 +506,7 @@ impl Device for VulkanDevice {
     fn create_compute_pipeline(&self, slot: u32, code: &[u32]) -> Result<(), DeviceError> {
         let mut made = 0;
         check(shim::shim_create_compute_pipeline(self.shared.device, code, &mut made))?;
-        self.shared.compute_pipelines.set(slot, made);
+        self.shared.compute_pipelines.put(Object::new(made, slot));
         Ok(())
     }
 
@@ -507,26 +523,26 @@ impl Device for VulkanDevice {
         let mut made = 0;
         let device = self.shared.device;
         check(shim::shim_create_graphics_pipeline(device, desc.vertex, fragment, &colors, &state, &mut made))?;
-        self.shared.graphics_pipelines.set(slot, made);
+        self.shared.graphics_pipelines.put(Object::new(made, slot));
         Ok(())
     }
 
     fn destroy_compute_pipeline(&self, slot: u32) {
         if let Some(pipeline) = self.shared.compute_pipelines.take(slot) {
-            shim::shim_destroy_pipeline(self.shared.device, pipeline);
+            shim::shim_destroy_pipeline(self.shared.device, pipeline.handle());
         }
     }
 
     fn destroy_graphics_pipeline(&self, slot: u32) {
         if let Some(pipeline) = self.shared.graphics_pipelines.take(slot) {
-            shim::shim_destroy_pipeline(self.shared.device, pipeline);
+            shim::shim_destroy_pipeline(self.shared.device, pipeline.handle());
         }
     }
 
     fn create_timeline(&self, slot: u32) -> Result<(), DeviceError> {
         let mut made = 0;
         check(shim::shim_create_timeline(self.shared.device, &mut made))?;
-        self.shared.timelines.set(slot, made);
+        self.shared.timelines.put(Object::new(made, slot));
         Ok(())
     }
 
@@ -535,7 +551,7 @@ impl Device for VulkanDevice {
         if !buffer.has(offset, bytes.len() as u64) {
             return Err(DeviceError::Refused);
         }
-        check(shim::shim_write_buffer(self.shared.device, buffer.native.allocation, offset, bytes))
+        check(shim::shim_write_buffer(self.shared.device, buffer.allocation, offset, bytes))
     }
 
     fn read_buffer(&self, slot: u32, offset: u64, bytes: &mut [u8]) -> Result<(), DeviceError> {
@@ -543,11 +559,11 @@ impl Device for VulkanDevice {
         if !buffer.has(offset, bytes.len() as u64) {
             return Err(DeviceError::Refused);
         }
-        check(shim::shim_read_buffer(self.shared.device, buffer.native.allocation, offset, bytes))
+        check(shim::shim_read_buffer(self.shared.device, buffer.allocation, offset, bytes))
     }
 
     fn buffer_address(&self, slot: u32) -> u64 {
-        self.shared.buffers.get(slot).native.address
+        self.shared.buffers.get(slot).address
     }
 
     fn create_pool(&self, queue: QueueKind) -> Result<VulkanPool, DeviceError> {
@@ -562,8 +578,14 @@ impl Device for VulkanDevice {
         pool.begin()
     }
 
-    fn submit(&self, queue: QueueKind, submission: Submission<VulkanList>) -> Result<(), DeviceError> {
+    fn submit(
+        &self,
+        log: &mut SubmissionLog<VulkanList>,
+        queue: QueueKind,
+        submission: Submission<VulkanList>,
+    ) -> Result<(), DeviceError> {
         let NativeSubmission { lists, waits, signals } = NativeSubmission::of(&self.shared, &submission)?;
+        log.note(queue, &submission)?;
         check(shim::shim_submit(self.shared.device, queue_index(queue), &lists, &waits, &signals))
     }
 
@@ -596,12 +618,18 @@ impl Device for VulkanDevice {
         let mut views = Vec::new();
         views.push(given.view);
         // Its passes can't sample it, so it has no descriptor.
-        self.shared.textures.set(slot, Texture {
-            native: NativeImage { image: given.image, view: given.view, allocation: 0 },
-            desc: desc_of(&given),
+        let desc = desc_of(&given);
+        self.shared.textures.put(Texture {
+            image: Object::image(given.image, slot, lowering::aspect(desc.format)),
+            view: given.view,
+            allocation: 0,
+            desc,
             views,
             storage_views: Vec::new(),
-            presentation: Some(Presentation { acquired: given.acquired, drawn: given.drawn }),
+            presentation: Some(Presentation {
+                acquired: Object::new(given.acquired, slot),
+                drawn: Object::new(given.drawn, slot),
+            }),
         });
         Ok(())
     }
@@ -610,15 +638,11 @@ impl Device for VulkanDevice {
         check_surface(shim::shim_present(self.shared.device, surface.surface))
     }
 
-    fn reached(&self, timeline: u32) -> Result<u64, DeviceError> {
-        let mut value = 0;
-        let native = self.shared.timelines.get(timeline);
-        check(shim::shim_timeline_value(self.shared.device, native, &mut value))?;
-        Ok(value)
+    fn reached(&self, timeline: u32) -> Result<Reached, DeviceError> {
+        reports::reached(self.shared.device, *self.shared.timelines.get(timeline))
     }
 
-    fn wait(&self, timeline: u32, value: u64) -> Result<(), DeviceError> {
-        let native = self.shared.timelines.get(timeline);
-        check(shim::shim_wait_timeline(self.shared.device, native, value, u64::MAX))
+    fn wait(&self, timeline: u32, value: u64) -> Result<Reached, DeviceError> {
+        reports::wait(self.shared.device, *self.shared.timelines.get(timeline), value)
     }
 }

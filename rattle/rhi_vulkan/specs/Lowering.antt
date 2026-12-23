@@ -3,7 +3,9 @@
 from RattleGenerated.Prelude use Bool, [], bit_and, bit_or, cond, eqb, false, not, true, ℕ, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
 from Rattle.rhi.types use
     CopyDst, CopySrc, DepthRead, DepthWrite, Present, RenderTarget, ShaderRead, ShaderReadWrite, ShaderWrite,
-    AsyncCompute, Graphics, Transfer, backend-QueueKind as QueueKind, command-Access as Access
+    AsyncCompute, Graphics, Transfer, backend-QueueKind as QueueKind, command-Access as Access,
+    resource-Format as Format
+from Rattle.rhi.specs use is_depth
 use Rattle.rhi_model.types as model
 from Rattle.rhi_model.types use stream-Layout as Layout
 from native.Bits use test_bit
@@ -51,6 +53,10 @@ layout model.ShaderReadOnly = 5
 layout model.CopySource = 6
 layout model.CopyDestination = 7
 layout model.Present = 1000001002
+
+-- `VkImageAspectFlagBits`
+abbrev pub aspect : Format → ℕ
+aspect format = cond (is_depth format) 2 1
 
 -- ---- What Vulkan has to be told
 

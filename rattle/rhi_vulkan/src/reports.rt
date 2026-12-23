@@ -1,0 +1,49 @@
+//! What Vulkan says that it has done, as evidence. As in `commands.rt`, no proof ties the evidence to the call beside it,
+//! so this file is trusted with the shim. Nothing else in the crate makes evidence.
+
+use rhi::backend::{BindlessTable, DeviceError};
+use rhi::evidence::{Described, Reached};
+
+use crate::shim::{self, check, NativeSampler, Object};
+
+ghost { from Rattle.rhi.specs use Describes, Passes, timeline_of_report };
+ghost { from Rattle.rhi.types use SampledImages, Samplers, StorageImages };
+
+pub fn reached(device: u64, timeline: Object) -> Result<Reached, DeviceError>
+    ensures { (it : _) → result ≡ Ok it → timeline_of_report it ≡ timeline.slot }
+{
+    let mut value = 0;
+    check(shim::shim_timeline_value(device, timeline.handle(), &mut value))?;
+    Ok(Reached::reported(timeline.slot(), value))
+}
+
+/// Blocks until the timeline is at the value or past it.
+pub fn wait(device: u64, timeline: Object, value: u64) -> Result<Reached, DeviceError>
+    ensures { (it : _) → result ≡ Ok it → Passes it timeline.slot value }
+{
+    check(shim::shim_wait_timeline(device, timeline.handle(), value, u64::MAX))?;
+    Ok(Reached::reported(timeline.slot(), value))
+}
+
+pub fn write_sampled_image(device: u64, slot: u32, view: u64) -> Described
+    ensures { Describes result SampledImages slot }
+{
+    shim::shim_write_sampled_image(device, slot, view);
+    Described::written(BindlessTable::SampledImages, slot)
+}
+
+pub fn write_storage_image(device: u64, slot: u32, view: u64) -> Described
+    ensures { Describes result StorageImages slot }
+{
+    shim::shim_write_storage_image(device, slot, view);
+    Described::written(BindlessTable::StorageImages, slot)
+}
+
+/// Makes a sampler and writes its descriptor.
+pub fn create_sampler(device: u64, slot: u32, desc: &NativeSampler) -> Result<(Object, Described), DeviceError>
+    ensures { (made : _) → result ≡ Ok made → ((made.0).slot ≡ slot) × Describes made.1 Samplers slot }
+{
+    let mut sampler = 0;
+    check(shim::shim_create_sampler(device, slot, desc, &mut sampler))?;
+    Ok((Object::new(sampler, slot), Described::written(BindlessTable::Samplers, slot)))
+}

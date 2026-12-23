@@ -68,9 +68,12 @@ typedef struct {
   uint32_t aspect;
 } ShimImageDesc;
 
-// An object, and what the caller knows it by, which nothing here reads.
 typedef struct {
-  uint64_t handle, slot;
+  uint64_t handle;
+  // What the caller knows it by, which nothing here reads.
+  uint32_t slot;
+  // An image's `VkImageAspectFlags`, or 0.
+  uint32_t aspect;
 } ShimObject;
 
 typedef struct {
@@ -82,8 +85,7 @@ typedef struct {
   ShimObject image;
   uint64_t source_stages, source_access, destination_stages, destination_access;
   uint32_t old_layout, new_layout;
-  uint32_t aspect, first_mip, mips, first_layer, layers;
-  uint32_t reserved;
+  uint32_t first_mip, mips, first_layer, layers;
 } ShimImageBarrier;
 
 typedef struct {
@@ -98,9 +100,8 @@ typedef struct {
 typedef struct {
   ShimObject buffer, image;
   uint64_t buffer_offset;
-  uint32_t aspect, mip, layer;
+  uint32_t mip, layer;
   uint32_t origin[3], size[3];
-  uint32_t reserved;
 } ShimImageCopy;
 
 // The numbers are those of Vulkan's enums.

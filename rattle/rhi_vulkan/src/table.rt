@@ -1,51 +1,119 @@
-//! Vulkan's objects by slot. Each slot has its own lock, so that recording on many threads doesn't contend.
+//! Vulkan's objects by slot. Each slot has its own lock, so that recording on many threads contends only for what the
+//! threads share, and then just for as long as it takes to count a reference.
 
-use std::sync::RwLock;
+use std::cell::HasKey;
+use std::sync::{Arc, KeyedMutex};
 use std::vec::Vec;
 
-#[derive(Drop)]
-pub struct Table<T> {
-    slots: Vec<RwLock<Option<T>>>,
+use crate::shim::Object;
+
+/// What knows the slot that it was made for.
+pub trait Slotted {
+    ghost slot_of: { Self → ℕ };
+
+    fn slot(&self) -> u32
+        ensures { result ≡ slot_of self.now };
 }
 
-impl<T: Clone + Drop> Table<T> {
+impl Slotted for Object {
+    ghost slot_of = { λ it. it.slot };
+
+    fn slot(&self) -> u32 {
+        Object::slot(self)
+    }
+}
+
+/// What a slot holds, which can only be something that was made for it.
+#[derive(Drop)]
+#[keyed_by(Slotted)]
+struct Place<T: Slotted> {
+    slot: u32,
+    object: Option<Arc<T>>,
+    ghost own: { (it : _) → object ≡ Some it → T-Slotted.slot_of it ≡ slot },
+}
+
+/// The lock keeps the slot the same, whatever is put there or taken out.
+impl<T: Slotted> HasKey for Place<T> {
+    ghost Key = { ℕ };
+    ghost key = { λ place. place.slot };
+}
+
+#[derive(Drop)]
+#[keyed_by(Slotted)]
+pub struct Table<T: Slotted> {
+    places: Vec<KeyedMutex<Place<T>>>,
+    ghost in_order: { specs.AreInOrder (λ place. place.first.slot) places },
+}
+
+impl<T: Slotted + Drop> Table<T> {
     pub fn new(capacity: u32) -> Table<T> {
-        let mut slots = Vec::new();
-        for _slot in 0..capacity {
-            slots.push(RwLock::new(None));
+        let mut places = Vec::new();
+        for slot in 0..capacity {
+            places.push(KeyedMutex::new(Place { slot, object: None }));
         }
-        Table { slots }
+        Table { places }
     }
 
-    fn slot(&self, slot: u32) -> &RwLock<Option<T>> {
-        match self.slots.get(slot as usize) {
-            Some(slot) => slot,
+    fn at(&self, slot: u32) -> &KeyedMutex<Place<T>>
+        ensures { (result.now.first).slot ≡ slot }
+    {
+        match self.places.get(slot as usize) {
+            Some(place) => place,
             None => panic!("this slot is past the table's capacity"),
         }
     }
 
-    pub fn set(&self, slot: u32, object: T) {
-        *self.slot(slot).write() = Some(object);
+    /// Puts the object in its slot.
+    pub fn put(&self, object: T) {
+        let slot = object.slot();
+        let object = Arc::new(object);
+        self.at(slot).with(move |place: &mut Place<T>|
+            requires { T-Slotted.slot_of object ≡ place.old.slot }
+            ensures { place.new.slot ≡ place.old.slot }
+        {
+            place.object = Some(object);
+        });
     }
 
-    pub fn get(&self, slot: u32) -> T {
-        match self.slot(slot).read().as_ref() {
-            Some(object) => object.clone(),
+    pub fn get(&self, slot: u32) -> Arc<T>
+        ensures { T-Slotted.slot_of result ≡ slot }
+    {
+        let object = self.at(slot).with(|place: &mut Place<T>| -> Option<Arc<T>>
+            ensures kept { place.new.slot ≡ place.old.slot }
+            ensures own { (it : _) → result ≡ Some it → T-Slotted.slot_of it ≡ place.old.slot }
+        {
+            place.object.clone()
+        });
+        match object {
+            Some(object) => object,
             None => panic!("this slot has no object"),
         }
     }
 
-    pub fn take(&self, slot: u32) -> Option<T> {
-        self.slot(slot).write().take()
+    pub fn take(&self, slot: u32) -> Option<Arc<T>>
+        ensures { (it : _) → result ≡ Some it → T-Slotted.slot_of it ≡ slot }
+    {
+        take_from(self.at(slot))
     }
 
-    pub fn take_all(&self) -> Vec<T> {
+    pub fn take_all(&self) -> Vec<Arc<T>> {
         let mut all = Vec::new();
-        for slot in &self.slots {
-            if let Some(object) = slot.write().take() {
+        for place in &self.places {
+            if let Some(object) = take_from(place) {
                 all.push(object);
             }
         }
         all
     }
+}
+
+fn take_from<T: Slotted + Drop>(place: &KeyedMutex<Place<T>>) -> Option<Arc<T>>
+    ensures { (it : _) → result ≡ Some it → T-Slotted.slot_of it ≡ (place.now.first).slot }
+{
+    place.with(|place: &mut Place<T>| -> Option<Arc<T>>
+        ensures kept { place.new.slot ≡ place.old.slot }
+        ensures own { (it : _) → result ≡ Some it → T-Slotted.slot_of it ≡ place.old.slot }
+    {
+        place.object.take()
+    })
 }

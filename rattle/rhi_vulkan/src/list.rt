@@ -73,11 +73,11 @@ impl VulkanList {
     fn buffer(&self, range: BufferRange) -> Object
         ensures { result.slot ≡ range.buffer.key.index }
     {
-        let (object, buffer) = self.shared.buffer(range.buffer.key.index);
+        let buffer = self.shared.buffers.get(range.buffer.key.index);
         if !buffer.has(range.offset, range.size) {
             panic!("the range goes past the buffer's end");
         }
-        object
+        buffer.object
     }
 
     fn attachment(&self, from: &Attachment, use_as: Access) -> shim::Attachment {
@@ -106,7 +106,7 @@ impl VulkanList {
     fn image_copy(&self, buffer: BufferRange, region: &TextureRegion) -> ImageCopy
         ensures { specs.commands.CopiesBetween buffer region.now result }
     {
-        let (image, texture) = self.shared.texture(region.view.texture.key.index);
+        let texture = self.shared.textures.get(region.view.texture.key.index);
         if !texture.has(region) {
             panic!("the region goes past the texture's edge");
         }
@@ -115,25 +115,35 @@ impl VulkanList {
         }
         ImageCopy {
             buffer: self.buffer(buffer),
-            image,
+            image: texture.image,
             buffer_offset: buffer.offset,
-            aspect: lowering::aspect(texture.desc.format),
             mip: region.view.mip,
             layer: region.view.layer,
             origin: region.origin,
             size: region.size,
-            reserved: 0,
         }
     }
 }
 
-fn length_of(range: &Range<u32>) -> u32 {
+fn length_of(range: &Range<u32>) -> u32
+    ensures { result ≡ range.now.end - range.now.start }
+{
     range.end.saturating_sub(range.start)
+}
+
+fn is_wide(format: IndexFormat) -> bool
+    ensures { result ≡ specs.commands.is_wide format }
+{
+    match format {
+        IndexFormat::U16 => false,
+        IndexFormat::U32 => true,
+    }
 }
 
 impl CommandList for VulkanList {
     ghost Fresh = { λ queue list. Holds list.commands [ Begin (specs.queue_index queue) ] };
     ghost Adds = { λ before steps after. specs.commands.Adds before.commands steps after.commands };
+    ghost Does = { λ before call after. specs.commands.Does before.commands call after.commands };
 
     fn begin_rendering(&mut self, desc: &RenderingDesc) {
         let mut colors = Vec::new();
@@ -168,18 +178,17 @@ impl CommandList for VulkanList {
     }
 
     fn set_graphics_pipeline(&mut self, pipeline: Handle<GraphicsPipeline>) {
-        let native = self.shared.graphics_pipelines.get(pipeline.key.index);
+        let native = *self.shared.graphics_pipelines.get(pipeline.key.index);
         self.commands.bind_pipeline(false, native);
     }
 
     fn set_compute_pipeline(&mut self, pipeline: Handle<ComputePipeline>) {
-        let native = self.shared.compute_pipelines.get(pipeline.key.index);
+        let native = *self.shared.compute_pipelines.get(pipeline.key.index);
         self.commands.bind_pipeline(true, native);
     }
 
     fn set_index_buffer(&mut self, indices: BufferRange, format: IndexFormat) {
-        let wide = format == IndexFormat::U32;
-        self.commands.bind_index_buffer(self.buffer(indices).handle(), indices.offset, wide);
+        self.commands.bind_index_buffer(self.buffer(indices), indices.offset, is_wide(format));
     }
 
     fn push_constants(&mut self, bytes: &[u8]) {
@@ -198,9 +207,9 @@ impl CommandList for VulkanList {
 
     fn draw_indexed_indirect_count(&mut self, args: BufferRange, count: BufferRange, max: u32) {
         self.commands.draw_indexed_indirect_count(
-            self.buffer(args).handle(),
+            self.buffer(args),
             args.offset,
-            self.buffer(count).handle(),
+            self.buffer(count),
             count.offset,
             max,
         );
@@ -211,7 +220,7 @@ impl CommandList for VulkanList {
     }
 
     fn dispatch_indirect(&mut self, args: BufferRange) {
-        self.commands.dispatch_indirect(self.buffer(args).handle(), args.offset);
+        self.commands.dispatch_indirect(self.buffer(args), args.offset);
     }
 
     fn copy_buffer(&mut self, source: BufferRange, destination: BufferRange) {
@@ -248,28 +257,25 @@ impl CommandList for VulkanList {
             let destination_access = lowering::accesses(meant.destination_access);
             match barrier.resource {
                 ResourceRange::Buffer(buffer) => buffers.push(BufferBarrier {
-                    buffer: self.shared.buffer(buffer.key.index).0,
+                    buffer: self.shared.buffers.get(buffer.key.index).object,
                     source_stages,
                     source_access,
                     destination_stages,
                     destination_access,
                 }),
                 ResourceRange::Texture(range) => {
-                    let (image, texture) = self.shared.texture(range.texture.key.index);
                     images.push(ImageBarrier {
-                        image,
+                        image: self.shared.textures.get(range.texture.key.index).image,
                         source_stages,
                         source_access,
                         destination_stages,
                         destination_access,
                         old_layout: lowering::layout(rhi_semantics::meaning(barrier.before).layout),
                         new_layout: lowering::layout(rhi_semantics::meaning(barrier.after).layout),
-                        aspect: lowering::aspect(texture.desc.format),
                         first_mip: range.first_mip,
                         mips: range.mips,
                         first_layer: range.first_layer,
                         layers: range.layers,
-                        reserved: 0,
                     });
                 }
             }

@@ -18,6 +18,7 @@ use std::vec::Vec;
 
 use rhi::backend::{Backend, Device, OpenOptions, QueueKind, Signal, Submission, Wait, WaitScope};
 use rhi::command::{Access, Barrier, CommandList, Stages, TextureRegion, TextureView, Use, PUSH_CONSTANT_BYTES};
+use rhi::evidence::SubmissionLog;
 use rhi::resource::{Buffer, BufferDesc, BufferRange, Format, Handle, ResourceRange, Texture, TextureDesc, TextureRange};
 use rhi::slots::Key;
 use rhi_null::Null;
@@ -251,6 +252,7 @@ struct Player<D: Device> {
     device: D,
     /// The last value of each queue's timeline.
     signalled: [u64; 3],
+    log: SubmissionLog<D::List>,
 }
 
 impl<D: Device> Player<D> {
@@ -259,7 +261,7 @@ impl<D: Device> Player<D> {
         for timeline in 0..QUEUES.len() {
             device.create_timeline(timeline as u32).expect("the device has timelines");
         }
-        Player { device, signalled: [0; 3] }
+        Player { device, signalled: [0; 3], log: SubmissionLog::new() }
     }
 
     fn submit(&mut self, queue: usize, lists: Vec<D::List>, waits: bool) {
@@ -273,7 +275,7 @@ impl<D: Device> Player<D> {
         self.signalled[queue] += 1;
         let signals = vec![Signal { timeline: queue as u32, value: self.signalled[queue] }];
         let submission = Submission { lists, waits: others, signals, acquired: Vec::new(), presented: Vec::new() };
-        self.device.submit(QUEUES[queue], submission).expect("the device takes the submission");
+        self.device.submit(&mut self.log, QUEUES[queue], submission).expect("the device takes the submission");
     }
 
     fn wait_for_all(&self) {

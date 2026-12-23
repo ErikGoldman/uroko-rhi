@@ -53,8 +53,10 @@ list-impl-CommandList-for-NullList-begin_rendering-returns known =
 
 pub list-impl-CommandList-for-NullList-draw_indexed_indirect_count-returns {𝓁}
     : list-impl-CommandList-for-NullList-draw_indexed_indirect_count-returns-goal {𝓁}
-list-impl-CommandList-for-NullList-draw_indexed_indirect_count-returns known =
-    touches_more (touches_more known.read_indices.ensures.value known.touch.ensures.some) known.touch-2.ensures.some
+list-impl-CommandList-for-NullList-draw_indexed_indirect_count-returns known = record {
+  touches = touches_more (touches_more known.read_indices.ensures.value known.touch.ensures.some) known.touch-2.ensures.some;
+  does = tt;
+}
 
 pub list-impl-CommandList-for-NullList-declare_shader_access-loop-used-preserved {𝓁}
     : list-impl-CommandList-for-NullList-declare_shader_access-loop-used-preserved-goal {𝓁}

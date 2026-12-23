@@ -1,12 +1,15 @@
 -- No two commands are written alike, so the ghost record says exactly which were recorded.
 
-from RattleGenerated.Prelude use List, [], refl, ℕ, ◌∷◌, ◌≡◌
+from RattleGenerated.Prelude use Bool, List, [], false, refl, true, ℕ, ◌∷◌, ◌≡◌
 from Rattle.rhi_vulkan.specs.Commands use
-    Begin, Command, CopyBuffer, CopyBufferToImage, CopyImageToBuffer, PipelineBarrier, Work, numbers,
-    write_buffer_barrier, write_buffer_copy, write_image_barrier, write_image_copy, write_object, written
+    Begin, BindIndexBuffer, BindPipeline, Command, CopyBuffer, CopyBufferToImage, CopyImageToBuffer, Dispatch,
+    DispatchIndirect, Draw, DrawIndexed, DrawIndexedIndirectCount, PipelineBarrier, SetScissor, Work, numbers,
+    write_buffer_barrier, write_buffer_copy, write_flag, write_image_barrier, write_image_copy, write_object, write_signed,
+    written
 from Rattle.rhi_vulkan.types use
     commands-BufferCopy as BufferCopy, shim-BufferBarrier as BufferBarrier, shim-ImageBarrier as ImageBarrier,
     shim-ImageCopy as ImageCopy, shim-Object as Object
+from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleOwnership.Model use Model, left_of, listed, number, number_of, pair, right_of
 from std.List use map
 from std.Path use ap, ◌∙◌
@@ -43,6 +46,18 @@ image_copy_same a b alike =
     let size : a.size ≡ b.size = numbers_same _ _ (ap right_of places) in
     grind only (alike, origin, size)
 
+flag_same : (a b : Bool) → write_flag a ≡ write_flag b → a ≡ b
+flag_same false false _ = refl
+flag_same true true _ = refl
+flag_same false true alike = absurd (grind only alike)
+flag_same true false alike = absurd (grind only alike)
+
+signed_same : (a b : ℤ) → write_signed a ≡ write_signed b → a ≡ b
+signed_same (pos _) (pos _) alike = grind only alike
+signed_same (negsuc _) (negsuc _) alike = grind only alike
+signed_same (pos _) (negsuc _) alike = absurd (grind only alike)
+signed_same (negsuc _) (pos _) alike = absurd (grind only alike)
+
 pub written_same : (a b : Command) → written a ≡ written b → a ≡ b
 written_same (Begin _) (Begin _) alike = grind only (alike)
 written_same (PipelineBarrier buffers images) (PipelineBarrier buffers' images') alike =
@@ -57,4 +72,17 @@ written_same (CopyBufferToImage a) (CopyBufferToImage b) alike =
 written_same (CopyImageToBuffer a) (CopyImageToBuffer b) alike =
     ap CopyImageToBuffer (image_copy_same a b (ap right_of alike))
 written_same Work Work _ = refl
+written_same (SetScissor _ _ _ _) (SetScissor _ _ _ _) alike = grind only (alike)
+written_same (BindPipeline compute pipeline) (BindPipeline compute' pipeline') alike =
+    grind only (flag_same compute compute' (ap (λ m. left_of (right_of m)) alike),
+      object_same pipeline pipeline' (ap (λ m. right_of (right_of m)) alike))
+written_same (BindIndexBuffer buffer _ wide) (BindIndexBuffer buffer' _ wide') alike =
+    grind only (alike, object_same buffer buffer' (ap (λ m. left_of (right_of m)) alike),
+      flag_same wide wide' (ap (λ m. right_of (right_of (right_of m))) alike))
+written_same (Draw _ _ _ _) (Draw _ _ _ _) alike = grind only (alike)
+written_same (DrawIndexed _ _ base _ _) (DrawIndexed _ _ base' _ _) alike =
+    grind only (alike, signed_same base base' (ap (λ m. left_of (right_of m)) alike))
+written_same (DrawIndexedIndirectCount _ _ _ _ _) (DrawIndexedIndirectCount _ _ _ _ _) alike = grind only (alike)
+written_same (Dispatch groups) (Dispatch groups') alike = ap Dispatch (numbers_same groups groups' (ap right_of alike))
+written_same (DispatchIndirect _ _) (DispatchIndirect _ _) alike = grind only (alike)
 written_same a b alike = absurd (grind only (alike))

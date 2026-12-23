@@ -140,6 +140,8 @@ pub trait CommandList {
     ghost Fresh: { types.backend-QueueKind → Self → Type 0 };
     /// That recording the steps took the list from the first state to the second.
     ghost Adds: { (before : Self) → List specs.Step → (after : Self) → Type 0 };
+    /// That recording this call, with these arguments, took the list from the first state to the second.
+    ghost Does: { (before : Self) → specs.Call → (after : Self) → Type 0 };
 
     /// The viewport and the scissor are the whole area until they are set.
     fn begin_rendering(&mut self, desc: &RenderingDesc)
@@ -149,44 +151,56 @@ pub trait CommandList {
     fn set_viewport(&mut self, viewport: &Viewport)
         ensures { specs.Touches Adds self.old self.new };
     fn set_scissor(&mut self, scissor: &Scissor)
-        ensures { specs.Touches Adds self.old self.new };
+        ensures touches { specs.Touches Adds self.old self.new }
+        ensures does { Does self.old (specs.SetScissor scissor.now) self.new };
     fn set_graphics_pipeline(&mut self, pipeline: Handle<GraphicsPipeline>)
-        ensures { specs.Touches Adds self.old self.new };
+        ensures touches { specs.Touches Adds self.old self.new }
+        ensures does { Does self.old (specs.SetGraphicsPipeline pipeline.key) self.new };
     fn set_compute_pipeline(&mut self, pipeline: Handle<ComputePipeline>)
-        ensures { specs.Touches Adds self.old self.new };
+        ensures touches { specs.Touches Adds self.old self.new }
+        ensures does { Does self.old (specs.SetComputePipeline pipeline.key) self.new };
     fn set_index_buffer(&mut self, indices: BufferRange, format: IndexFormat)
-        ensures { specs.Touches Adds self.old self.new };
+        ensures touches { specs.Touches Adds self.old self.new }
+        ensures does { Does self.old (specs.SetIndexBuffer indices format) self.new };
     /// At most `PUSH_CONSTANT_BYTES`.
     fn push_constants(&mut self, bytes: &[u8])
         requires { length bytes.now ≤ 128 }
         ensures { specs.Touches Adds self.old self.new };
     fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>)
-        ensures { specs.Touches Adds self.old self.new };
+        ensures touches { specs.Touches Adds self.old self.new }
+        ensures does { Does self.old (specs.Draw vertices instances) self.new };
     /// `base` is added to each index.
     fn draw_indexed(&mut self, indices: Range<u32>, base: i32, instances: Range<u32>)
-        ensures { specs.Touches Adds self.old self.new };
+        ensures touches { specs.Touches Adds self.old self.new }
+        ensures does { Does self.old (specs.DrawIndexed indices base instances) self.new };
     fn draw_indexed_indirect_count(&mut self, args: BufferRange, count: BufferRange, max: u32)
-        ensures { specs.Touches Adds self.old self.new };
+        ensures touches { specs.Touches Adds self.old self.new }
+        ensures does { Does self.old (specs.DrawIndexedIndirectCount args count max) self.new };
     fn dispatch(&mut self, groups: [u32; 3])
-        ensures { specs.Touches Adds self.old self.new };
+        ensures touches { specs.Touches Adds self.old self.new }
+        ensures does { Does self.old (specs.Dispatch groups) self.new };
     fn dispatch_indirect(&mut self, args: BufferRange)
-        ensures { specs.Touches Adds self.old self.new };
+        ensures touches { specs.Touches Adds self.old self.new }
+        ensures does { Does self.old (specs.DispatchIndirect args) self.new };
     fn copy_buffer(&mut self, source: BufferRange, destination: BufferRange)
-        ensures {
+        ensures touches {
             Adds self.old
               (specs.copies (specs.buffer_use source types.CopySrc) (specs.buffer_use destination types.CopyDst)) self.new
-        };
+        }
+        ensures does { Does self.old (specs.CopyBuffer source destination) self.new };
     /// The buffer has `Format::copy_bytes` bytes for the region.
     fn copy_buffer_to_texture(&mut self, source: BufferRange, destination: &TextureRegion)
-        ensures {
+        ensures touches {
             Adds self.old
               (specs.copies (specs.buffer_use source types.CopySrc) (specs.view_use destination.now.view types.CopyDst)) self.new
-        };
+        }
+        ensures does { Does self.old (specs.CopyBufferToTexture source destination.now) self.new };
     fn copy_texture_to_buffer(&mut self, source: &TextureRegion, destination: BufferRange)
-        ensures {
+        ensures touches {
             Adds self.old
               (specs.copies (specs.view_use source.now.view types.CopySrc) (specs.buffer_use destination types.CopyDst)) self.new
-        };
+        }
+        ensures does { Does self.old (specs.CopyTextureToBuffer source.now destination) self.new };
     fn barrier(&mut self, barriers: &[Barrier])
         ensures { Adds self.old (specs.synced barriers.now) self.new };
     /// Says what the shaders of the draws and dispatches up to the next barrier may touch, for the model to check.

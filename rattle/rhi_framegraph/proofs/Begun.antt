@@ -8,7 +8,8 @@ from Rattle.core.specs.Traits.Clone use all_equal, same
 from Rattle.rhi.types use Transfer
 from Rattle.rhi_framegraph.crate.needs use
     frames-impl-Frames-D-begin-loop-upload-init-goal, frames-impl-Frames-D-begin-loop-upload-preserved-goal,
-    frames-impl-Frames-D-begin-returns-goal
+    frames-impl-Frames-D-begin-returns-goal, frames-impl-Frames-D-begin-split-requires-goal
+from Rattle.rhi_framegraph.specs.Lemmas.Leading use uploads_lead
 from Rattle.rhi_framegraph.specs use Plans, upload_passes, upload_uses
 from Rattle.std.contracts use collections-vec_deque-VecDeque-read-Hidden
 from std.List use append-nil, append_assoc
@@ -56,3 +57,17 @@ frames-impl-Frames-D-begin-returns generics known begun is =
             known.in-Ok.field-0) (sym planner)
           (subst (λ p. Plans known.borrow-apply_changes.new.planner p known.in-Ok.field-0 known.borrow-plan.new)
             (passes ∙ ap (λ l. l ++ known.args.passes.now) all_are) plans)))
+
+pub frames-impl-Frames-D-begin-split-requires {𝓁}
+    : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → frames-impl-Frames-D-begin-split-requires-goal {𝓁}
+frames-impl-Frames-D-begin-split-requires generics known =
+    let (clones, are_clones, all_is) = known.extend_from_slice.ensures.value in
+    let over : known.loop-upload.upload-iterator ≡ [] = grind only (known.next.ensures.value, known.in-None.is) in
+    let all_are : known.loop-upload.all ≡ upload_passes known.replace-uploads.result =
+      sym (append-nil known.loop-upload.all) ∙ ap (λ l. known.loop-upload.all ++ upload_passes l) (sym over)
+        ∙ known.loop-upload.invariant ∙ ap upload_passes (sym known.replace-uploads.ensures.value) in
+    let same_list : known.deref.result.now ≡ known.borrow-extend_from_slice.new = grind only (known.deref.ensures.value) in
+    uploads_lead known.replace-uploads.result clones
+      (subst (λ p. Plans known.borrow-apply_changes.new.planner p known.in-Ok.field-0 known.borrow-plan.new)
+        (same_list ∙ all_is ∙ ap (λ l. l ++ clones) all_are)
+        (known.plan.ensures.planned known.in-Ok.field-0 known.in-Ok.is)).0

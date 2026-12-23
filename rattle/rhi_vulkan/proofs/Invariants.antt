@@ -1,17 +1,29 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from RattleGenerated.Prelude use [], ◌++◌, ◌≡◌, ◌∷◌
+from RattleGenerated.Prelude use [], length, ◌++◌, ◌≡◌, ◌∷◌
 from Rattle.rhi_vulkan.crate.given use
     commands-extended-given, commands-impl-CommandBuffer-barriers-given, commands-impl-CommandBuffer-begin-given,
     commands-impl-CommandBuffer-copy_buffer-given, commands-impl-CommandBuffer-copy_buffer_to_image-given,
     commands-impl-CommandBuffer-copy_image_to_buffer-given, commands-impl-CommandBuffer-note-given,
+    commands-impl-CommandBuffer-set_scissor-given,
+    commands-impl-CommandBuffer-bind_pipeline-given,
+    commands-impl-CommandBuffer-bind_index_buffer-given,
+    commands-impl-CommandBuffer-draw-given,
+    commands-impl-CommandBuffer-draw_indexed-given,
+    commands-impl-CommandBuffer-draw_indexed_indirect_count-given,
+    commands-impl-CommandBuffer-dispatch-given,
+    commands-impl-CommandBuffer-dispatch_indirect-given,
     commands-impl-CommandBuffer-note_work-given, list-impl-CommandList-for-VulkanList-barrier-given,
-    submission-impl-NativeSubmission-of-given
+    submission-impl-NativeSubmission-of-given, table-impl-Table-T-new-given
 from Rattle.rhi_vulkan.specs.Commands use
-    Begin, CopyBuffer, CopyBufferToImage, CopyImageToBuffer, PipelineBarrier, Work, buffer_told, buffers_wanted,
+    Begin, BindIndexBuffer, BindPipeline, CopyBuffer, CopyBufferToImage, CopyImageToBuffer, Dispatch, DispatchIndirect,
+    Draw, DrawIndexed, DrawIndexedIndirectCount, PipelineBarrier, SetScissor, Work, buffer_told, buffers_wanted,
     image_told, images_wanted, written
 from Rattle.rhi_vulkan.specs.Submission use everything, handle_of, point_told, signal_wanted, wait_wanted
+from Rattle.rhi_vulkan.specs.Tables use AreInOrder
+from Rattle.std.contracts use
+    sync-keyed_mutex-KeyedMutex-kept_invariants-Hidden, sync-keyed_mutex-KeyedMutex-read-Hidden
 from RattleOwnership.Model use listed, unlisted
 from std.List use map
 
@@ -59,7 +71,54 @@ commands-impl-CommandBuffer-copy_image_to_buffer = record {
   note-ghosts = λ args. record { command = CopyImageToBuffer args.copy };
 }
 
+abbrev pub commands-impl-CommandBuffer-set_scissor {𝓁} : commands-impl-CommandBuffer-set_scissor-given {𝓁}
+commands-impl-CommandBuffer-set_scissor = record {
+  note-ghosts = λ args. record { command = SetScissor args.left args.top args.width args.height };
+}
+
+abbrev pub commands-impl-CommandBuffer-bind_pipeline {𝓁} : commands-impl-CommandBuffer-bind_pipeline-given {𝓁}
+commands-impl-CommandBuffer-bind_pipeline = record {
+  note-ghosts = λ args. record { command = BindPipeline args.compute args.pipeline };
+}
+
+abbrev pub commands-impl-CommandBuffer-bind_index_buffer {𝓁} : commands-impl-CommandBuffer-bind_index_buffer-given {𝓁}
+commands-impl-CommandBuffer-bind_index_buffer = record {
+  note-ghosts = λ args. record { command = BindIndexBuffer args.buffer args.offset args.wide };
+}
+
+abbrev pub commands-impl-CommandBuffer-draw {𝓁} : commands-impl-CommandBuffer-draw-given {𝓁}
+commands-impl-CommandBuffer-draw = record {
+  note-ghosts = λ args. record { command = Draw args.first_vertex args.vertices args.first_instance args.instances };
+}
+
+abbrev pub commands-impl-CommandBuffer-draw_indexed {𝓁} : commands-impl-CommandBuffer-draw_indexed-given {𝓁}
+commands-impl-CommandBuffer-draw_indexed = record {
+  note-ghosts = λ args. record { command = DrawIndexed args.first_index args.indices args.base args.first_instance args.instances };
+}
+
+abbrev pub commands-impl-CommandBuffer-draw_indexed_indirect_count {𝓁} : commands-impl-CommandBuffer-draw_indexed_indirect_count-given {𝓁}
+commands-impl-CommandBuffer-draw_indexed_indirect_count = record {
+  note-ghosts = λ args. record { command = DrawIndexedIndirectCount args.args args.args_offset args.count args.count_offset args.max };
+}
+
+abbrev pub commands-impl-CommandBuffer-dispatch {𝓁} : commands-impl-CommandBuffer-dispatch-given {𝓁}
+commands-impl-CommandBuffer-dispatch = record {
+  note-ghosts = λ args. record { command = Dispatch args.groups };
+}
+
+abbrev pub commands-impl-CommandBuffer-dispatch_indirect {𝓁} : commands-impl-CommandBuffer-dispatch_indirect-given {𝓁}
+commands-impl-CommandBuffer-dispatch_indirect = record {
+  note-ghosts = λ args. record { command = DispatchIndirect args.args args.offset };
+}
+
 -- ---- Loops
+
+abbrev pub table-impl-Table-T-new {𝓁} : ⦃the-sync-keyed_mutex-KeyedMutex-read : sync-keyed_mutex-KeyedMutex-read-Hidden {𝓁}⦄
+    → ⦃the-sync-keyed_mutex-KeyedMutex-kept_invariants : sync-keyed_mutex-KeyedMutex-kept_invariants-Hidden {𝓁}⦄
+    → (generics : _) → table-impl-Table-T-new-given {𝓁, _} generics
+table-impl-Table-T-new generics = record {
+  loop-slot = λ now. (length now.places ≡ now.slot) × AreInOrder (λ place. place.first.slot) now.places;
+}
 
 abbrev pub list-impl-CommandList-for-VulkanList-barrier {𝓁} : list-impl-CommandList-for-VulkanList-barrier-given {𝓁, _}
 list-impl-CommandList-for-VulkanList-barrier = record {

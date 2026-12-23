@@ -7,6 +7,7 @@ mod commands;
 mod device;
 mod list;
 mod lowering;
+mod reports;
 mod shim;
 mod submission;
 mod table;

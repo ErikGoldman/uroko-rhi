@@ -1,10 +1,11 @@
 -- What the lists of a frame hold, and that its submissions are the plan's. The relations of a list are its backend's.
 
 from RattleGenerated.Prelude use
-    List, None, Option, Some, [], length, ℕ, ⊤, ◌++◌, ◌≡◌, ◌∷◌
-from Rattle.rhi.specs use Adding, Step, buffer_use, synced, touched, view_use
+    List, None, Option, Some, [], length, ℕ, ⊤, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
+from Rattle.rhi.specs use Adding, Call, CopyBuffer, CopyBufferToTexture, Step, Submitted, buffer_use, synced, touched, view_use
 from Rattle.rhi.types use
-    CopyDst, CopySrc, Transfer, backend-QueueKind as QueueKind, backend-Submission as Submission, command-Use as Use
+    CopyDst, CopySrc, Transfer, backend-QueueKind as QueueKind, backend-Submission as Submission,
+    command-Use as Use, evidence-SubmissionLog as SubmissionLog
 from Rattle.rhi_framegraph.specs.Planning use joined
 from Rattle.rhi_framegraph.types use
     planner-Batch as Batch, planner-Pass as Pass, planner-PlannedPass as PlannedPass, recording-Chunk as Chunk,
@@ -51,6 +52,14 @@ upload_uses upload = [ buffer_use upload.from CopySrc, destination_use upload.to
 
 abbrev pub steps_of_upload : Upload → List Step
 steps_of_upload upload = touched (upload_uses upload)
+
+-- From exactly where to exactly where.
+abbrev pub copy_of : Upload → Call
+copy_of upload = to_there upload.to
+  where
+    to_there : Destination → Call
+    to_there (ToBuffer it) = CopyBuffer upload.from it
+    to_there (ToTexture region) = CopyBufferToTexture upload.from region
 
 abbrev pub upload_passes : List Upload → List Pass
 upload_passes [] = []
@@ -108,6 +117,31 @@ pub data Fits {L : Type 0} (H : Holding L) : List (Order L) → List Chunk → L
       (batch : Batch) → OrderOf H order own batch → Fits H orders chunks batches
       → Fits H (order ∷ orders) (own ++ chunks) (batch ∷ batches)
 
+-- ---- Where the uploads are
+
+-- The passes of the caller come after the `count` uploads.
+abbrev pub AreCallers : (count : ℕ) → List PlannedPass → Type 0
+AreCallers count = All (λ planned. count ≤ planned.pass)
+
+abbrev pub AreUploads : (count : ℕ) → List PlannedPass → Type 0
+AreUploads count = All (λ planned. planned.pass < count)
+
+pub record Leads (count : ℕ) (passes : List PlannedPass) : Type 0 where
+  pub own : List PlannedPass
+  pub later : List PlannedPass
+  pub passes_are : passes ≡ own ++ later
+  pub all_there : length own ≡ count
+  pub uploads : AreUploads count own
+  pub callers : AreCallers count later
+
+abbrev pub CallersOnly : (count : ℕ) → List Batch → Type 0
+CallersOnly count = All (λ batch. AreCallers count batch.passes)
+
+-- The first submission starts with all of the uploads, and nothing else has any.
+abbrev pub UploadsLead : (count : ℕ) → List Batch → Type 0
+UploadsLead count [] = count ≡ 0
+UploadsLead count (first ∷ rest) = Leads count first.passes × CallersOnly count rest
+
 -- ---- Submissions
 
 abbrev pub AllHold : {L : Type 0} → (List PlannedPass → L → Type 0) → List L → List (List PlannedPass) → Type 0
@@ -142,3 +176,18 @@ pub data Submits {L : Type 0} (H : Holding L)
   another : {submissions : List (QueueKind × Submission L)} {batches : List Batch}
       (submitted : QueueKind × Submission L) (batch : Batch) → Submits H submissions batches
       → IsSubmission H submitted batch → Submits H (submissions ++ [ submitted ]) (batches ++ [ batch ])
+
+-- The device took these, one after the other, and nothing between them.
+pub data Logged {L : Type 0} (before : SubmissionLog L)
+    : List (QueueKind × Submission L) → SubmissionLog L → Type 0 where
+  none : Logged before [] before
+  another : {done : List (QueueKind × Submission L)} {now after : SubmissionLog L}
+      (submitted : QueueKind × Submission L) → Logged before done now
+      → Submitted now submitted.0 submitted.1 after → Logged before (done ++ [ submitted ]) after
+
+-- The device took the submissions of these batches.
+pub record Takes {L : Type 0} (H : Holding L) (before : SubmissionLog L) (batches : List Batch) (after : SubmissionLog L)
+    : Type 0 where
+  pub submissions : List (QueueKind × Submission L)
+  pub are_planned : Submits H submissions batches
+  pub logged : Logged before submissions after

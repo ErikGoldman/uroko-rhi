@@ -1,10 +1,11 @@
 -- What a command buffer holds, and how it says what the RHI's calls asked for.
 
-from RattleGenerated.Prelude use List, [], ℕ, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from RattleGenerated.Prelude use Bool, List, [], false, true, ℕ, ⊤, ◌++◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≢◌
 from Rattle.core.specs.Threads.Algebra.Parts use Composition, Owned, invalid
-from Rattle.rhi.specs use Step, copies, synced, touched
+from Rattle.rhi.specs use Call, Step, copies, synced, touched
+use Rattle.rhi.specs as rhi
 from Rattle.rhi.types use
-    Buffer, CopyDst, CopySrc, Texture, command-Barrier as Barrier,
+    Buffer, CopyDst, CopySrc, Texture, U16, U32, command-Barrier as Barrier, command-IndexFormat as IndexFormat,
     command-TextureRegion as TextureRegion, command-Use as Use, resource-BufferRange as BufferRange,
     resource-ResourceRange as ResourceRange
 from Rattle.rhi_model.types use Graphics
@@ -13,6 +14,7 @@ from Rattle.rhi_vulkan.specs.Lowering use accesses, layout, stages
 from Rattle.rhi_vulkan.types use
     commands-BufferCopy as BufferCopy, commands-CommandBuffer as CommandBuffer, shim-BufferBarrier as BufferBarrier,
     shim-ImageBarrier as ImageBarrier, shim-ImageCopy as ImageCopy, shim-Object as Object
+from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleOwnership.Model use Model, listed, number, pair, unlisted
 from std.List use map
 
@@ -27,8 +29,24 @@ pub data Command : Type 0 where
   CopyBufferToImage : ImageCopy → Command
   -- `vkCmdCopyImageToBuffer`, with the image in `TRANSFER_SRC_OPTIMAL`
   CopyImageToBuffer : ImageCopy → Command
-  -- What sets a state, draws, dispatches, or starts or ends rendering. The RHI's contracts say of these only that they
-  -- are no barrier, so the record doesn't say which.
+  -- `vkCmdSetScissor`
+  SetScissor : (left top width height : ℕ) → Command
+  -- `vkCmdBindPipeline`
+  BindPipeline : (compute : Bool) → Object → Command
+  -- `vkCmdBindIndexBuffer`, whose indices have 32 bits if they are `wide`, or else 16
+  BindIndexBuffer : Object → (offset : ℕ) → (wide : Bool) → Command
+  -- `vkCmdDraw`
+  Draw : (first count first_instance instances : ℕ) → Command
+  -- `vkCmdDrawIndexed`
+  DrawIndexed : (first count : ℕ) → (base : ℤ) → (first_instance instances : ℕ) → Command
+  -- `vkCmdDrawIndexedIndirectCount`
+  DrawIndexedIndirectCount : (args : Object) → (args_offset : ℕ) → (count : Object) → (count_offset max : ℕ) → Command
+  -- `vkCmdDispatch`
+  Dispatch : (groups : List ℕ) → Command
+  -- `vkCmdDispatchIndirect`
+  DispatchIndirect : (args : Object) → (offset : ℕ) → Command
+  -- What starts or ends rendering, or sets the viewport or the push constants. The RHI's contracts say of these only that
+  -- they are no barrier, so the record doesn't say which.
   Work : Command
 
 -- ---- The record
@@ -39,7 +57,7 @@ abbrev pub numbers : List ℕ → Model
 numbers all = listed (map number all)
 
 abbrev pub write_object : Object → Model
-write_object it = numbers [ it.handle, it.slot ]
+write_object it = numbers [ it.handle, it.slot, it.aspect ]
 
 abbrev pub write_buffer_barrier : BufferBarrier → Model
 write_buffer_barrier it = pair (write_object it.buffer)
@@ -48,7 +66,7 @@ write_buffer_barrier it = pair (write_object it.buffer)
 abbrev pub write_image_barrier : ImageBarrier → Model
 write_image_barrier it = pair (write_object it.image) (numbers [
   it.source_stages, it.source_access, it.destination_stages, it.destination_access, it.old_layout, it.new_layout,
-  it.aspect, it.first_mip, it.mips, it.first_layer, it.layers, it.reserved
+  it.first_mip, it.mips, it.first_layer, it.layers
 ])
 
 abbrev pub write_buffer_copy : BufferCopy → Model
@@ -57,7 +75,15 @@ write_buffer_copy it = pair (pair (write_object it.source) (write_object it.dest
 
 abbrev pub write_image_copy : ImageCopy → Model
 write_image_copy it = pair (pair (write_object it.buffer) (write_object it.image)) (pair
-  (numbers [ it.buffer_offset, it.aspect, it.mip, it.layer, it.reserved ]) (pair (numbers it.origin) (numbers it.size)))
+  (numbers [ it.buffer_offset, it.mip, it.layer ]) (pair (numbers it.origin) (numbers it.size)))
+
+abbrev pub write_flag : Bool → Model
+write_flag false = number 0
+write_flag true = number 1
+
+abbrev pub write_signed : ℤ → Model
+write_signed (pos n) = pair (number 0) (number n)
+write_signed (negsuc n) = pair (number 1) (number n)
 
 abbrev pub written : Command → Model
 written (Begin queue) = pair (number 0) (number queue)
@@ -67,6 +93,18 @@ written (CopyBuffer copy) = pair (number 2) (write_buffer_copy copy)
 written (CopyBufferToImage copy) = pair (number 3) (write_image_copy copy)
 written (CopyImageToBuffer copy) = pair (number 4) (write_image_copy copy)
 written Work = pair (number 5) (number 0)
+written (SetScissor left top width height) = pair (number 6) (numbers [ left, top, width, height ])
+written (BindPipeline compute pipeline) = pair (number 7) (pair (write_flag compute) (write_object pipeline))
+written (BindIndexBuffer buffer offset wide) =
+    pair (number 8) (pair (write_object buffer) (pair (number offset) (write_flag wide)))
+written (Draw first count first_instance instances) =
+    pair (number 9) (numbers [ first, count, first_instance, instances ])
+written (DrawIndexed first count base first_instance instances) =
+    pair (number 10) (pair (write_signed base) (numbers [ first, count, first_instance, instances ]))
+written (DrawIndexedIndirectCount args args_offset count count_offset max) =
+    pair (number 11) (pair (pair (write_object args) (write_object count)) (numbers [ args_offset, count_offset, max ]))
+written (Dispatch groups) = pair (number 12) (numbers groups)
+written (DispatchIndirect args offset) = pair (number 13) (pair (write_object args) (number offset))
 
 -- The record isn't shared, so no two parts of it fit together.
 abbrev pub unshared : Composition
@@ -181,9 +219,17 @@ abbrev pub AreNoCopies : List Use → Type 0
 AreNoCopies [] = ⊤
 AreNoCopies (first ∷ rest) = (first.access ≢ CopySrc) × (first.access ≢ CopyDst) × AreNoCopies rest
 
+abbrev pub IsWork : Command → Type 0
+IsWork (Begin _) = ⊥
+IsWork (PipelineBarrier _ _) = ⊥
+IsWork (CopyBuffer _) = ⊥
+IsWork (CopyBufferToImage _) = ⊥
+IsWork (CopyImageToBuffer _) = ⊥
+IsWork _ = ⊤
+
 pub data Says : List Step → List Command → Type 0 where
   nothing : Says [] []
-  -- One dependency has all of the barriers and nothing else. An image's aspect isn't among what they agree on.
+  -- One dependency has all of the barriers and nothing else.
   barriers : {asked : List Barrier} {buffers : List BufferBarrier} {images : List ImageBarrier}
       → map buffer_told buffers ≡ buffers_wanted asked
       → map image_told images ≡ images_wanted asked
@@ -204,7 +250,7 @@ pub data Says : List Step → List Command → Type 0 where
       → Says (copies (record { resource = from; access = CopySrc }) (record { resource = to; access = CopyDst }))
         [ CopyImageToBuffer copy ]
   -- What shaders touch isn't in the commands. No barrier or copy can pass for this.
-  work : {uses : List Use} → AreNoCopies uses → Says (touched uses) [ Work ]
+  work : {uses : List Use} {command : Command} → AreNoCopies uses → IsWork command → Says (touched uses) [ command ]
 
 pub record Adds (before : CommandBuffer) (steps : List Step) (after : CommandBuffer) : Type 0 where
   pub added : List Command
@@ -220,3 +266,48 @@ pub record CopiesBetween (range : BufferRange) (region : TextureRegion) (copy : 
   pub layer_is : copy.layer ≡ region.view.layer
   pub origin_is : copy.origin ≡ region.origin
   pub size_is : copy.size ≡ region.size
+
+-- ---- What a command says of a call and its arguments
+
+abbrev pub is_wide : IndexFormat → Bool
+is_wide U16 = false
+is_wide U32 = true
+
+pub record CopiesBuffer (from to : BufferRange) (copy : BufferCopy) : Type 0 where
+  pub source_is : copy.source.slot ≡ from.buffer.key.index
+  pub source_offset_is : copy.source_offset ≡ from.offset
+  pub destination_is : copy.destination.slot ≡ to.buffer.key.index
+  pub destination_offset_is : copy.destination_offset ≡ to.offset
+  pub all_of_source : copy.size ≡ from.size
+  pub all_of_destination : copy.size ≡ to.size
+
+-- Vulkan has a first and a count for the RHI's start and end. A range that ends before it starts is empty.
+abbrev pub Asks : Call → Command → Type 0
+Asks (rhi.SetScissor area) command = command ≡ SetScissor area.left area.top area.width area.height
+Asks (rhi.SetGraphicsPipeline key) command =
+    (pipeline : Object) × (pipeline.slot ≡ key.index) × (command ≡ BindPipeline false pipeline)
+Asks (rhi.SetComputePipeline key) command =
+    (pipeline : Object) × (pipeline.slot ≡ key.index) × (command ≡ BindPipeline true pipeline)
+Asks (rhi.SetIndexBuffer indices format) command =
+    (buffer : Object) × (buffer.slot ≡ indices.buffer.key.index)
+      × (command ≡ BindIndexBuffer buffer indices.offset (is_wide format))
+Asks (rhi.Draw vertices instances) command =
+    command ≡ Draw vertices.start (vertices.end - vertices.start) instances.start (instances.end - instances.start)
+Asks (rhi.DrawIndexed indices base instances) command =
+    command ≡ DrawIndexed indices.start (indices.end - indices.start) base instances.start (instances.end - instances.start)
+Asks (rhi.DrawIndexedIndirectCount args count max) command =
+    (from counter : Object) × (from.slot ≡ args.buffer.key.index) × (counter.slot ≡ count.buffer.key.index)
+      × (command ≡ DrawIndexedIndirectCount from args.offset counter count.offset max)
+Asks (rhi.Dispatch groups) command = command ≡ Dispatch groups
+Asks (rhi.DispatchIndirect args) command =
+    (from : Object) × (from.slot ≡ args.buffer.key.index) × (command ≡ DispatchIndirect from args.offset)
+Asks (rhi.CopyBuffer from to) command = (copy : BufferCopy) × CopiesBuffer from to copy × (command ≡ CopyBuffer copy)
+Asks (rhi.CopyBufferToTexture from to) command =
+    (copy : ImageCopy) × CopiesBetween from to copy × (command ≡ CopyBufferToImage copy)
+Asks (rhi.CopyTextureToBuffer from to) command =
+    (copy : ImageCopy) × CopiesBetween to from copy × (command ≡ CopyImageToBuffer copy)
+
+pub record Does (before : CommandBuffer) (call : Call) (after : CommandBuffer) : Type 0 where
+  pub command : Command
+  pub asked : Asks call command
+  pub grew : Grew before [ command ] after

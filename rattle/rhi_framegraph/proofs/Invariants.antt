@@ -7,7 +7,8 @@ from Rattle.rhi.types use command-Use as Use
 from Rattle.rhi_framegraph.crate.given use
     frames-delete_after-given, frames-impl-Frames-D-begin-given, recording-in_chunks-given,
     recording-impl-Group-D-record-given, recording-in_order-given, recording-new_chunk-given,
-    recording-record_uploads-given, recording-split-given, recording-submissions-given, recording-take_lists-given,
+    recording-record_uploads-given, recording-split-given, recording-submissions-given, recording-submit-given,
+    recording-take_lists-given,
     planner-any_overlap-given, planner-impl-Planner-track-given, planner-overlaps_any-given,
     planner-plan_pass-given, planner-plan_passes-given, planner-restore-given, planner-with_later_readers-given,
     tracked-await_row-given, tracked-impl-Tracked-after-given, tracked-impl-Tracked-all_have-given,
@@ -15,8 +16,9 @@ from Rattle.rhi_framegraph.crate.given use
     tracked-impl-Tracked-refusing-given, tracked-is_waited_for-given, tracked-new_parts-given,
     tracked-new_row-given, tracked-refusing_in-given, tracked-row_after-given, tracked-row_barriers-given,
     tracked-row_has-given
+from Rattle.rhi_framegraph.crate.proofs.Recording use Remaining
 from Rattle.rhi_framegraph.specs use
-    All, Fits, Held, InPlace, LayersHave, Planned, RowHas, Submits, Uses, any_overlap, covers_stages, each_some,
+    All, AreCallers, Fits, Held, InPlace, LayersHave, Logged, Planned, RowHas, Submits, Uses, any_overlap, covers_stages, each_some,
     each_until, has_stages, is_waited_for, joined, layer_barriers, layer_waits, layers_after, new_parts, new_row,
     no_layer_refuses, no_part_refuses, overlaps_any, padding, planned_in, planned_of, upload_passes, restored,
     row_after, row_barriers, row_waits, values_of
@@ -191,7 +193,9 @@ recording-new_chunk = record { loop-planned = λ now. planned_in now.own ++ now.
 abbrev pub recording-split {𝓁} : (g : _) → recording-split-given {𝓁, _} g
 recording-split g = record {
   loop-batch = λ now. (done : List Batch) × (now.args.plan.batches ≡ done ++ now.batch-iterator)
-    × Fits (Held g.D-List-CommandList.Fresh g.D-List-CommandList.Adds now.uploads) now.orders now.chunks done;
+    × Fits (Held g.D-List-CommandList.Fresh g.D-List-CommandList.Adds now.uploads) now.orders now.chunks done
+    × AreCallers (length now.uploads) (joined (planned_of now.chunks))
+    × Remaining (length now.uploads) now.orders now.batch-iterator;
   loop-planned = λ now. (own : List Chunk) × (now.chunks ≡ now.chunks-initial ++ own)
     × All (λ chunk. chunk.queue ≡ now.queue) own
     × (planned_of own ++ now.planned-iterator ≡ now.planned-iterator-initial);
@@ -222,6 +226,12 @@ recording-submissions g = record {
     × Fits (Held g.D-List-CommandList.Fresh g.D-List-CommandList.Adds now.args.outline.frame.uploads) now.order-iterator rest
         left
     × InPlace (Held g.D-List-CommandList.Fresh g.D-List-CommandList.Adds now.args.outline.frame.uploads) now.lists rest;
+}
+
+abbrev pub recording-submit {𝓁} : (g : _) → recording-submit-given {𝓁, _} g
+recording-submit g = record {
+  loop-queue = λ now. (done : List _) × (now.queue-iterator-initial ≡ done ++ now.queue-iterator)
+    × Logged now.args.log.old done now.log.old;
 }
 
 abbrev pub frames-impl-Frames-D-begin {𝓁}

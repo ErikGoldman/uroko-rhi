@@ -1225,7 +1225,7 @@ void shim_barriers(uint64_t device, uint64_t list, const ShimBufferBarrier *buff
           .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
           .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
           .image = (VkImage)from->image.handle,
-          .subresourceRange = {from->aspect, from->first_mip, from->mips, from->first_layer, from->layers}};
+          .subresourceRange = {from->image.aspect, from->first_mip, from->mips, from->first_layer, from->layers}};
     }
     VkDependencyInfo info = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
                              .bufferMemoryBarrierCount = some_buffers,
@@ -1337,7 +1337,7 @@ void shim_copy_buffer(uint64_t device, uint64_t list, uint64_t source, uint64_t 
 
 static VkBufferImageCopy image_region(const ShimImageCopy *copy) {
   return (VkBufferImageCopy){.bufferOffset = copy->buffer_offset,
-                             .imageSubresource = {copy->aspect, copy->mip, copy->layer, 1},
+                             .imageSubresource = {copy->image.aspect, copy->mip, copy->layer, 1},
                              .imageOffset = {(int32_t)copy->origin[0], (int32_t)copy->origin[1], (int32_t)copy->origin[2]},
                              .imageExtent = {copy->size[0], copy->size[1], copy->size[2]}};
 }

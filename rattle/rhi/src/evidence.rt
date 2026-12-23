@@ -1,0 +1,76 @@
+//! What a device says that it has done. No proof can look inside a GPU, so whoever relies on something that it did has to
+//! hold one of these, and only a backend may make one, where it learns of it.
+
+use std::cell::Seen;
+use std::vec::Vec;
+
+use crate::backend::{BindlessTable, DeviceError, QueueKind, Submission};
+
+/// A timeline is at the value or past it. It stays so, since a timeline never goes back.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Reached {
+    timeline: u32,
+    value: u64,
+}
+
+impl Reached {
+    /// For backends.
+    pub fn reported(timeline: u32, value: u64) -> Reached
+        ensures { (specs.timeline_of_report result ≡ timeline) × (specs.value_of_report result ≡ value) }
+    {
+        Reached { timeline, value }
+    }
+
+    pub fn value(&self) -> u64
+        ensures { result ≡ specs.value_of_report self.now }
+    {
+        self.value
+    }
+}
+
+/// The slot has its descriptor in the table, for every submission until another descriptor is written there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Described {
+    table: BindlessTable,
+    slot: u32,
+}
+
+impl Described {
+    /// For backends.
+    pub fn written(table: BindlessTable, slot: u32) -> Described
+        ensures { specs.Describes result table slot }
+    {
+        Described { table, slot }
+    }
+}
+
+/// How many submissions a device has taken from one thread, and what the last one was. So each submission is one step of
+/// the log, and none can come between two steps unseen.
+#[derive(Drop)]
+pub struct SubmissionLog<List> {
+    count: u64,
+    queue: Seen<QueueKind>,
+    last: Seen<Submission<List>>,
+}
+
+impl<List: Drop> SubmissionLog<List> {
+    pub fn new() -> SubmissionLog<List> {
+        let nothing = Submission {
+            lists: Vec::new(),
+            waits: Vec::new(),
+            signals: Vec::new(),
+            acquired: Vec::new(),
+            presented: Vec::new(),
+        };
+        SubmissionLog { count: 0, queue: Seen::of(&QueueKind::Graphics), last: Seen::of(&nothing) }
+    }
+
+    /// For backends, as they pass the submission on.
+    pub fn note(&mut self, queue: QueueKind, submission: &Submission<List>) -> Result<(), DeviceError>
+        ensures { result ≡ Ok tt → specs.Submitted self.old queue submission.now self.new }
+    {
+        let Some(count) = self.count.checked_add(1) else { return Err(DeviceError::Refused) };
+        *self = SubmissionLog { count, queue: Seen::of(&queue), last: Seen::of(submission) };
+        Ok(())
+    }
+}

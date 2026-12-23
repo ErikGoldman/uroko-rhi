@@ -220,7 +220,7 @@ planned_numbered (joins {done} {batches} {batch} {batch'} pass planned it) =
     (subst (Numbered 0) (sym more_) (next_number _ (length done) it.barriers numbered same),
       ap length more_ ∙ length-append (passes_in (batches ++ [ batch ])) _ ∙ ap (λ n. n + 1) same
         ∙ sym (length-append done [ pass ]))
-planned_numbered (starts {done} {batches} {batch} {batch'} pass planned new _ it) =
+planned_numbered (starts {done} {batches} {batch} {batch'} pass planned _ new _ it) =
     let (numbered, same) = planned_numbered planned in
     let before : passes_in (batches ++ [ batch ]) ≡ passes_in batches =
       passes_in_append batches batch ∙ ap (λ l. passes_in batches ++ l) new.passes_are ∙ append-nil (passes_in batches) in
@@ -370,7 +370,7 @@ planned_queues (joins {done} {batches = batches} {batch} pass planned it) =
     one_joins_queue batches it
       ∙ ap (λ l. l ++ [ pass.queue ]) (sym (queues_in_append batches batch) ∙ planned_queues planned)
       ∙ sym (queues_of_append done pass)
-planned_queues (starts {done} {batches = batches} {batch} pass planned new _ it) =
+planned_queues (starts {done} {batches = batches} {batch} pass planned _ new _ it) =
     one_joins_queue batches it
       ∙ ap (λ p. (queues_in batches ++ each_on batch.queue p) ++ [ pass.queue ]) new.passes_are
       ∙ ap (λ l. l ++ [ pass.queue ]) (append-nil (queues_in batches) ∙ planned_queues planned)
@@ -389,7 +389,7 @@ planned_apart : {table : Table} {first : Signalled} {passes : List Pass} {after 
     {batches : List Batch} → Planned table first passes after signalled batches → Apart passes
 planned_apart nothing = tt
 planned_apart (joins {done} pass planned it) = apart_pushed done pass (planned_apart planned) it.no_overlap
-planned_apart (starts {done} pass planned _ _ it) = apart_pushed done pass (planned_apart planned) it.no_overlap
+planned_apart (starts {done} pass planned _ _ _ it) = apart_pushed done pass (planned_apart planned) it.no_overlap
 
 apart_at : (passes : List Pass) (index : ℕ) (pass : Pass) → Apart passes → get_elem? passes index ≡ Some pass
     → any_overlap pass.uses ≡ false

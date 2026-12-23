@@ -420,7 +420,7 @@ mod _ (made : Made) (start : History) where
               subst (λ l. Pending batch' signalled (onto (batches_of made l) start)) (sym same_init) pending'))
       ]
   planned_timing placed settled
-      (starts {done = done} {signalled_now = signalled} {batches = batches} {batch} {batch'} pass planned new _ join) =
+      (starts {done = done} {signalled_now = signalled} {batches = batches} {batch} {batch'} pass planned _ new _ join) =
       let (placed', timing) = planned_timing placed settled planned in
       let grown = grows signalled pass.queue batch.signal.value
         (let more : value_on signalled pass.queue ≤ batch.signal.value = omega only new.value_is in more) in
