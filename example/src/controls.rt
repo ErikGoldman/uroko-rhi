@@ -14,6 +14,8 @@ pub struct Controls {
     cursor: Option<(f64, f64)>,
     /// Forward, back, left and right.
     held: [bool; 4],
+    /// Whether the left button is held, so that the mouse turns the camera.
+    is_looking: bool,
     is_paused: bool,
     is_leaving: bool,
 }
@@ -27,6 +29,7 @@ impl Controls {
             pitch: -0.25,
             cursor: None,
             held: [false; 4],
+            is_looking: false,
             is_paused: false,
             is_leaving: false,
         }
@@ -47,8 +50,9 @@ impl Controls {
                     }
                 }
             }
+            Event::Button(0, press) => self.is_looking = press != Press::Released,
             Event::Cursor { x, y } => {
-                if let Some((from_x, from_y)) = self.cursor {
+                if let (true, Some((from_x, from_y))) = (self.is_looking, self.cursor) {
                     self.yaw += (x - from_x) as f32 * 0.002;
                     self.pitch = (self.pitch - (y - from_y) as f32 * 0.002).clamp(-1.5, 1.5);
                 }

@@ -5,7 +5,7 @@
 //!
 //! usage: example SHADERS... window [BOXES [TEXTURES]] | check [PICTURE.ppm]
 //!
-//! W, A, S, D and the mouse move, space stops the boxes, and escape closes the window.
+//! W, A, S and D move, dragging with the left button looks around, space stops the boxes, and escape closes the window.
 
 mod content;
 mod controls;
@@ -110,7 +110,6 @@ fn read_words(path: &str) -> Vec<u32> {
 #[unconfined]
 fn fly(gpu: &Arc<Graphics>, shaders: &Shaders, boxes: u32, textures: u32) -> Result<(), RunError> {
     let mut window = Window::open("Uroko example", 1280, 720).ok_or(RunError::NoDisplay)?;
-    window.capture_cursor(true);
     let mut controls = Controls::new();
     let mut frames = world::new_loop(gpu)?;
     let (width, height) = window.size();

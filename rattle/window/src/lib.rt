@@ -47,6 +47,9 @@ impl Window {
     }
 
     /// Hides the cursor and lets it move without end, as for looking around, or lets it go.
+    ///
+    /// It doesn't work on WSL, whose display ignores where the cursor is put, so that small moves come as large ones.
+    /// Have people drag there instead.
     pub fn capture_cursor(&mut self, captured: bool) {
         shim::shim_capture_cursor(self.id, captured);
     }
