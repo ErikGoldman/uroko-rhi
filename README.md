@@ -50,8 +50,34 @@ frames.next()?;
   `graphics_or` gives a fallback until then. `UsedPipelines` lists what to compile before a level starts.
 - **What a device can do** beyond the hardware floor is in `Capabilities`. `Backend::adapters` lists the GPUs.
 
-`features/` uses each kind of texture and pipeline once, `gpu_driven/` draws what the GPU chooses, and `presenting/`
-shows a window.
+- **Windows** come from the `window` crate, which gives keys, text, the mouse and focus as `Event`s.
+
+`example/` is a small engine: streamed textures, a shadow map, depth, a compute pass, a thread for each pass, a window to
+fly around in, and a check of the picture without one. `features/` uses each kind of texture and pipeline once, and
+`gpu_driven/` draws what the GPU chooses.
+
+## Using it in an engine
+
+[example/](example) is a Bazel module of its own that depends on this one as an engine would, so start from its
+`MODULE.bazel`, `.bazelrc` and `BUILD.bazel`. From another repository, use `git_override` with
+`strip_prefix = "rattle"` in place of `local_path_override`. Rattle's checkout goes in the engine's own `user.bazelrc`,
+as below.
+
+```sh
+cd example
+bazel run -c opt //:example -- window               # on this machine's Vulkan driver
+bazel run -c opt --config=wsl //:example -- window  # on a GPU of the Windows host, from WSL
+bazel test //:example_test                          # draws without a window, and checks the picture
+```
+
+- `slang_shader` in `@uroko_rhi//bazel:shaders.bzl` compiles shaders, and `vulkan_test` and `wsl_gpu_test` in
+  `vulkan_test.bzl` run a program under validation.
+- From WSL, a program reaches the Windows GPUs through `@uroko_rhi//wsl_gpu:run`, which `--config=wsl` puts in front of
+  it. `RHI_ADAPTER` picks one of several.
+- The theorems hold for what the passes declare. If a shader touches something that its pass doesn't list, nothing
+  notices, since bindless shaders don't show what they use.
+- A `Recorder` has to prove that it goes on with the list that it was given. That is automatic, except that a loop which
+  records needs one line in `proofs/Invariants.antt`. The example [has one](example/proofs/Invariants.antt).
 
 ## Crates
 
@@ -65,7 +91,7 @@ shows a window.
 | `guarantees` | The theorems about what Vulkan does with every frame |
 | `rhi_vulkan`, `vk_shim` | The Vulkan backend, and the C that calls Vulkan |
 | `rhi_null` | A backend without a GPU, which runs each submission through the checker |
-| `window`, `window_shim` | A window to draw to |
+| `window`, `window_shim` | A window to draw to, and its input |
 | `differential` | Compares the checker with Khronos's validation on random streams |
 
 ## Building

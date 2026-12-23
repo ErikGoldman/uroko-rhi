@@ -1,0 +1,61 @@
+//! Pictures that go to the CPU instead of a window.
+
+use std::fs;
+use std::sync::Arc;
+use std::vec::Vec;
+
+use rhi::resource::{BufferDesc, Format, TextureDesc};
+use rhi_framegraph::Object;
+
+use crate::passes::{Destination, Output};
+use crate::world::{Camera, Graphics, World, WorldError};
+
+/// Gives the RGBA bytes.
+#[unconfined]
+pub fn draw(
+    gpu: &Arc<Graphics>,
+    world: &mut World,
+    size: (u32, u32),
+    format: Format,
+    camera: &Camera,
+) -> Result<Vec<u8>, WorldError> {
+    let bytes = size.0 as u64 * size.1 as u64 * 4;
+    let texture = gpu.create_texture(&TextureDesc::flat(size.0, size.1, format))?;
+    let buffer = gpu.create_buffer(&BufferDesc { size: bytes, host_visible: true })?;
+    world.render(Output { texture, size, destination: Destination::Buffer(buffer) }, camera, 1.0)?;
+    world.frames.finish()?;
+    let mut pixels = vec![0; bytes as usize];
+    world.frames.read_buffer(buffer, 0, &mut pixels)?;
+    gpu.destroy(Object::Texture(texture));
+    gpu.destroy(Object::Buffer(buffer));
+    world.frames.next()?;
+    Ok(pixels)
+}
+
+pub fn save(path: &str, size: (u32, u32), pixels: &[u8]) {
+    let mut bytes = format!("P6 {} {} 255\n", size.0, size.1).into_bytes();
+    for pixel in pixels.chunks_exact(4) {
+        bytes.extend_from_slice(&pixel[..3]);
+    }
+    fs::write(path, bytes).expect("the picture can be written");
+}
+
+/// Drivers round differently, so this only looks for some sky, many colors, and some floor in the shade.
+pub fn is_expected(pixels: &[u8]) -> bool {
+    let (mut sky, mut dark) = (0, 0);
+    let mut seen = vec![false; 1 << 15];
+    for pixel in pixels.chunks_exact(4) {
+        if pixel[2] > 180 && pixel[2] > pixel[0] + 50 {
+            sky += 1;
+        }
+        if pixel[2] < 100 {
+            dark += 1;
+        }
+        let part = |channel: usize| (pixel[channel] >> 3) as usize;
+        seen[part(0) << 10 | part(1) << 5 | part(2)] = true;
+    }
+    let colors = seen.iter().filter(|is_seen| **is_seen).count();
+    let all = pixels.len() / 4;
+    println!("of {all} pixels, {sky} are sky and {dark} are dark, in {colors} colors");
+    sky > all / 20 && sky < all / 2 && dark > all / 50 && colors > 200
+}

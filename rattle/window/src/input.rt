@@ -1,0 +1,95 @@
+//! What a person does to a window.
+
+use crate::shim::RawEvent;
+
+/// A key by its place on a US keyboard, whatever the layout prints there. The number is GLFW's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Key(pub u32);
+
+impl Key {
+    pub const SPACE: Key = Key(32);
+    pub const APOSTROPHE: Key = Key(39);
+    pub const COMMA: Key = Key(44);
+    pub const MINUS: Key = Key(45);
+    pub const PERIOD: Key = Key(46);
+    pub const SLASH: Key = Key(47);
+    pub const SEMICOLON: Key = Key(59);
+    pub const EQUAL: Key = Key(61);
+    pub const LEFT_BRACKET: Key = Key(91);
+    pub const BACKSLASH: Key = Key(92);
+    pub const RIGHT_BRACKET: Key = Key(93);
+    pub const GRAVE_ACCENT: Key = Key(96);
+    pub const ESCAPE: Key = Key(256);
+    pub const ENTER: Key = Key(257);
+    pub const TAB: Key = Key(258);
+    pub const BACKSPACE: Key = Key(259);
+    pub const INSERT: Key = Key(260);
+    pub const DELETE: Key = Key(261);
+    pub const RIGHT: Key = Key(262);
+    pub const LEFT: Key = Key(263);
+    pub const DOWN: Key = Key(264);
+    pub const UP: Key = Key(265);
+    pub const PAGE_UP: Key = Key(266);
+    pub const PAGE_DOWN: Key = Key(267);
+    pub const HOME: Key = Key(268);
+    pub const END: Key = Key(269);
+    pub const LEFT_SHIFT: Key = Key(340);
+    pub const LEFT_CONTROL: Key = Key(341);
+    pub const LEFT_ALT: Key = Key(342);
+    pub const RIGHT_SHIFT: Key = Key(344);
+    pub const RIGHT_CONTROL: Key = Key(345);
+    pub const RIGHT_ALT: Key = Key(346);
+
+    /// The key with this letter or digit. A letter is upper case.
+    pub fn of(character: char) -> Key {
+        Key(character as u32)
+    }
+
+    /// F1 to F25.
+    pub fn function(number: u32) -> Key {
+        Key(289_u32.wrapping_add(number))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Press {
+    Released,
+    Pressed,
+    /// It is still held.
+    Repeated,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Event {
+    Key(Key, Press),
+    /// 0 is the left button, 1 the right one, and 2 the middle one.
+    Button(u32, Press),
+    /// What was typed, going by the keyboard's layout.
+    Text(char),
+    /// Where the cursor is, from the top left.
+    Cursor { x: f64, y: f64 },
+    /// How far a wheel or touchpad went. Up and left are positive.
+    Scroll { x: f64, y: f64 },
+    /// Whether the window has the keyboard now. All keys and buttons are released before it loses it.
+    Focus(bool),
+}
+
+impl Event {
+    /// `None` for a kind that the shim doesn't have.
+    pub(crate) fn from_raw(raw: &RawEvent) -> Option<Event> {
+        let press = match raw.value {
+            0 => Press::Released,
+            1 => Press::Pressed,
+            _ => Press::Repeated,
+        };
+        match raw.kind {
+            0 => Some(Event::Key(Key(raw.code), press)),
+            1 => Some(Event::Button(raw.code, press)),
+            2 => char::from_u32(raw.code).map(Event::Text),
+            3 => Some(Event::Cursor { x: raw.x, y: raw.y }),
+            4 => Some(Event::Scroll { x: raw.x, y: raw.y }),
+            5 => Some(Event::Focus(raw.value != 0)),
+            _ => None,
+        }
+    }
+}

@@ -2,12 +2,19 @@ load("@rattle//bazel:rules.bzl", "rattle_binary")
 load("//bazel:shaders.bzl", "slang_shader")
 load("//bazel:vulkan_test.bzl", "vulkan_test")
 
-slang_shader(
-    name = "copy",
-    src = "shaders/copy.slang",
-    entry = "copy",
-    stage = "compute",
-)
+[
+    slang_shader(
+        name = entry,
+        src = "shaders/copy.slang",
+        entry = entry,
+        stage = stage,
+    )
+    for entry, stage in [
+        ("copy", "compute"),
+        ("cover", "vertex"),
+        ("paint", "fragment"),
+    ]
+]
 
 # Runs random streams, many of them broken, past the model's checker and past Khronos's.
 rattle_binary(
@@ -31,10 +38,14 @@ vulkan_test(
     args = [
         "$(rootpath :differential)",
         "$(rootpath :copy)",
+        "$(rootpath :cover)",
+        "$(rootpath :paint)",
         "300",
     ],
     data = [
         ":copy",
+        ":cover",
         ":differential",
+        ":paint",
     ],
 )

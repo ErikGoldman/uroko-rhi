@@ -1,0 +1,9 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.engine.crate.given use passes-impl-Drawing-draw_world-given
+from RattleGenerated.Prelude use ◌≡◌
+
+-- The recorder goes on with the list that it was given.
+abbrev pub passes-impl-Drawing-draw_world {𝓁} : (g : _) → passes-impl-Drawing-draw_world-given {𝓁, _} g
+passes-impl-Drawing-draw_world _ = record { loop-instance = λ now. now.list.old.start ≡ now.args.list.old.start }

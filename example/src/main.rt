@@ -1,0 +1,190 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! The frame loop of a small engine: a window with a camera to fly around, or no window and a check of the picture.
+//!
+//! usage: example SHADERS... window [BOXES [TEXTURES]] | check [PICTURE.ppm]
+//!
+//! W, A, S, D and the mouse move, space stops the boxes, and escape closes the window.
+
+mod content;
+mod controls;
+mod math;
+mod passes;
+mod picture;
+mod world;
+
+use std::env;
+use std::fs;
+use std::process::ExitCode;
+use std::string::String;
+use std::sync::Arc;
+use std::time::Instant;
+use std::vec::Vec;
+
+use rhi::backend::{Device, SurfaceError};
+use rhi::resource::Format;
+use rhi_framegraph::Gpu;
+use rhi_vulkan::VulkanDevice;
+use window::Window;
+
+use controls::Controls;
+use passes::{Destination, Output};
+use world::{Camera, Graphics, Shaders, World, WorldError};
+
+const SHADERS: usize = 6;
+
+#[derive(Debug)]
+enum RunError {
+    Usage,
+    NoDisplay,
+    World(WorldError),
+    Surface(SurfaceError),
+    WrongPicture,
+}
+
+impl From<WorldError> for RunError {
+    fn from(error: WorldError) -> RunError {
+        RunError::World(error)
+    }
+}
+
+impl From<SurfaceError> for RunError {
+    fn from(error: SurfaceError) -> RunError {
+        RunError::Surface(error)
+    }
+}
+
+#[unconfined]
+fn main() -> ExitCode {
+    let arguments: Vec<String> = env::args().skip(1).collect();
+    let device = match VulkanDevice::open(&rhi_vulkan::options_from_env()) {
+        Ok(device) => device,
+        Err(error) => {
+            println!("no device: {error:?}: {}", rhi_vulkan::opening_message());
+            return ExitCode::FAILURE;
+        }
+    };
+    let gpu = Arc::new(Gpu::new(device).expect("the device can make timelines"));
+    let result = run(&gpu, &arguments);
+    let errors = gpu.device().validation_errors();
+    if let Err(error) = &result {
+        println!("{error:?}: {}", gpu.device().last_message());
+    }
+    if errors != 0 {
+        println!("{errors} validation errors, the last being: {}", gpu.device().last_message());
+    }
+    if result.is_ok() && errors == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+#[unconfined]
+fn run(gpu: &Arc<Graphics>, arguments: &[String]) -> Result<(), RunError> {
+    if arguments.len() <= SHADERS {
+        return Err(RunError::Usage);
+    }
+    let shaders = Shaders {
+        turn: read_words(&arguments[0]),
+        cast_shadow: read_words(&arguments[1]),
+        place: read_words(&arguments[2]),
+        shade: read_words(&arguments[3]),
+        cover: read_words(&arguments[4]),
+        expose: read_words(&arguments[5]),
+    };
+    let rest = &arguments[SHADERS + 1..];
+    let number = |place: usize, default: u32| match rest.get(place) {
+        Some(text) => text.parse::<u32>().ok().filter(|number| *number > 0).ok_or(RunError::Usage),
+        None => Ok(default),
+    };
+    match arguments[SHADERS].as_str() {
+        "window" => fly(gpu, &shaders, number(0, 1024)?, number(1, 256)?),
+        "check" => check(gpu, &shaders, rest.first()),
+        _ => Err(RunError::Usage),
+    }
+}
+
+fn read_words(path: &str) -> Vec<u32> {
+    let bytes = fs::read(path).expect("the shader can be read");
+    bytes.chunks_exact(4).map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]])).collect()
+}
+
+#[unconfined]
+fn fly(gpu: &Arc<Graphics>, shaders: &Shaders, boxes: u32, textures: u32) -> Result<(), RunError> {
+    let mut window = Window::open("Uroko example", 1280, 720).ok_or(RunError::NoDisplay)?;
+    window.capture_cursor(true);
+    let mut controls = Controls::new();
+    let mut frames = world::new_loop(gpu)?;
+    let (width, height) = window.size();
+    let mut surface = frames.create_surface(window.native(), width, height)?;
+    let format = frames.surface_desc(&surface).format;
+    let mut world = World::new(gpu, frames, shaders, boxes, textures, format)?;
+    let mut last = Instant::now();
+    let mut meter = Meter { since: last, frames: 0, busy: 0.0 };
+    while window.poll() && !controls.wants_out() {
+        while let Some(event) = window.next_event() {
+            controls.take(event);
+        }
+        let now = Instant::now();
+        controls.advance(now.duration_since(last).as_secs_f32());
+        last = now;
+        let (width, height) = window.size();
+        let texture = match world.frames.acquire(&mut surface) {
+            Ok(texture) => texture,
+            Err(SurfaceError::OutOfDate) => {
+                world.frames.resize_surface(&mut surface, width, height)?;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let started = Instant::now();
+        let desc = world.frames.surface_desc(&surface);
+        let output = Output { texture, size: (desc.width, desc.height), destination: Destination::Screen };
+        world.render(output, &controls.camera, controls.seconds)?;
+        meter.count(started.elapsed().as_secs_f32(), now);
+        match world.frames.present(&mut surface) {
+            Ok(()) => {}
+            Err(SurfaceError::OutOfDate) => world.frames.resize_surface(&mut surface, width, height)?,
+            Err(error) => return Err(error.into()),
+        }
+        world.frames.next().map_err(WorldError::Device)?;
+    }
+    world.frames.destroy_surface(surface)?;
+    Ok(())
+}
+
+/// Prints how fast frames come, and how long the CPU is busy with each.
+struct Meter {
+    since: Instant,
+    frames: u32,
+    busy: f32,
+}
+
+impl Meter {
+    #[unconfined]
+    fn count(&mut self, busy: f32, now: Instant) {
+        self.frames += 1;
+        self.busy += busy;
+        let seconds = now.duration_since(self.since).as_secs_f32();
+        if seconds >= 1.0 {
+            let frames = self.frames as f32;
+            println!("{:.0} frames a second, {:.2} ms of CPU each", frames / seconds, self.busy / frames * 1000.0);
+            *self = Meter { since: now, frames: 0, busy: 0.0 };
+        }
+    }
+}
+
+/// Draws until all of the textures are there, then once in another size, and looks at that picture.
+#[unconfined]
+fn check(gpu: &Arc<Graphics>, shaders: &Shaders, save_to: Option<&String>) -> Result<(), RunError> {
+    const FORMAT: Format = Format::Rgba8Unorm;
+    let mut world = World::new(gpu, world::new_loop(gpu)?, shaders, 256, 64, FORMAT)?;
+    let camera = Camera { eye: [0.0, 9.0, 34.0], forward: math::normalized([0.0, -0.3, -1.0]) };
+    while !world.is_streamed() {
+        picture::draw(gpu, &mut world, (160, 120), FORMAT, &camera)?;
+    }
+    let size = (640, 360);
+    let pixels = picture::draw(gpu, &mut world, size, FORMAT, &camera)?;
+    if let Some(path) = save_to {
+        picture::save(path, size, &pixels);
+    }
+    if picture::is_expected(&pixels) { Ok(()) } else { Err(RunError::WrongPicture) }
+}

@@ -1,0 +1,64 @@
+//! Which uses touch the same memory.
+//!
+//! With bindless textures, a pass may have thousands of uses, so comparing each two of them takes too long.
+
+use std::vec::Vec;
+
+use rhi::command::Use;
+use rhi::resource::ResourceRange;
+
+/// Whether two of the uses overlap. The resources' numbers are below `resources`, or else are slower to compare.
+pub fn any_overlap(uses: &Vec<Use>, resources: usize) -> bool
+    ensures { result ≡ false → specs.any_overlap uses.now ≡ false }
+{
+    let mut seen = vec![false; resources];
+    let mut at = uses.len();
+    while at > 0 {
+        let later = &uses[at..];
+        at -= 1;
+        let resource = uses[at].resource;
+        if was_seen(&mut seen, resource) && overlaps_any(resource, later) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the resource may have been seen before. It is seen from now on.
+fn was_seen(seen: &mut Vec<bool>, resource: ResourceRange) -> bool
+    ensures marked { result ≡ false → specs.NowSeen seen.old resource seen.new }
+    ensures kept { result ≡ true → (seen.new ≡ seen.old) × specs.MaybeSeen seen.old resource }
+{
+    let id = rhi_semantics::range(resource).resource as usize;
+    if id >= seen.len() || seen[id] {
+        return true;
+    }
+    seen[id] = true;
+    false
+}
+
+fn overlaps_any(resource: ResourceRange, uses: &[Use]) -> bool
+    ensures { result ≡ specs.overlaps_any resource uses.now }
+{
+    for used in uses {
+        if overlap(resource, used.resource) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn overlap(one: ResourceRange, other: ResourceRange) -> bool
+    ensures { result ≡ specs.overlap one other }
+{
+    let (one, other) = (rhi_semantics::range(one), rhi_semantics::range(other));
+    one.resource == other.resource
+        && meet(one.first_mip, one.mips, other.first_mip, other.mips)
+        && meet(one.first_layer, one.layers, other.first_layer, other.layers)
+}
+
+fn meet(first: u32, count: u32, other: u32, other_count: u32) -> bool
+    ensures { result ≡ specs.meet first count other other_count }
+{
+    if first <= other { other - first < count } else { first - other < other_count }
+}

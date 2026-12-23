@@ -8,7 +8,7 @@
 //! It also compares the model with the GPU. Each resource starts with bytes of its own, and if the checker accepts a stream,
 //! every resource has to end with what the copies leave when they run one after another.
 //!
-//! usage: differential COPY_SHADER STREAMS [FIRST_SEED]
+//! usage: differential COPY COVER PAINT STREAMS [FIRST_SEED]
 
 use std::env;
 use std::fs;
@@ -17,8 +17,12 @@ use std::string::String;
 use std::vec::Vec;
 
 use rhi::backend::{Backend, Device, OpenOptions, QueueKind, Signal, Submission, Wait, WaitScope};
-use rhi::command::{Access, Barrier, CommandList, Stages, TextureRegion, TextureView, Use, PUSH_CONSTANT_BYTES};
+use rhi::command::{
+    Access, Attachment, Barrier, CommandList, LoadOp, RenderingDesc, Stages, StoreOp, TextureRegion, TextureView, Use,
+    PUSH_CONSTANT_BYTES,
+};
 use rhi::evidence::SubmissionLog;
+use rhi::pipeline::{ColorTarget, GraphicsPipelineDesc};
 use rhi::resource::{Buffer, BufferDesc, BufferRange, Format, Handle, ResourceRange, Texture, TextureDesc, TextureRange};
 use rhi::slots::Key;
 use rhi_null::Null;
@@ -29,6 +33,7 @@ const TEXTURES: u32 = 2;
 const RESOURCES: usize = (BUFFERS + TEXTURES) as usize;
 /// Large enough that copies which nothing orders would overlap.
 const SIDE: u32 = 128;
+const FORMAT: Format = Format::Rgba8Unorm;
 const BYTES: u64 = SIDE as u64 * SIDE as u64 * 4;
 /// The buffer that the CPU fills, with a part for each resource, and the one that it reads them all from.
 const SOURCE: u32 = BUFFERS;
@@ -51,22 +56,39 @@ impl Random {
     }
 }
 
+/// What does a copy. The layer can't see what the shaders read and write.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Way {
+    Command,
+    /// From one buffer to another.
+    Dispatch,
+    /// To a texture. It covers all of it, so what the attachment loads doesn't show, but still has to be there.
+    Draw(LoadOp),
+}
+
 /// The buffers come first, and then the textures.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Copy {
     from: usize,
     to: usize,
-    /// Whether a compute shader does it, from one buffer to another. The layer can't see what that touches.
-    by_shader: bool,
+    way: Way,
 }
 
 impl Copy {
     fn reads(self) -> Access {
-        if self.by_shader { Access::ShaderRead(Stages::COMPUTE) } else { Access::CopySrc }
+        match self.way {
+            Way::Command => Access::CopySrc,
+            Way::Dispatch => Access::ShaderRead(Stages::COMPUTE),
+            Way::Draw(_) => Access::ShaderRead(Stages::FRAGMENT),
+        }
     }
 
     fn writes(self) -> Access {
-        if self.by_shader { Access::ShaderWrite(Stages::COMPUTE) } else { Access::CopyDst }
+        match self.way {
+            Way::Command => Access::CopyDst,
+            Way::Dispatch => Access::ShaderWrite(Stages::COMPUTE),
+            Way::Draw(load) => Access::RenderTarget(load),
+        }
     }
 }
 
@@ -121,6 +143,31 @@ fn barrier_for(
     }
 }
 
+/// The ways to copy that the queue has.
+fn ways_between(from: usize, to: usize, queue: QueueKind) -> Vec<Way> {
+    let mut ways = Vec::new();
+    if is_buffer(from) || is_buffer(to) {
+        ways.push(Way::Command);
+    }
+    if is_buffer(from) && is_buffer(to) && queue != QueueKind::Transfer {
+        ways.push(Way::Dispatch);
+    }
+    if !is_buffer(to) && queue == QueueKind::Graphics {
+        ways.extend([LoadOp::Load, LoadOp::Clear, LoadOp::Discard].map(Way::Draw));
+    }
+    ways
+}
+
+fn random_copy(random: &mut Random, queue: QueueKind) -> Copy {
+    loop {
+        let (from, to) = (random.below(RESOURCES), random.below(RESOURCES));
+        let ways = ways_between(from, to, queue);
+        if from != to && !ways.is_empty() {
+            return Copy { from, to, way: ways[random.below(ways.len())] };
+        }
+    }
+}
+
 fn random_stream(random: &mut Random) -> Vec<Step> {
     let mut steps = Vec::new();
     let mut last = [Access::Undefined; RESOURCES];
@@ -137,17 +184,11 @@ fn random_stream(random: &mut Random) -> Vec<Step> {
         last[resource] = Access::CopyDst;
     }
     for _copy in 0..4 + random.below(8) {
-        let from = random.below(RESOURCES);
-        let mut to = random.below(RESOURCES);
-        while to == from || (!is_buffer(from) && !is_buffer(to)) {
-            to = random.below(RESOURCES);
-        }
-        let by_shader = is_buffer(from) && is_buffer(to) && QUEUES[queue] != QueueKind::Transfer && random.below(2) == 0;
-        let copy = Copy { from, to, by_shader };
-        for (resource, access) in [(from, copy.reads()), (to, copy.writes())] {
+        let copy = random_copy(random, QUEUES[queue]);
+        for (resource, access) in [(copy.from, copy.reads()), (copy.to, copy.writes())] {
             let has_moved = last_queue[resource] != queue;
             last_queue[resource] = queue;
-            if last[resource] == access && resource == from && !has_moved {
+            if last[resource] == access && resource == copy.from && !has_moved {
                 continue;
             }
             if let Some(barrier) = barrier_for(random, resource, last[resource], access, has_moved) {
@@ -228,22 +269,73 @@ fn last_access(stream: &[Step], resource: usize) -> Access {
     last
 }
 
-fn dispatch_copy<D: Device>(device: &D, list: &mut D::List, copy: Copy) {
+/// `Constants` of copy.slang.
+fn constants<D: Device>(device: &D, copy: Copy) -> Vec<u8>
+    ensures { length result ≤ 128 }
+{
+    let address = |resource: usize| if is_buffer(resource) { device.buffer_address(resource as u32) } else { 0 };
+    let image = if is_buffer(copy.from) { 0 } else { texture(copy.from).key.index };
+    let mut bytes = [address(copy.from), address(copy.to)].map(|address| address.to_le_bytes()).concat();
+    bytes.extend_from_slice(&[image, SIDE].map(|number| number.to_le_bytes()).concat());
+    assert!(bytes.len() <= PUSH_CONSTANT_BYTES);
+    bytes
+}
+
+fn declare<L: CommandList>(list: &mut L, copy: Copy) {
     let used = |resource: usize, access: Access| Use { resource: range_of(resource), access };
-    list.declare_shader_access(&[used(copy.from, copy.reads()), used(copy.to, copy.writes())]);
+    match copy.way {
+        Way::Command => {}
+        Way::Dispatch => list.declare_shader_access(&[used(copy.from, copy.reads()), used(copy.to, copy.writes())]),
+        // The attachment shows by itself.
+        Way::Draw(_) => list.declare_shader_access(&[used(copy.from, copy.reads())]),
+    }
+}
+
+fn dispatch<D: Device>(device: &D, list: &mut D::List, copy: Copy) {
     list.set_compute_pipeline(Handle::new(Key { index: 0, generation: 0 }));
-    let addresses = [copy.from, copy.to].map(|resource| device.buffer_address(resource as u32).to_le_bytes()).concat();
-    assert!(addresses.len() <= PUSH_CONSTANT_BYTES);
-    list.push_constants(&addresses);
+    list.push_constants(&constants(device, copy));
     // Each group copies 64 words.
     list.dispatch([(BYTES / 256) as u32, 1, 1]);
 }
 
-fn record<L: CommandList>(list: &mut L, copy: Copy) {
+fn draw<D: Device>(device: &D, list: &mut D::List, copy: Copy, load: LoadOp) {
+    let view = TextureView { texture: texture(copy.to), mip: 0, layer: 0 };
+    let clear = [0.0, 0.0, 0.0, 0.0];
+    let colors = vec![Attachment { view, load, store: StoreOp::Store, clear, resolve: None }];
+    list.begin_rendering(&RenderingDesc { width: SIDE, height: SIDE, colors, depth: None, depth_read_only: false });
+    list.set_graphics_pipeline(Handle::new(Key { index: 0, generation: 0 }));
+    list.push_constants(&constants(device, copy));
+    list.draw(0..3, 0..1);
+    list.end_rendering();
+}
+
+fn record<D: Device>(device: &D, list: &mut D::List, copy: Copy) {
+    declare(list, copy);
+    match copy.way {
+        Way::Command => command(list, copy),
+        Way::Dispatch => dispatch(device, list, copy),
+        Way::Draw(load) => draw(device, list, copy, load),
+    }
+}
+
+fn command<L: CommandList>(list: &mut L, copy: Copy) {
     match (is_buffer(copy.from), is_buffer(copy.to)) {
         (true, true) => list.copy_buffer(bytes(copy.from), bytes(copy.to)),
         (true, false) => list.copy_buffer_to_texture(bytes(copy.from), &texels(copy.to)),
         _ => list.copy_texture_to_buffer(&texels(copy.from), bytes(copy.to)),
+    }
+}
+
+/// The entry points of copy.slang. The null device needs none.
+struct Shaders {
+    copy: Vec<u32>,
+    cover: Vec<u32>,
+    paint: Vec<u32>,
+}
+
+impl Shaders {
+    fn none() -> Shaders {
+        Shaders { copy: Vec::new(), cover: Vec::new(), paint: Vec::new() }
     }
 }
 
@@ -256,8 +348,11 @@ struct Player<D: Device> {
 }
 
 impl<D: Device> Player<D> {
-    fn new(device: D, copy_shader: &[u32]) -> Player<D> {
-        device.create_compute_pipeline(0, copy_shader).expect("the shader is valid");
+    fn new(device: D, shaders: &Shaders) -> Player<D> {
+        device.create_compute_pipeline(0, &shaders.copy).expect("the shader is valid");
+        let colors = [ColorTarget { format: FORMAT, blend: None }];
+        let desc = GraphicsPipelineDesc::new(&shaders.cover, &shaders.paint, &colors);
+        device.create_graphics_pipeline(0, &desc).expect("the shaders are valid");
         for timeline in 0..QUEUES.len() {
             device.create_timeline(timeline as u32).expect("the device has timelines");
         }
@@ -300,7 +395,7 @@ impl<D: Device> Player<D> {
         }
         self.device.write_buffer(SOURCE, 0, &contents).expect("the CPU can write the buffer");
         for slot in 0..TEXTURES {
-            let desc = TextureDesc::flat(SIDE, SIDE, Format::Rgba8Unorm);
+            let desc = TextureDesc::flat(SIDE, SIDE, FORMAT);
             self.device.create_texture(slot, &desc).expect("there is memory");
         }
         let mut pools = QUEUES.map(|queue| self.device.create_pool(queue).expect("there is memory"));
@@ -310,8 +405,7 @@ impl<D: Device> Player<D> {
             let list = lists.last_mut().expect("there is always a list");
             match step {
                 Step::Barrier(barrier) => list.barrier(&[*barrier]),
-                Step::Copy(copy) if copy.by_shader => dispatch_copy(&self.device, list, *copy),
-                Step::Copy(copy) => record(list, *copy),
+                Step::Copy(copy) => record(&self.device, list, *copy),
                 Step::Fill(resource) => fill(list, *resource),
                 Step::NewList => lists.push(self.device.begin_list(&mut pools[queue]).expect("there is memory")),
                 Step::NewSubmission { queue: next, waits: next_waits } => {
@@ -380,7 +474,7 @@ fn is_reported_alone(stream: &[Step]) -> bool {
             })
             .cloned()
             .collect();
-        let mut player = Player::new(Null::open(&OpenOptions::DEFAULT).expect("the null device always opens"), &[]);
+        let mut player = Player::new(Null::open(&OpenOptions::DEFAULT).expect("the null device always opens"), &Shaders::none());
         player.play(&own);
         if player.device.violations().iter().any(|violation| is_at(violation.at, resource)) {
             return true;
@@ -393,16 +487,24 @@ fn is_at(at: Option<rhi_model::Subresource>, resource: usize) -> bool {
     at.map(|at| at.resource) == Some(rhi_semantics::range(range_of(resource)).resource)
 }
 
+fn read_words(path: &str) -> Vec<u32> {
+    let bytes = fs::read(path).expect("the shader can be read");
+    bytes.chunks_exact(4).map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]])).collect()
+}
+
 fn main() -> ExitCode {
     let arguments: Vec<String> = env::args().collect();
-    let bytes = fs::read(arguments.get(1).expect("the first argument is the shader")).expect("the shader can be read");
-    let shader: Vec<u32> =
-        bytes.chunks_exact(4).map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]])).collect();
-    let streams: u64 = arguments.get(2).and_then(|text| text.parse().ok()).unwrap_or(100);
-    let first: u64 = arguments.get(3).and_then(|text| text.parse().ok()).unwrap_or(1);
+    if arguments.len() < 4 {
+        eprintln!("usage: differential COPY COVER PAINT STREAMS [FIRST_SEED]");
+        return ExitCode::FAILURE;
+    }
+    let shaders =
+        Shaders { copy: read_words(&arguments[1]), cover: read_words(&arguments[2]), paint: read_words(&arguments[3]) };
+    let streams: u64 = arguments.get(4).and_then(|text| text.parse().ok()).unwrap_or(100);
+    let first: u64 = arguments.get(5).and_then(|text| text.parse().ok()).unwrap_or(1);
     let options = OpenOptions { validation: true, ..rhi_vulkan::options_from_env() };
-    let mut layer = Player::new(Vulkan::open(&options).expect("there is a device with validation"), &shader);
-    let mut checker = Player::new(Null::open(&options).expect("the null device always opens"), &[]);
+    let mut layer = Player::new(Vulkan::open(&options).expect("there is a device with validation"), &shaders);
+    let mut checker = Player::new(Null::open(&options).expect("the null device always opens"), &Shaders::none());
     let (mut both, mut only_checker, mut neither, mut explained, mut missed) = (0, 0, 0, 0, 0);
     let (mut right, mut wrong, mut raced) = (0, 0, 0);
     for seed in first..first + streams {

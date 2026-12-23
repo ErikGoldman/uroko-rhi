@@ -1,0 +1,12 @@
+module(name = "uroko_example")
+
+# An engine has the RHI as a dependency, here from the folder next to this one. Overrides only count in the outermost
+# module, so user.bazelrc has to say where Rattle's checkout is, as rattle/user.bazelrc does for the RHI alone.
+bazel_dep(name = "uroko_rhi")
+local_path_override(
+    module_name = "uroko_rhi",
+    path = "../rattle",
+)
+
+bazel_dep(name = "rattle")
+bazel_dep(name = "rules_shell", version = "0.8.0")

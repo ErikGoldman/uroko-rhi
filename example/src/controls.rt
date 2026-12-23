@@ -1,0 +1,75 @@
+//! From what a person does to where the camera goes.
+
+use window::{Event, Key, Press};
+
+use crate::math::{along, cross, normalized};
+use crate::world::Camera;
+
+pub struct Controls {
+    pub camera: Camera,
+    /// How long the boxes have turned.
+    pub seconds: f32,
+    yaw: f32,
+    pitch: f32,
+    cursor: Option<(f64, f64)>,
+    /// Forward, back, left and right.
+    held: [bool; 4],
+    is_paused: bool,
+    is_leaving: bool,
+}
+
+impl Controls {
+    pub fn new() -> Controls {
+        Controls {
+            camera: Camera { eye: [0.0, 9.0, 40.0], forward: [0.0, 0.0, -1.0] },
+            seconds: 0.0,
+            yaw: 0.0,
+            pitch: -0.25,
+            cursor: None,
+            held: [false; 4],
+            is_paused: false,
+            is_leaving: false,
+        }
+    }
+
+    pub fn wants_out(&self) -> bool {
+        self.is_leaving
+    }
+
+    pub fn take(&mut self, event: Event) {
+        match event {
+            Event::Key(Key::ESCAPE, Press::Pressed) => self.is_leaving = true,
+            Event::Key(Key::SPACE, Press::Pressed) => self.is_paused = !self.is_paused,
+            Event::Key(key, press) => {
+                for (held, letter) in self.held.iter_mut().zip(['W', 'S', 'A', 'D']) {
+                    if key == Key::of(letter) {
+                        *held = press != Press::Released;
+                    }
+                }
+            }
+            Event::Cursor { x, y } => {
+                if let Some((from_x, from_y)) = self.cursor {
+                    self.yaw += (x - from_x) as f32 * 0.002;
+                    self.pitch = (self.pitch - (y - from_y) as f32 * 0.002).clamp(-1.5, 1.5);
+                }
+                self.cursor = Some((x, y));
+            }
+            _ => {}
+        }
+    }
+
+    pub fn advance(&mut self, elapsed: f32) {
+        const SPEED: f32 = 12.0;
+        if !self.is_paused {
+            self.seconds += elapsed;
+        }
+        let (yaw_sine, yaw_cosine) = self.yaw.sin_cos();
+        let (pitch_sine, pitch_cosine) = self.pitch.sin_cos();
+        let forward = [yaw_sine * pitch_cosine, pitch_sine, -yaw_cosine * pitch_cosine];
+        let right = normalized(cross(forward, [0.0, 1.0, 0.0]));
+        let pull = |more: bool, less: bool| (more as u32 as f32 - less as u32 as f32) * SPEED * elapsed;
+        let [ahead, back, left, rightward] = self.held;
+        let eye = along(self.camera.eye, forward, pull(ahead, back));
+        self.camera = Camera { eye: along(eye, right, pull(rightward, left)), forward };
+    }
+}

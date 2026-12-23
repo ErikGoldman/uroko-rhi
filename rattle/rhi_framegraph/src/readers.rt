@@ -1,0 +1,94 @@
+//! What reads a resource after a use, so that one barrier does for all of the reads that follow each other.
+
+use std::vec::Vec;
+
+use rhi::backend::QueueKind;
+use rhi::command::{Access, Stages, Use};
+use rhi::resource::ResourceRange;
+
+use crate::overlaps::overlap;
+use crate::part::{has_stages, same_queue, union};
+use crate::planner::Pass;
+
+const NO_STAGES: Stages = Stages { vertex: false, fragment: false, compute: false };
+
+/// For each use of each pass, the stages of the shader reads that come next on its queue, up to any other use.
+#[derive(Drop)]
+pub struct NextReads {
+    /// The first use's is last.
+    reversed: Vec<Stages>,
+}
+
+impl NextReads {
+    /// Those of the first use that wasn't asked about yet.
+    pub fn pop(&mut self) -> Stages {
+        match self.reversed.pop() {
+            Some(stages) => stages,
+            None => NO_STAGES,
+        }
+    }
+}
+
+/// A use and what comes after it.
+#[derive(Clone, Copy)]
+struct Upcoming {
+    queue: QueueKind,
+    used: Use,
+    next: Stages,
+}
+
+/// The resources' numbers are below `resources`.
+pub fn next_reads(passes: &[Pass], resources: usize) -> NextReads {
+    let mut reversed = Vec::new();
+    let mut upcoming: Vec<Option<Upcoming>> = vec![None; resources];
+    let mut later = passes.len();
+    while later > 0 {
+        let after = &passes[later..];
+        later -= 1;
+        let pass = &passes[later];
+        for used in pass.uses.iter().rev() {
+            let id = rhi_semantics::range(used.resource).resource as usize;
+            if id >= upcoming.len() {
+                reversed.push(NO_STAGES);
+                continue;
+            }
+            let next = match upcoming[id] {
+                Some(upcoming) if upcoming.used.resource == used.resource => reads_of(pass.queue, upcoming),
+                Some(_) => search(pass.queue, after, used.resource),
+                None => NO_STAGES,
+            };
+            reversed.push(next);
+            upcoming[id] = Some(Upcoming { queue: pass.queue, used: *used, next });
+        }
+    }
+    NextReads { reversed }
+}
+
+/// What the use reads itself, and what follows it.
+fn reads_of(queue: QueueKind, upcoming: Upcoming) -> Stages {
+    match upcoming.used.access {
+        Access::ShaderRead(stages) if same_queue(upcoming.queue, queue) && has_stages(queue, stages) => {
+            union(stages, upcoming.next)
+        }
+        _ => NO_STAGES,
+    }
+}
+
+/// Looks at every later use. Only a resource whose uses are of different parts of it needs that.
+fn search(queue: QueueKind, later: &[Pass], resource: ResourceRange) -> Stages {
+    let mut all = NO_STAGES;
+    for pass in later {
+        for next in &pass.uses {
+            if !overlap(next.resource, resource) {
+                continue;
+            }
+            match next.access {
+                Access::ShaderRead(more) if same_queue(pass.queue, queue) && has_stages(queue, more) => {
+                    all = union(all, more);
+                }
+                _ => return all,
+            }
+        }
+    }
+    all
+}

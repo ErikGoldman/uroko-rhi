@@ -7,7 +7,9 @@ use rhi::command::{Access, Barrier, Stages, Use};
 use rhi::resource::{Buffer, BufferDesc, Handle, ResourceRange, Texture, TextureDesc};
 use rhi::slots::Key;
 
-use crate::part::{is_supported, same_queue, Place, Step};
+use crate::overlaps::any_overlap;
+use crate::part::{has_stages, is_supported, same_queue, union, Place, Step};
+use crate::readers::{next_reads, NextReads};
 use crate::tracked::{new_parts, window_of, HostAccess, HostError, Role, Tracked};
 
 /// What one pass touches, in any order. Two uses in a pass mustn't overlap.
@@ -338,11 +340,12 @@ fn plan_passes(
     }
 {
     let mut batches: Vec<Batch> = Vec::new();
+    let mut next_reads = next_reads(passes, resources.len());
     let mut index = 0;
     let mut rest = passes;
     while let Some((pass, later)) = rest.split_first() {
         let mut batch = batch_on(&mut batches, signalled, pass.queue);
-        plan_pass(resources, undo, &mut batch, pass, later, index)?;
+        plan_pass(resources, undo, &mut batch, pass, &mut next_reads, index)?;
         batches.push(batch);
         index += 1;
         rest = later;
@@ -370,20 +373,20 @@ fn plan_pass(
     undo: &mut Vec<Undo>,
     batch: &mut Batch,
     pass: &Pass,
-    later: &[Pass],
+    next_reads: &mut NextReads,
     index: usize,
 ) -> Result<(), PlanError>
     requires { batch.old.queue ≡ pass.now.queue }
     ensures undone { specs.restored resources.new undo.new ≡ specs.restored resources.old undo.old }
     ensures joins { result ≡ Ok tt → specs.Joins pass.now index resources.old batch.old resources.new batch.new }
 {
-    if any_overlap(&pass.uses) {
+    if any_overlap(&pass.uses, resources.len()) {
         return Err(PlanError::UsedTwice { pass: index });
     }
     let place = Place { queue: batch.queue, value: batch.signal.value };
     let mut barriers = Vec::new();
     for used in &pass.uses {
-        let step = Step { place, access: used.access, after: with_later_readers(pass.queue, later, *used) };
+        let step = Step { place, access: used.access, after: widened(pass.queue, used.access, next_reads.pop()) };
         let mut needed = plan_use(resources, undo, batch, used.resource, &step, index)?;
         barriers.append(&mut needed);
     }
@@ -486,76 +489,11 @@ fn key_of(resource: ResourceRange) -> Key
     }
 }
 
-/// Adds the stages of the shader reads that come next on this queue, so that one barrier does for all of them.
-fn with_later_readers(queue: QueueKind, later: &[Pass], used: Use) -> Access
-    ensures { specs.Widens queue used.access result }
+/// The access that a barrier before this one makes way for, so that it does for the reads that come next too.
+fn widened(queue: QueueKind, access: Access, next: Stages) -> Access
+    ensures { specs.Widens queue access result }
 {
-    let Access::ShaderRead(stages) = used.access else { return used.access };
-    let mut all = stages;
-    for pass in later {
-        for next in &pass.uses {
-            if !overlap(next.resource, used.resource) {
-                continue;
-            }
-            match next.access {
-                Access::ShaderRead(more) if is_supported(queue, false, false, next.access) => {
-                    if !same_queue(pass.queue, queue) {
-                        return Access::ShaderRead(all);
-                    }
-                    all = union(all, more);
-                }
-                _ => return Access::ShaderRead(all),
-            }
-        }
-    }
-    Access::ShaderRead(all)
-}
-
-fn union(some: Stages, more: Stages) -> Stages
-    ensures { result ≡ specs.union some more }
-{
-    Stages {
-        vertex: some.vertex || more.vertex,
-        fragment: some.fragment || more.fragment,
-        compute: some.compute || more.compute,
-    }
-}
-
-fn any_overlap(uses: &Vec<Use>) -> bool
-    ensures { result ≡ specs.any_overlap uses.now }
-{
-    let mut rest = uses.as_slice();
-    while let Some((first, later)) = rest.split_first() {
-        if overlaps_any(first.resource, later) {
-            return true;
-        }
-        rest = later;
-    }
-    false
-}
-
-fn overlaps_any(resource: ResourceRange, uses: &[Use]) -> bool
-    ensures { result ≡ specs.overlaps_any resource uses.now }
-{
-    for used in uses {
-        if overlap(resource, used.resource) {
-            return true;
-        }
-    }
-    false
-}
-
-fn overlap(one: ResourceRange, other: ResourceRange) -> bool
-    ensures { result ≡ specs.overlap one other }
-{
-    let (one, other) = (rhi_semantics::range(one), rhi_semantics::range(other));
-    one.resource == other.resource
-        && meet(one.first_mip, one.mips, other.first_mip, other.mips)
-        && meet(one.first_layer, one.layers, other.first_layer, other.layers)
-}
-
-fn meet(first: u32, count: u32, other: u32, other_count: u32) -> bool
-    ensures { result ≡ specs.meet first count other other_count }
-{
-    if first <= other { other - first < count } else { first - other < other_count }
+    let Access::ShaderRead(stages) = access else { return access };
+    let all = union(stages, next);
+    if has_stages(queue, all) { Access::ShaderRead(all) } else { access }
 }

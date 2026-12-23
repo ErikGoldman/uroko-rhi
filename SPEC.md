@@ -72,7 +72,7 @@ Calls run downward. Only `rhi-null` feeds the model checker; the Vulkan backend 
 | `vulkan-model` | Formal model of the Vulkan that the backend uses, from the specification’s text; no code | Nothing |
 | `guarantees` | The theorems about what Vulkan does with a frame, as far as it does what `vulkan-model` says; no code | `rhi-framegraph`, `rhi-vulkan` and the two models |
 | `vk-shim` | Small C library that calls Vulkan; trusted, not proved | Vulkan, Vulkan Memory Allocator |
-| `window-shim` | Small C library that opens a window and polls its events; trusted, not proved | A windowing library |
+| `window-shim` | Small C library that opens a window and queues its events, such as keys and the mouse; trusted, not proved | A windowing library |
 
 All crates are Rattle except `vk-shim` and `window-shim`. Only the engine’s main program depends on `window-shim`.
 
@@ -391,7 +391,7 @@ An older access needs no record, since any new one that conflicts with it is ord
 **How the model is checked against reality.** It is tested, not proved, to match Vulkan.
 
 1. **Against the spec:** `vulkan_model` quotes the Vulkan specification for its rules, and the published synchronization examples are test cases of the checker.
-2. **Against Khronos validation:** recorded streams are replayed on real devices with synchronization validation enabled. The checker has to report every hazard that the layer does, including in deliberately broken streams. The reverse doesn’t hold: the layer can’t see what a shader reaches through a device address, so it misses hazards on bindless buffers that the checker finds. Each such difference is reviewed by hand. `differential` does this for random streams. One difference in the other direction is known: a write may follow a read of a buffer by a barrier on *another* resource, since Vulkan limits only a barrier's memory dependency to its resource. The layer reports that write anyway. The test accepts such a report only if the checker makes it too once each resource is left with its own barriers. The planner never relies on it.
+2. **Against Khronos validation:** recorded streams are replayed on real devices with synchronization validation enabled. The checker has to report every hazard that the layer does, including in deliberately broken streams. The reverse doesn’t hold: the layer can’t see what a shader reaches through a device address, so it misses hazards on bindless buffers that the checker finds. Each such difference is reviewed by hand. `differential` does this for random streams of copies, dispatches and draws. One difference in the other direction is known: a write may follow a read of a buffer by a barrier on *another* resource, since Vulkan limits only a barrier's memory dependency to its resource. The layer reports that write anyway. The test accepts such a report only if the checker makes it too once each resource is left with its own barriers. The planner never relies on it.
 3. **Against hardware:** small concurrency test programs, each with a missing barrier, run on AMD, NVIDIA and Intel GPUs. Where hardware shows a bad outcome the model allows, the model is wrong. Hardware that tolerates a missing barrier proves nothing.
 
 **What has run where.** `differential` does the second and the third on each device: it compares the checker with the layer, and if the checker accepts a stream, the GPU has to leave the contents that the copies give one after another.

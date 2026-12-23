@@ -1,0 +1,74 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("@uroko_rhi//bazel:shaders.bzl", "slang_shader")
+load("@uroko_rhi//bazel:vulkan_test.bzl", "vulkan_test", "wsl_gpu_test")
+
+# Each entry point of world.slang, in the order that the program takes them.
+STAGES = {
+    "turn": "compute",
+    "cast_shadow": "vertex",
+    "place": "vertex",
+    "shade": "fragment",
+    "cover": "vertex",
+    "expose": "fragment",
+}
+
+[
+    slang_shader(
+        name = entry,
+        src = "shaders/world.slang",
+        entry = entry,
+        stage = stage,
+    )
+    for entry, stage in STAGES.items()
+]
+
+SHADERS = ["$(rootpath :%s)" % entry for entry in STAGES]
+
+rattle_binary(
+    name = "engine",
+    axioms = [
+        "rhi_vulkan::shim::*",
+        "window::shim::*",
+    ],
+    cc_deps = [],
+    # Drivers compile shaders on their caller's stack.
+    foreign_stack = 4194304,
+    deps = [
+        "@rattle//library/std",
+        "@uroko_rhi//rhi",
+        "@uroko_rhi//rhi_framegraph",
+        "@uroko_rhi//rhi_vulkan",
+        "@uroko_rhi//window",
+    ],
+)
+
+PROGRAM = ["$(rootpath :engine)"] + SHADERS
+
+DATA = [":engine"] + [":%s" % entry for entry in STAGES]
+
+# bazel run //:example -- window
+sh_binary(
+    name = "example",
+    srcs = ["@uroko_rhi//bazel:run.sh"],
+    args = PROGRAM,
+    data = DATA,
+)
+
+vulkan_test(
+    name = "example_test",
+    size = "small",
+    args = PROGRAM + ["check"],
+    data = DATA,
+)
+
+[
+    wsl_gpu_test(
+        name = "adapter_%d" % adapter,
+        size = "small",
+        adapter = adapter,
+        args = PROGRAM + ["check"],
+        data = DATA,
+    )
+    for adapter in [0, 1]
+]

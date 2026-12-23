@@ -2,17 +2,20 @@
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, length, leb, ltb, max, not, true, ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌^◌, ◌≡◌, ◌≤◌, ◌<◌, ◌||◌, ◌∷◌, ◌≢◌, ◌⊎◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, leb, ltb, max, true, ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌,
+    ◌^◌, ◌≡◌, ◌≤◌, ◌<◌, ◌||◌, ◌∷◌, ◌≢◌, ◌⊎◌
 from Rattle.rhi.types use
-    AsyncCompute, Graphics, Transfer, backend-QueueKind as QueueKind, backend-Signal as Signal, backend-Wait as Wait,
-    command-Barrier as Barrier, command-Stages as Stages, command-Use as Use, resource-ResourceRange as ResourceRange,
+    AsyncCompute, Graphics, Transfer, backend-QueueKind as QueueKind, backend-Wait as Wait, command-Barrier as Barrier,
+    command-Stages as Stages, command-Use as Use, resource-ResourceRange as ResourceRange,
     deletion-Deletion as Deletion, evidence-Reached as Reached, slots-Key as Key
 from Rattle.rhi.specs use timeline_of_report, value_of_report
 use Rattle.rhi.types as rhi
-from Rattle.rhi_framegraph.specs.Parts use Widens, is_hosts, is_supported, same_queue, timeline_of, value_on
-from Rattle.rhi_framegraph.specs.Resources use Barriers, IsWindow, layer_waits, new_parts, no_layer_refuses, tracked_after, within
+from Rattle.rhi_framegraph.specs.Parts use Widens, is_hosts, is_supported, timeline_of, value_on
+from Rattle.rhi_framegraph.specs.Resources use
+    Barriers, IsWindow, layer_waits, new_parts, no_layer_refuses, tracked_after
 from Rattle.rhi_framegraph.types use
-    Read, frames-Passed as Passed, gpu-Object as Object, tracked-HostAccess as HostAccess, part-Part as Part, part-Place as Place, part-Step as Step, planner-Batch as Batch, planner-Pass as Pass, planner-Plan as Plan,
+    Read, frames-Passed as Passed, gpu-Object as Object, tracked-HostAccess as HostAccess, part-Part as Part,
+    part-Place as Place, part-Step as Step, planner-Batch as Batch, planner-Pass as Pass, planner-Plan as Plan,
     planner-PlannedPass as PlannedPass, planner-Planner as Planner, planner-Signalled as Signalled,
     planner-Undo as Undo, tracked-Role as Role, tracked-Tracked as Tracked, tracked-Window as Window
 from Rattle.rhi_semantics.specs use range
@@ -92,6 +95,19 @@ union some more = record {
 abbrev pub key_of : ResourceRange → Key
 key_of (rhi.Buffer buffer) = buffer.key
 key_of (rhi.Texture range_) = range_.texture.key
+
+abbrev pub MaybeSeen : List Bool → ResourceRange → Type 0
+MaybeSeen seen resource = get_elem? seen (range resource).resource ≢ Some false
+
+-- A resource that isn't marked has none of the uses.
+abbrev pub Marks : List Bool → List Use → Type 0
+Marks seen uses = (resource : ResourceRange) → get_elem? seen (range resource).resource ≡ Some false
+    → overlaps_any resource uses ≡ false
+
+-- The resource is marked, and wasn't before.
+pub record NowSeen (seen : List Bool) (resource : ResourceRange) (seen' : List Bool) : Type 0 where
+  pub was_not : get_elem? seen (range resource).resource ≡ Some false
+  pub is_now : seen' ≡ set seen (range resource).resource true
 
 -- ---- Undoing
 
@@ -233,7 +249,8 @@ new_buffer key mapped = record {
 
 abbrev pub new_texture : Key → Role → (is_acquired : Bool) → (mips layers : ℕ) → Tracked
 new_texture key role is_acquired mips layers = record {
-  key = key; is_image = true; host_visible = false; role = role; is_acquired = is_acquired; mips = mips; layers = new_parts layers mips;
+  key = key; is_image = true; host_visible = false; role = role; is_acquired = is_acquired; mips = mips; layers =
+      new_parts layers mips;
 }
 
 abbrev pub Forgets : Planner → (id : ℕ) → Planner → Type 0

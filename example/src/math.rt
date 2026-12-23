@@ -1,0 +1,44 @@
+//! Vectors, and matrices as their rows.
+
+pub type Rows = [[f32; 4]; 4];
+
+pub fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+pub fn along(from: [f32; 3], direction: [f32; 3], far: f32) -> [f32; 3] {
+    [from[0] + direction[0] * far, from[1] + direction[1] * far, from[2] + direction[2] * far]
+}
+
+pub fn normalized(v: [f32; 3]) -> [f32; 3] {
+    let length = dot(v, v).sqrt();
+    [v[0] / length, v[1] / length, v[2] / length]
+}
+
+/// Right, up and forward, for a direction that isn't straight up or down.
+fn axes(forward: [f32; 3]) -> [[f32; 3]; 3] {
+    let right = normalized(cross(forward, [0.0, 1.0, 0.0]));
+    [right, cross(right, forward), forward]
+}
+
+fn row(axis: [f32; 3], eye: [f32; 3], scale: f32) -> [f32; 4] {
+    [axis[0] * scale, axis[1] * scale, axis[2] * scale, -dot(axis, eye) * scale]
+}
+
+/// Depth goes from 1 at `near` to 0 far away. Up on the screen is negative, as Vulkan has it.
+pub fn perspective(eye: [f32; 3], forward: [f32; 3], aspect: f32, near: f32) -> Rows {
+    const ZOOM: f32 = 1.5;
+    let [right, up, forward] = axes(forward);
+    [row(right, eye, ZOOM / aspect), row(up, eye, -ZOOM), [0.0, 0.0, 0.0, near], row(forward, eye, 1.0)]
+}
+
+/// A box of `half` to each side, and of twice that ahead. Depth goes from 0 to 1.
+pub fn orthographic(eye: [f32; 3], forward: [f32; 3], half: f32) -> Rows {
+    let [right, up, forward] = axes(forward);
+    let scale = 1.0 / half;
+    [row(right, eye, scale), row(up, eye, -scale), row(forward, eye, scale / 2.0), [0.0, 0.0, 0.0, 1.0]]
+}

@@ -1,0 +1,186 @@
+//! A frame's passes: what each uses, and what it records.
+
+use std::vec::Vec;
+
+use rhi::backend::QueueKind;
+use rhi::command::{
+    Access, Attachment, CommandList, IndexFormat, LoadOp, RenderingDesc, Stages, StoreOp, TextureRegion, TextureView,
+    Use,
+};
+use rhi::resource::{Buffer, BufferRange, GraphicsPipeline, Handle, ResourceRange, Texture, TextureRange};
+use rhi_framegraph::{Pass, PassList, Recorder};
+
+use crate::content::{Mesh, BOX, FLOOR, TEXTURE_MIPS};
+use crate::world::{Buffers, Pipelines, Targets, SHADOW_SIDE};
+
+/// Where the picture goes in the end.
+#[derive(Clone, Copy)]
+pub enum Destination {
+    Screen,
+    /// To be read by the CPU.
+    Buffer(Handle<Buffer>),
+}
+
+#[derive(Clone, Copy)]
+pub struct Output {
+    pub texture: Handle<Texture>,
+    pub size: (u32, u32),
+    pub destination: Destination,
+}
+
+/// All that recording takes. Each thread has a copy.
+#[derive(Clone, Copy)]
+pub struct Drawing {
+    pub pipelines: Pipelines,
+    pub buffers: Buffers,
+    pub frame_buffer: Handle<Buffer>,
+    pub frame_address: u64,
+    pub shadow_map: Handle<Texture>,
+    pub targets: Targets,
+    pub output: Output,
+    pub boxes: u32,
+}
+
+const TURN: usize = 0;
+const SHADOW: usize = 1;
+const SHADE: usize = 2;
+const EXPOSE: usize = 3;
+const DELIVER: usize = 4;
+
+const BOTH: Stages = Stages { vertex: true, fragment: true, compute: false };
+
+pub fn passes(drawing: &Drawing, textures: &[Handle<Texture>]) -> Vec<Pass> {
+    let Drawing { buffers, targets, output, .. } = *drawing;
+    let seen_by = |stages: Stages| buffer(drawing.frame_buffer, Access::ShaderRead(stages));
+    let on_graphics = |uses: &[Use]| Pass { queue: QueueKind::Graphics, uses: uses.to_vec() };
+
+    let mut shade = on_graphics(&[
+        seen_by(BOTH),
+        buffer(buffers.vertices, Access::ShaderRead(Stages::VERTEX)),
+        buffer(buffers.instances, Access::ShaderRead(Stages::VERTEX)),
+        buffer(buffers.indices, Access::IndexRead),
+        texture(drawing.shadow_map, 1, Access::ShaderRead(Stages::FRAGMENT)),
+        texture(targets.bright, 1, Access::RenderTarget(LoadOp::Clear)),
+        texture(targets.depth, 1, Access::DepthWrite(LoadOp::Clear)),
+    ]);
+    for one in textures {
+        shade.uses.push(texture(*one, TEXTURE_MIPS, Access::ShaderRead(Stages::FRAGMENT)));
+    }
+
+    let mut passes = Vec::new();
+    passes.push(on_graphics(&[
+        seen_by(Stages::COMPUTE),
+        buffer(buffers.instances, Access::ShaderReadWrite(Stages::COMPUTE)),
+    ]));
+    passes.push(on_graphics(&[
+        seen_by(Stages::VERTEX),
+        buffer(buffers.vertices, Access::ShaderRead(Stages::VERTEX)),
+        buffer(buffers.instances, Access::ShaderRead(Stages::VERTEX)),
+        buffer(buffers.indices, Access::IndexRead),
+        texture(drawing.shadow_map, 1, Access::DepthWrite(LoadOp::Clear)),
+    ]));
+    passes.push(shade);
+    passes.push(on_graphics(&[
+        seen_by(Stages::FRAGMENT),
+        texture(targets.bright, 1, Access::ShaderRead(Stages::FRAGMENT)),
+        texture(output.texture, 1, Access::RenderTarget(LoadOp::Discard)),
+    ]));
+    match output.destination {
+        Destination::Screen => passes.push(on_graphics(&[texture(output.texture, 1, Access::Present)])),
+        Destination::Buffer(pixels) => {
+            passes.push(on_graphics(&[texture(output.texture, 1, Access::CopySrc), buffer(pixels, Access::CopyDst)]));
+            passes.push(on_graphics(&[buffer(pixels, Access::HostRead)]));
+        }
+    }
+    passes
+}
+
+fn buffer(buffer: Handle<Buffer>, access: Access) -> Use {
+    Use { resource: ResourceRange::Buffer(buffer), access }
+}
+
+fn texture(texture: Handle<Texture>, mips: u32, access: Access) -> Use {
+    let range = TextureRange { texture, first_mip: 0, mips, first_layer: 0, layers: 1 };
+    Use { resource: ResourceRange::Texture(range), access }
+}
+
+fn attachment(texture: Handle<Texture>, load: LoadOp, clear: [f32; 4]) -> Attachment {
+    let view = TextureView { texture, mip: 0, layer: 0 };
+    Attachment { view, load, store: StoreOp::Store, clear, resolve: None }
+}
+
+impl<L: CommandList> Recorder<L> for Drawing {
+    fn record(&mut self, pass: usize, list: &mut PassList<L>) {
+        match pass {
+            TURN => {
+                list.set_compute_pipeline(self.pipelines.turn);
+                list.push_constants(&self.frame_address.to_le_bytes());
+                list.dispatch([self.boxes / 64 + 1, 1, 1]);
+            }
+            SHADOW => {
+                let depth = Some(attachment(self.shadow_map, LoadOp::Clear, [1.0, 0.0, 0.0, 0.0]));
+                let desc = RenderingDesc {
+                    width: SHADOW_SIDE,
+                    height: SHADOW_SIDE,
+                    colors: Vec::new(),
+                    depth,
+                    depth_read_only: false,
+                };
+                list.begin_rendering(&desc);
+                self.draw_world(self.pipelines.shadow, list);
+                list.end_rendering();
+            }
+            SHADE => {
+                const SKY: [f32; 4] = [0.3, 0.6, 1.2, 1.0];
+                let mut colors = Vec::new();
+                colors.push(attachment(self.targets.bright, LoadOp::Clear, SKY));
+                let depth = Some(attachment(self.targets.depth, LoadOp::Clear, [0.0, 0.0, 0.0, 0.0]));
+                let (width, height) = self.targets.size;
+                list.begin_rendering(&RenderingDesc { width, height, colors, depth, depth_read_only: false });
+                self.draw_world(self.pipelines.shade, list);
+                list.end_rendering();
+            }
+            EXPOSE => {
+                let mut colors = Vec::new();
+                colors.push(attachment(self.output.texture, LoadOp::Discard, [0.0, 0.0, 0.0, 0.0]));
+                let (width, height) = self.output.size;
+                list.begin_rendering(&RenderingDesc { width, height, colors, depth: None, depth_read_only: false });
+                list.set_graphics_pipeline(self.pipelines.expose);
+                list.push_constants(&self.frame_address.to_le_bytes());
+                list.draw(0..3, 0..1);
+                list.end_rendering();
+            }
+            DELIVER => {
+                if let Destination::Buffer(pixels) = self.output.destination {
+                    let (width, height) = self.output.size;
+                    let view = TextureView { texture: self.output.texture, mip: 0, layer: 0 };
+                    let region = TextureRegion { view, origin: [0, 0, 0], size: [width, height, 1] };
+                    let size = width as u64 * height as u64 * 4;
+                    list.copy_texture_to_buffer(&region, BufferRange { buffer: pixels, offset: 0, size });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Drawing {
+    /// Each box has a draw of its own, as an engine's things mostly do.
+    fn draw_world<L: CommandList>(&self, pipeline: Handle<GraphicsPipeline>, list: &mut PassList<L>)
+        ensures { list.new.start ≡ list.old.start }
+    {
+        list.set_graphics_pipeline(pipeline);
+        list.push_constants(&self.frame_address.to_le_bytes());
+        list.set_index_buffer(BufferRange { buffer: self.buffers.indices, offset: 0, size: 72 }, IndexFormat::U16);
+        for instance in 0..self.boxes {
+            draw(BOX, instance, list);
+        }
+        draw(FLOOR, self.boxes, list);
+    }
+}
+
+fn draw<L: CommandList>(mesh: Mesh, instance: u32, list: &mut PassList<L>)
+    ensures { list.new.start ≡ list.old.start }
+{
+    list.draw_indexed(mesh.first_index..mesh.first_index + mesh.indices, mesh.base_vertex, instance..instance + 1);
+}

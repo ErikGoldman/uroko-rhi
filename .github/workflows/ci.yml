@@ -68,3 +68,10 @@ jobs:
       - name: Prove and test
         working-directory: rattle
         run: bazel test --disk_cache="$HOME/.cache/bazel-disk" //... //:vulkan_tests
+
+      # A module of its own, which shows that an engine can depend on this one.
+      - name: Build and test the example engine
+        working-directory: example
+        run: |
+          cp ../rattle/user.bazelrc .
+          bazel test --disk_cache="$HOME/.cache/bazel-disk" //:example_test

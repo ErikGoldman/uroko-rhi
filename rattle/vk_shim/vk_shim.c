@@ -1142,40 +1142,74 @@ void shim_destroy_pipeline(uint64_t device, uint64_t pipeline) {
 
 // ---- Recording
 
+// Resetting a pool leaves its lists allocated, so they are used again.
+typedef struct {
+  VkCommandPool pool;
+  VkCommandBuffer *lists;
+  size_t begun, count, capacity;
+} Pool;
+
+static Pool *pool_of(uint64_t pool) { return (Pool *)(uintptr_t)pool; }
+
 uint32_t shim_create_pool(uint64_t device, uint32_t queue, uint64_t *pool) {
   Device *d = of(device);
+  Pool *made = calloc(1, sizeof *made);
+  if (!made) return SHIM_OUT_OF_MEMORY;
   VkCommandPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                   .queueFamilyIndex = d->families[queue]};
-  VkCommandPool made;
-  VkResult result = d->CreateCommandPool(d->device, &info, NULL, &made);
-  if (result == VK_SUCCESS) *pool = (uint64_t)made;
-  return status_of(result);
+  VkResult result = d->CreateCommandPool(d->device, &info, NULL, &made->pool);
+  if (result != VK_SUCCESS) {
+    free(made);
+    return status_of(result);
+  }
+  *pool = (uintptr_t)made;
+  return SHIM_OK;
 }
 
 void shim_destroy_pool(uint64_t device, uint64_t pool) {
-  of(device)->DestroyCommandPool(of(device)->device, (VkCommandPool)pool, NULL);
+  Pool *p = pool_of(pool);
+  of(device)->DestroyCommandPool(of(device)->device, p->pool, NULL);
+  free(p->lists);
+  free(p);
 }
 
 uint32_t shim_reset_pool(uint64_t device, uint64_t pool) {
-  // The lists are allocated anew each time, so their memory goes back too.
-  return status_of(of(device)->ResetCommandPool(of(device)->device, (VkCommandPool)pool,
-                                                VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT));
+  VkResult result = of(device)->ResetCommandPool(of(device)->device, pool_of(pool)->pool, 0);
+  if (result == VK_SUCCESS) pool_of(pool)->begun = 0;
+  return status_of(result);
+}
+
+static uint32_t add_list(Device *d, Pool *p) {
+  if (p->count == p->capacity) {
+    size_t capacity = p->capacity ? p->capacity * 2 : 4;
+    VkCommandBuffer *lists = realloc(p->lists, capacity * sizeof *lists);
+    if (!lists) return SHIM_OUT_OF_MEMORY;
+    p->lists = lists;
+    p->capacity = capacity;
+  }
+  VkCommandBufferAllocateInfo allocate = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                          .commandPool = p->pool,
+                                          .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                          .commandBufferCount = 1};
+  VkResult result = d->AllocateCommandBuffers(d->device, &allocate, &p->lists[p->count]);
+  if (result == VK_SUCCESS) p->count++;
+  return status_of(result);
 }
 
 static VkCommandBuffer commands(uint64_t list) { return (VkCommandBuffer)(uintptr_t)list; }
 
 uint32_t shim_begin_list(uint64_t device, uint64_t pool, uint32_t queue, uint64_t *list) {
   Device *d = of(device);
-  VkCommandBufferAllocateInfo allocate = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-                                          .commandPool = (VkCommandPool)pool,
-                                          .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-                                          .commandBufferCount = 1};
-  VkCommandBuffer made;
-  VkResult result = d->AllocateCommandBuffers(d->device, &allocate, &made);
-  if (result != VK_SUCCESS) return status_of(result);
+  Pool *p = pool_of(pool);
+  if (p->begun == p->count) {
+    uint32_t status = add_list(d, p);
+    if (status != SHIM_OK) return status;
+  }
+  // Even if it can't begin, it isn't given out again before the pool is reset.
+  VkCommandBuffer made = p->lists[p->begun++];
   VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                     .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-  result = d->BeginCommandBuffer(made, &begin);
+  VkResult result = d->BeginCommandBuffer(made, &begin);
   if (result != VK_SUCCESS) return status_of(result);
   if (queue == 0) {
     d->CmdBindDescriptorSets(made, VK_PIPELINE_BIND_POINT_GRAPHICS, d->layout, 0, 1, &d->tables, 0, NULL);

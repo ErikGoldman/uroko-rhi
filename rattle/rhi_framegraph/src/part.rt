@@ -176,12 +176,22 @@ pub fn is_supported(queue: QueueKind, is_image: bool, host_visible: bool, access
     }
 }
 
-fn has_stages(queue: QueueKind, stages: Stages) -> bool
+pub fn has_stages(queue: QueueKind, stages: Stages) -> bool
     ensures { result ≡ specs.has_stages queue stages }
 {
     match queue {
         QueueKind::Graphics => stages.vertex || stages.fragment || stages.compute,
         QueueKind::AsyncCompute => stages.compute && !stages.vertex && !stages.fragment,
         QueueKind::Transfer => false,
+    }
+}
+
+pub fn union(some: Stages, more: Stages) -> Stages
+    ensures { result ≡ specs.union some more }
+{
+    Stages {
+        vertex: some.vertex || more.vertex,
+        fragment: some.fragment || more.fragment,
+        compute: some.compute || more.compute,
     }
 }

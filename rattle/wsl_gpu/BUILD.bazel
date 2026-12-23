@@ -1,9 +1,11 @@
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
-load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("//bazel:vulkan_test.bzl", "wsl_gpu_test")
 
-# The GPUs of a Windows host, for lack of a Linux machine with the same ones. The driver isn't conformant, and Direct3D
-# stands between it and the GPU, so this says less than a run on the GPU's own Vulkan driver would.
+# The GPUs of a Windows host, for programs that run in WSL. The driver isn't conformant, and Direct3D stands between it
+# and the GPU, so this says less than a run on the GPU's own Vulkan driver would.
 #
+#   bazel run --run_under=//wsl_gpu:run //features -- vulkan ...
 #   bazel test //wsl_gpu:adapter_0 //wsl_gpu:adapter_1
 
 cc_binary(
@@ -22,27 +24,42 @@ LIBRARIES = [
     "@arch_wayland//:usr/lib/libwayland-client.so.0",
 ]
 
-MANIFEST = "@vulkan_validation//:usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json"
+# Where `run` finds them among its runfiles.
+genrule(
+    name = "libraries",
+    srcs = LIBRARIES,
+    outs = ["libraries.txt"],
+    cmd = "printf '%s\\n' " + " ".join(["$(rlocationpath %s)" % library for library in LIBRARIES]) + " > $@",
+)
 
-LAYER = "@vulkan_validation//:usr/lib/x86_64-linux-gnu/libVkLayer_khronos_validation.so"
+# Runs its arguments. `RHI_ADAPTER` picks the GPU.
+sh_binary(
+    name = "run",
+    srcs = ["run.sh"],
+    data = [
+        "icd.json",
+        ":libicd.so",
+        ":libraries",
+    ] + LIBRARIES + ["@arch_%s//:libraries" % package for package in ["dzn", "display_info", "spirv_tools", "xcb", "wayland"]],
+    visibility = ["//visibility:public"],
+)
 
 # Each program with its arguments, and the shaders that come after the first.
 PROGRAMS = {
-    "differential": ("//differential", [], ["//differential:copy"]),
+    "differential": ("//differential", [], ["//differential:copy", "//differential:cover", "//differential:paint"]),
     "features": ("//features", ["vulkan"], ["//features:paint", "//features:corner", "//features:fill", "//features:probe"]),
     "gpu_driven": ("//gpu_driven", ["vulkan"], ["//gpu_driven:cull", "//gpu_driven:place", "//gpu_driven:shade"]),
-    "presenting": ("//presenting", ["headless", "60"], []),
+    # Enough frames for one that leaks to run the driver out of something.
+    "presenting": ("//presenting", ["headless", "4000"], []),
 }
 
 [
-    sh_test(
+    wsl_gpu_test(
         name = "%s_%d" % (name, adapter),
-        srcs = ["test.sh"],
-        args = ["$(rootpath :libicd.so)", str(adapter), "$(rootpath %s)" % MANIFEST, "$(rootpath %s)" % LAYER, "$(rootpath %s)" % program] +
-               arguments + ["$(rootpath %s)" % file for file in files] + (["2000"] if name == "differential" else []),
-        data = [":libicd.so", MANIFEST, LAYER, program] + files + LIBRARIES + ["@arch_%s//:libraries" % package for package in ["dzn", "display_info", "spirv_tools", "xcb", "wayland"]],
-        env = {"LIBRARIES": " ".join(["$(rootpath %s)" % library for library in LIBRARIES])},
-        tags = ["local", "manual"],
+        adapter = adapter,
+        args = ["$(rootpath %s)" % program] + arguments + ["$(rootpath %s)" % file for file in files] +
+               (["2000"] if name == "differential" else []),
+        data = [program] + files,
     )
     for name, (program, arguments, files) in PROGRAMS.items()
     for adapter in [0, 1]

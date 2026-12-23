@@ -4,10 +4,12 @@
 
 mod frames;
 mod gpu;
+mod overlaps;
 mod part;
 mod pass_list;
 mod planner;
 mod precache;
+mod readers;
 mod recording;
 mod surface;
 mod tracked;

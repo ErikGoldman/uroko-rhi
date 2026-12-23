@@ -9,9 +9,21 @@ pub struct Description {
     pub height: u32,
 }
 
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct RawEvent {
+    pub x: f64,
+    pub y: f64,
+    pub kind: u32,
+    pub code: u32,
+    pub value: u32,
+}
+
 unsafe extern "C" {
     pub safe fn shim_open_window(title: &[u8], width: u32, height: u32) -> u64;
     pub safe fn shim_close_window(window: u64);
     pub safe fn shim_poll_window(window: u64) -> bool;
+    pub safe fn shim_next_event(window: u64, event: &mut RawEvent) -> bool;
+    pub safe fn shim_capture_cursor(window: u64, captured: bool);
     pub safe fn shim_describe_window(window: u64, desc: &mut Description);
 }

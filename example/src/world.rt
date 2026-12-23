@@ -1,0 +1,321 @@
+//! What is on the GPU, and what each frame does with it.
+
+use std::sync::Arc;
+use std::thread;
+use std::vec::Vec;
+
+use rhi::backend::{Device, DeviceError};
+use rhi::command::{LoadOp, TextureRegion, TextureView};
+use rhi::pipeline::{ColorTarget, Cull, DepthTest, GraphicsPipelineDesc};
+use rhi::resource::{
+    AddressMode, Buffer, BufferDesc, Compare, ComputePipeline, Filter, Format, GraphicsPipeline, Handle, Sampler,
+    SamplerDesc, Texture, TextureDesc,
+};
+use rhi_framegraph::{FrameError, Frames, Gpu, HostError, Object, UploadError};
+use rhi_vulkan::VulkanDevice;
+
+use crate::content;
+use crate::math::{along, normalized, orthographic, perspective, Rows};
+use crate::passes::{passes, Drawing, Output};
+
+pub type Graphics = Gpu<VulkanDevice>;
+pub type Loop = Frames<VulkanDevice>;
+
+const BRIGHT: Format = Format::Rgba16Float;
+const DEPTH: Format = Format::Depth32Float;
+pub const SHADOW_SIDE: u32 = 2048;
+const IN_FLIGHT: u32 = 2;
+/// One that the CPU writes, and one for each frame that the GPU may still read.
+const FRAME_BUFFERS: usize = IN_FLIGHT as usize + 1;
+const STAGING_BYTES: u64 = 4 << 20;
+/// How many textures arrive in each frame.
+const STREAMED: u32 = 4;
+/// `Frame` of world.slang.
+const FRAME_BYTES: u64 = 208;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WorldError {
+    Device(DeviceError),
+    Upload(UploadError),
+    Host(HostError),
+    Frame(FrameError),
+}
+
+impl From<DeviceError> for WorldError {
+    fn from(error: DeviceError) -> WorldError {
+        WorldError::Device(error)
+    }
+}
+
+impl From<UploadError> for WorldError {
+    fn from(error: UploadError) -> WorldError {
+        WorldError::Upload(error)
+    }
+}
+
+impl From<HostError> for WorldError {
+    fn from(error: HostError) -> WorldError {
+        WorldError::Host(error)
+    }
+}
+
+impl From<FrameError> for WorldError {
+    fn from(error: FrameError) -> WorldError {
+        WorldError::Frame(error)
+    }
+}
+
+/// SPIR-V for each entry point of world.slang.
+pub struct Shaders {
+    pub turn: Vec<u32>,
+    pub cast_shadow: Vec<u32>,
+    pub place: Vec<u32>,
+    pub shade: Vec<u32>,
+    pub cover: Vec<u32>,
+    pub expose: Vec<u32>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Camera {
+    pub eye: [f32; 3],
+    pub forward: [f32; 3],
+}
+
+#[derive(Clone, Copy)]
+pub struct Pipelines {
+    pub turn: Handle<ComputePipeline>,
+    pub shadow: Handle<GraphicsPipeline>,
+    pub shade: Handle<GraphicsPipeline>,
+    pub expose: Handle<GraphicsPipeline>,
+}
+
+/// Textures as large as the picture.
+#[derive(Clone, Copy)]
+pub struct Targets {
+    pub size: (u32, u32),
+    pub bright: Handle<Texture>,
+    pub depth: Handle<Texture>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Buffers {
+    pub vertices: Handle<Buffer>,
+    pub indices: Handle<Buffer>,
+    pub instances: Handle<Buffer>,
+}
+
+pub struct World {
+    gpu: Arc<Graphics>,
+    pub frames: Loop,
+    boxes: u32,
+    pipelines: Pipelines,
+    buffers: Buffers,
+    frame_buffers: Vec<Handle<Buffer>>,
+    textures: Vec<Handle<Texture>>,
+    /// How many of the textures have arrived.
+    streamed: u32,
+    shadow_map: Handle<Texture>,
+    shadow_sampler: Handle<Sampler>,
+    sampler: Handle<Sampler>,
+    targets: Targets,
+    frame: usize,
+}
+
+pub fn new_loop(gpu: &Arc<Graphics>) -> Result<Loop, WorldError> {
+    Ok(Frames::new(gpu.clone(), IN_FLIGHT, STAGING_BYTES)?)
+}
+
+impl World {
+    /// The output's format is that of what `render` draws to.
+    pub fn new(
+        gpu: &Arc<Graphics>,
+        mut frames: Loop,
+        shaders: &Shaders,
+        boxes: u32,
+        textures: u32,
+        output: Format,
+    ) -> Result<World, WorldError> {
+        let buffers = Buffers {
+            vertices: fill(gpu, &mut frames, &content::vertices())?,
+            indices: fill(gpu, &mut frames, &content::indices())?,
+            instances: fill(gpu, &mut frames, &content::instances(boxes, textures))?,
+        };
+        let mut frame_buffers = Vec::new();
+        for _buffer in 0..FRAME_BUFFERS {
+            let size = FRAME_BYTES + textures as u64 * 4;
+            frame_buffers.push(gpu.create_buffer(&BufferDesc { size, host_visible: true })?);
+        }
+        let mut handles = Vec::new();
+        for _texture in 0..textures {
+            let side = content::TEXTURE_SIDE;
+            let desc = TextureDesc { mips: content::TEXTURE_MIPS, ..TextureDesc::flat(side, side, Format::Rgba8Srgb) };
+            handles.push(gpu.create_texture(&desc)?);
+        }
+        let compare = Some(Compare::LessOrEqual);
+        let shadow = SamplerDesc { compare, ..SamplerDesc::new(Filter::Linear, AddressMode::ClampToEdge) };
+        let smooth = SamplerDesc { anisotropy: 8, ..SamplerDesc::new(Filter::Linear, AddressMode::Repeat) };
+        Ok(World {
+            gpu: gpu.clone(),
+            frames,
+            boxes,
+            pipelines: create_pipelines(gpu, shaders, output)?,
+            buffers,
+            frame_buffers,
+            textures: handles,
+            streamed: 0,
+            shadow_map: gpu.create_texture(&TextureDesc::flat(SHADOW_SIDE, SHADOW_SIDE, DEPTH))?,
+            shadow_sampler: gpu.create_sampler(&shadow)?,
+            sampler: gpu.create_sampler(&smooth)?,
+            targets: create_targets(gpu, (1, 1))?,
+            frame: 0,
+        })
+    }
+
+    pub fn is_streamed(&self) -> bool {
+        self.streamed as usize == self.textures.len()
+    }
+
+    /// Draws the world, recording each pass on a thread of its own.
+    #[unconfined]
+    pub fn render(&mut self, output: Output, camera: &Camera, seconds: f32) -> Result<(), WorldError> {
+        self.fit(output.size)?;
+        self.stream()?;
+        let frame_buffer = self.frame_buffers[self.frame % FRAME_BUFFERS];
+        self.frames.write_buffer(frame_buffer, 0, &self.frame_bytes(frame_buffer, camera, seconds))?;
+        let drawing = Drawing {
+            pipelines: self.pipelines,
+            buffers: self.buffers,
+            frame_buffer,
+            frame_address: address_of(&self.gpu, frame_buffer),
+            shadow_map: self.shadow_map,
+            targets: self.targets,
+            output,
+            boxes: self.boxes,
+        };
+        let (groups, outline) = self.frames.begin(&passes(&drawing, &self.textures[..self.streamed as usize]), 1)?;
+        let mut workers = Vec::new();
+        for group in groups {
+            let mut recorder = drawing;
+            workers.push(thread::spawn(move || group.record(&mut recorder)));
+        }
+        let mut recorded = Vec::new();
+        for worker in workers {
+            recorded.push(worker.join().expect("recording doesn't panic"));
+        }
+        self.frames.submit(outline, recorded)?;
+        self.frame += 1;
+        Ok(())
+    }
+
+    /// Makes the targets anew if the picture's size has changed. Frames that still use the old ones finish first.
+    fn fit(&mut self, size: (u32, u32)) -> Result<(), WorldError> {
+        if size != self.targets.size {
+            self.gpu.destroy(Object::Texture(self.targets.bright));
+            self.gpu.destroy(Object::Texture(self.targets.depth));
+            self.targets = create_targets(&self.gpu, size)?;
+        }
+        Ok(())
+    }
+
+    fn stream(&mut self) -> Result<(), WorldError> {
+        let last = (self.textures.len() as u32).min(self.streamed + STREAMED);
+        while self.streamed < last {
+            let texture = self.textures[self.streamed as usize];
+            for mip in 0..content::TEXTURE_MIPS {
+                let side = content::TEXTURE_SIDE >> mip;
+                let view = TextureView { texture, mip, layer: 0 };
+                let region = TextureRegion { view, origin: [0, 0, 0], size: [side, side, 1] };
+                self.frames.upload_texture(&content::texels(self.streamed, mip), region)?;
+            }
+            self.streamed += 1;
+        }
+        Ok(())
+    }
+
+    /// `Frame` of world.slang, and then the textures' places in the bindless table.
+    fn frame_bytes(&self, frame_buffer: Handle<Buffer>, camera: &Camera, seconds: f32) -> Vec<u8> {
+        const SUN: [f32; 3] = [0.5, 0.8, 0.3];
+        let sun = normalized(SUN);
+        let (width, height) = self.targets.size;
+        let half = content::extent(self.boxes) * 1.5;
+        let mut bytes = Vec::new();
+        push_rows(&mut bytes, &perspective(camera.eye, camera.forward, width as f32 / height as f32, 0.1));
+        let from_sun = along([0.0, 0.0, 0.0], sun, -1.0);
+        push_rows(&mut bytes, &orthographic(along([0.0, 0.0, 0.0], sun, half), from_sun, half));
+        for part in [sun[0], sun[1], sun[2], 0.0] {
+            bytes.extend_from_slice(&part.to_le_bytes());
+        }
+        for buffer in [self.buffers.vertices, self.buffers.instances] {
+            bytes.extend_from_slice(&address_of(&self.gpu, buffer).to_le_bytes());
+        }
+        bytes.extend_from_slice(&(address_of(&self.gpu, frame_buffer) + FRAME_BYTES).to_le_bytes());
+        bytes.extend_from_slice(&seconds.to_le_bytes());
+        let indices = [
+            self.boxes,
+            self.shadow_map.key.index,
+            self.shadow_sampler.key.index,
+            self.sampler.key.index,
+            self.targets.bright.key.index,
+        ];
+        for index in indices {
+            bytes.extend_from_slice(&index.to_le_bytes());
+        }
+        bytes.resize(FRAME_BYTES as usize, 0);
+        for number in 0..self.textures.len() {
+            // The first one stands for those that haven't arrived.
+            let shown = if number < self.streamed as usize { number } else { 0 };
+            bytes.extend_from_slice(&self.textures[shown].key.index.to_le_bytes());
+        }
+        bytes
+    }
+}
+
+fn push_rows(bytes: &mut Vec<u8>, rows: &Rows) {
+    for row in rows {
+        for number in row {
+            bytes.extend_from_slice(&number.to_le_bytes());
+        }
+    }
+}
+
+fn fill(gpu: &Graphics, frames: &mut Loop, bytes: &[u8]) -> Result<Handle<Buffer>, WorldError> {
+    let buffer = gpu.create_buffer(&BufferDesc { size: bytes.len() as u64, host_visible: false })?;
+    frames.upload_buffer(bytes, buffer, 0)?;
+    Ok(buffer)
+}
+
+fn address_of(gpu: &Graphics, buffer: Handle<Buffer>) -> u64 {
+    gpu.buffer_address(buffer).expect("the world's buffers last as long as it does")
+}
+
+fn create_targets(gpu: &Graphics, size: (u32, u32)) -> Result<Targets, DeviceError> {
+    let target = |format: Format| gpu.create_texture(&TextureDesc::flat(size.0, size.1, format));
+    Ok(Targets { size, bright: target(BRIGHT)?, depth: target(DEPTH)? })
+}
+
+fn create_pipelines(gpu: &Graphics, shaders: &Shaders, output: Format) -> Result<Pipelines, DeviceError> {
+    let turn = gpu.declare_compute_pipeline()?;
+    gpu.compile_compute(turn, &shaders.turn)?;
+    let graphics = |desc: &GraphicsPipelineDesc<'_>| -> Result<Handle<GraphicsPipeline>, DeviceError> {
+        let pipeline = gpu.declare_graphics_pipeline()?;
+        gpu.compile_graphics(pipeline, desc)?;
+        Ok(pipeline)
+    };
+    let bias = DepthTest { bias: 2.0, slope_bias: 2.0, ..DepthTest::new(DEPTH, Compare::Less, true) };
+    let nearer = DepthTest::new(DEPTH, Compare::Greater, true);
+    let opaque = |format: Format| [ColorTarget { format, blend: None }];
+    let (bright, shown) = (opaque(BRIGHT), opaque(output));
+    Ok(Pipelines {
+        turn,
+        shadow: graphics(&GraphicsPipelineDesc {
+            fragment: None,
+            depth: Some(bias),
+            ..GraphicsPipelineDesc::new(&shaders.cast_shadow, &[], &[])
+        })?,
+        shade: graphics(&GraphicsPipelineDesc {
+            depth: Some(nearer),
+            ..GraphicsPipelineDesc::new(&shaders.place, &shaders.shade, &bright)
+        })?,
+        expose: graphics(&GraphicsPipelineDesc::new(&shaders.cover, &shaders.expose, &shown))?,
+    })
+}

@@ -2,11 +2,13 @@
 
 //! A window to draw in. On Wayland it goes through XWayland.
 
+mod input;
 mod shim;
 
 use rhi::backend::{NativeWindow, WindowSystem};
 
-use shim::Description;
+pub use input::{Event, Key, Press};
+use shim::{Description, RawEvent};
 
 /// It isn't `Send`, as the library wants every call on one thread.
 pub struct Window {
@@ -28,9 +30,25 @@ impl Window {
         if id == 0 { None } else { Some(Window { id, _here: std::marker::PhantomData }) }
     }
 
-    /// Handles what has happened to the window, and gives whether it stays open.
+    /// Handles what has happened to the window, and gives whether it stays open. `next_event` has the details.
     pub fn poll(&mut self) -> bool {
         shim::shim_poll_window(self.id)
+    }
+
+    /// Takes the oldest event that `poll` found.
+    pub fn next_event(&mut self) -> Option<Event> {
+        let mut raw = RawEvent { x: 0.0, y: 0.0, kind: 0, code: 0, value: 0 };
+        while shim::shim_next_event(self.id, &mut raw) {
+            if let Some(event) = Event::from_raw(&raw) {
+                return Some(event);
+            }
+        }
+        None
+    }
+
+    /// Hides the cursor and lets it move without end, as for looking around, or lets it go.
+    pub fn capture_cursor(&mut self, captured: bool) {
+        shim::shim_capture_cursor(self.id, captured);
     }
 
     pub fn native(&self) -> NativeWindow {

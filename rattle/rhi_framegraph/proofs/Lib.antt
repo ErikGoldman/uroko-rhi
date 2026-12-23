@@ -6,6 +6,7 @@ from std.List use append-nil, append_assoc
 
 pub mod Listing
 pub mod Planning
+pub mod Overlaps
 pub mod PassLists
 pub mod Recording
 pub mod Recorded

@@ -45,6 +45,13 @@ int main(void) {
   EXPECT(shim_read_buffer(device, to.allocation, 0, received, sizeof received) == SHIM_OK);
   EXPECT(memcmp(sent, received, sizeof sent) == 0);
 
+  // A frame loop resets its pools forever, so they mustn't grow.
+  uint64_t again;
+  EXPECT(shim_reset_pool(device, pool) == SHIM_OK);
+  EXPECT(shim_begin_list(device, pool, 0, &again) == SHIM_OK);
+  EXPECT(again == list);
+  EXPECT(shim_end_list(device, again) == SHIM_OK);
+
   shim_destroy_pool(device, pool);
   shim_destroy_timeline(device, timeline);
   shim_destroy_buffer(device, from.buffer, from.allocation);
