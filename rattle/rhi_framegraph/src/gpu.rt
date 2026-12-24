@@ -481,6 +481,9 @@ impl<D: Device + Drop> Gpu<D> {
 
     /// Wakes the tasks whose value the transfer queue's timeline has reached.
     pub(crate) fn wake_sleepers(&self) -> Result<(), DeviceError> {
+        if self.sleepers.lock().is_empty() {
+            return Ok(());
+        }
         let reached = self.device.reached(timeline_of(QueueKind::Transfer))?.value();
         let sleepers = mem::replace(&mut *self.sleepers.lock(), Vec::new());
         // A waker may run any code, so none is called under the lock.

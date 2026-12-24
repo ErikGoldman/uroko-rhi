@@ -4,9 +4,11 @@
 //! The frame loop of a small engine: a window with a camera to fly around, or no window and a check of the picture.
 //!
 //! usage: example SHADERS... window [BOXES [TEXTURES]] | check [PICTURE.ppm]
+//!     | bench BOXES TEXTURES FRAMES PICTURE.ppm
 //!
 //! W, A, S and D move, dragging with the left button looks around, space stops the boxes, and escape closes the window.
 
+mod bench;
 mod content;
 mod controls;
 mod math;
@@ -28,6 +30,7 @@ use rhi_framegraph::Gpu;
 use rhi_vulkan::VulkanDevice;
 use window::Window;
 
+use bench::Bench;
 use controls::Controls;
 use passes::{Destination, Output};
 use world::{Camera, Graphics, Shaders, World, WorldError};
@@ -98,6 +101,15 @@ fn run(gpu: &Arc<Graphics>, arguments: &[String]) -> Result<(), RunError> {
     match arguments[SHADERS].as_str() {
         "window" => fly(gpu, &shaders, number(0, 1024)?, number(1, 256)?),
         "check" => check(gpu, &shaders, rest.first()),
+        "bench" => {
+            let bench = Bench {
+                boxes: number(0, 1024)?,
+                textures: number(1, 256)?,
+                frames: number(2, 2000)?,
+                save_to: rest.get(3).ok_or(RunError::Usage)?,
+            };
+            Ok(bench::run(gpu, &shaders, &bench)?)
+        }
         _ => Err(RunError::Usage),
     }
 }

@@ -74,4 +74,4 @@ jobs:
         working-directory: example
         run: |
           cp ../rattle/user.bazelrc .
-          bazel test --disk_cache="$HOME/.cache/bazel-disk" //:example_test
+          bazel test --disk_cache="$HOME/.cache/bazel-disk" //:example_test //:compare_test

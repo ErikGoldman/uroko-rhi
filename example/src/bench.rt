@@ -1,0 +1,63 @@
+//! How long the CPU takes for a frame. comparison/plain_vulkan.c draws the same ones without the RHI, and measures them
+//! in the same way.
+
+use std::string::String;
+use std::sync::Arc;
+use std::time::Instant;
+use std::vec::Vec;
+
+use rhi::resource::Format;
+
+use crate::math;
+use crate::picture::{self, Canvas};
+use crate::world::{self, Camera, Graphics, Shaders, World, WorldError};
+
+const SIZE: (u32, u32) = (640, 360);
+/// Frames before the measured ones.
+const WARM_UP: u32 = 200;
+
+pub struct Bench<'a> {
+    pub boxes: u32,
+    pub textures: u32,
+    pub frames: u32,
+    pub save_to: &'a String,
+}
+
+/// Prints the median microseconds that rendering a frame and going on to the next one take, and those of a whole frame
+/// on average. Going on includes waiting for the GPU.
+#[unconfined]
+pub fn run(gpu: &Arc<Graphics>, shaders: &Shaders, bench: &Bench<'_>) -> Result<(), WorldError> {
+    const FORMAT: Format = Format::Rgba8Unorm;
+    let mut world = World::new(gpu, world::new_loop(gpu)?, shaders, bench.boxes, bench.textures, FORMAT)?;
+    let camera = Camera { eye: [0.0, 9.0, 34.0], forward: math::normalized([0.0, -0.3, -1.0]) };
+    let canvas = Canvas::new(gpu, SIZE, FORMAT)?;
+    while !world.is_streamed() {
+        world.render(canvas.output(), &camera, 0.0)?;
+        world.frames.next()?;
+    }
+    let (mut rendering, mut going_on) = (Vec::new(), Vec::new());
+    let mut first = Instant::now();
+    for frame in 0..WARM_UP + bench.frames {
+        if frame == WARM_UP {
+            first = Instant::now();
+        }
+        let started = Instant::now();
+        world.render(canvas.output(), &camera, frame as f32 / 60.0)?;
+        let submitted = Instant::now();
+        world.frames.next()?;
+        if frame >= WARM_UP {
+            rendering.push(submitted.duration_since(started).as_nanos() as u64);
+            going_on.push(submitted.elapsed().as_nanos() as u64);
+        }
+    }
+    let whole = first.elapsed().as_nanos() as f64 / 1000.0 / bench.frames as f64;
+    println!("rhi {:.1} {:.1} {whole:.1}", median_us(rendering), median_us(going_on));
+    let pixels = canvas.read(&mut world)?;
+    picture::save(bench.save_to, SIZE, &pixels);
+    Ok(())
+}
+
+fn median_us(mut times: Vec<u64>) -> f64 {
+    times.sort();
+    times[times.len() / 2] as f64 / 1000.0
+}

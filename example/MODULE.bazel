@@ -9,4 +9,5 @@ local_path_override(
 )
 
 bazel_dep(name = "rattle")
+bazel_dep(name = "rules_cc", version = "0.2.18")
 bazel_dep(name = "rules_shell", version = "0.8.0")

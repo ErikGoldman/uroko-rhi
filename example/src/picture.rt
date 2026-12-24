@@ -4,13 +4,51 @@ use std::fs;
 use std::sync::Arc;
 use std::vec::Vec;
 
-use rhi::resource::{BufferDesc, Format, TextureDesc};
+use rhi::backend::DeviceError;
+use rhi::resource::{Buffer, BufferDesc, Format, Handle, Texture, TextureDesc};
 use rhi_framegraph::Object;
 
 use crate::passes::{Destination, Output};
 use crate::world::{Camera, Graphics, World, WorldError};
 
-/// Gives the RGBA bytes.
+/// A texture to draw to, and memory of the CPU's that each frame copies it to.
+pub struct Canvas {
+    gpu: Arc<Graphics>,
+    pub size: (u32, u32),
+    texture: Handle<Texture>,
+    pixels: Handle<Buffer>,
+}
+
+impl Canvas {
+    pub fn new(gpu: &Arc<Graphics>, size: (u32, u32), format: Format) -> Result<Canvas, DeviceError> {
+        let texture = gpu.create_texture(&TextureDesc::flat(size.0, size.1, format))?;
+        let pixels = gpu.create_buffer(&BufferDesc { size: bytes_of(size), host_visible: true })?;
+        Ok(Canvas { gpu: gpu.clone(), size, texture, pixels })
+    }
+
+    pub fn output(&self) -> Output {
+        Output { texture: self.texture, size: self.size, destination: Destination::Buffer(self.pixels) }
+    }
+
+    /// Waits for all of the frames, and gives the RGBA bytes that the last one left.
+    pub fn read(&self, world: &mut World) -> Result<Vec<u8>, WorldError> {
+        world.frames.finish()?;
+        let mut bytes = vec![0; bytes_of(self.size) as usize];
+        world.frames.read_buffer(self.pixels, 0, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    pub fn destroy(self) {
+        self.gpu.destroy(Object::Texture(self.texture));
+        self.gpu.destroy(Object::Buffer(self.pixels));
+    }
+}
+
+fn bytes_of(size: (u32, u32)) -> u64 {
+    size.0 as u64 * size.1 as u64 * 4
+}
+
+/// Gives the RGBA bytes of one frame.
 #[unconfined]
 pub fn draw(
     gpu: &Arc<Graphics>,
@@ -19,15 +57,10 @@ pub fn draw(
     format: Format,
     camera: &Camera,
 ) -> Result<Vec<u8>, WorldError> {
-    let bytes = size.0 as u64 * size.1 as u64 * 4;
-    let texture = gpu.create_texture(&TextureDesc::flat(size.0, size.1, format))?;
-    let buffer = gpu.create_buffer(&BufferDesc { size: bytes, host_visible: true })?;
-    world.render(Output { texture, size, destination: Destination::Buffer(buffer) }, camera, 1.0)?;
-    world.frames.finish()?;
-    let mut pixels = vec![0; bytes as usize];
-    world.frames.read_buffer(buffer, 0, &mut pixels)?;
-    gpu.destroy(Object::Texture(texture));
-    gpu.destroy(Object::Buffer(buffer));
+    let canvas = Canvas::new(gpu, size, format)?;
+    world.render(canvas.output(), camera, 1.0)?;
+    let pixels = canvas.read(world)?;
+    canvas.destroy();
     world.frames.next()?;
     Ok(pixels)
 }

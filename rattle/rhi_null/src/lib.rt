@@ -310,10 +310,10 @@ impl Device for NullDevice {
         let mut state = self.state.lock();
         state.run(&Command::HostWait { timeline, value });
         // Submissions finish at once, so on a GPU this would never end.
-        let reached = state.value(timeline);
-        if reached < value {
+        if state.value(timeline) < value {
             return Err(DeviceError::Refused);
         }
-        Ok(Reached::reported(timeline, reached))
+        // More may be done, but the checker has only seen a wait for this.
+        Ok(Reached::reported(timeline, value))
     }
 }

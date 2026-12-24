@@ -1,4 +1,5 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@uroko_rhi//bazel:shaders.bzl", "slang_shader")
 load("@uroko_rhi//bazel:vulkan_test.bzl", "vulkan_test", "wsl_gpu_test")
@@ -55,11 +56,54 @@ sh_binary(
     data = DATA,
 )
 
+# The same frame straight on Vulkan, to see what the RHI costs.
+cc_binary(
+    name = "plain_vulkan",
+    srcs = ["comparison/plain_vulkan.c"],
+    copts = [
+        "-Wall",
+        # It has no use for some of the shim.
+        "-Wno-unused-function",
+    ],
+    deps = ["@uroko_rhi//vk_shim:source"],
+)
+
+# bazel run -c opt //:compare
+sh_binary(
+    name = "compare",
+    srcs = ["comparison/compare.sh"],
+    args = [
+        "$(rootpath :engine)",
+        "$(rootpath :plain_vulkan)",
+    ] + SHADERS,
+    data = DATA + [":plain_vulkan"],
+)
+
 vulkan_test(
     name = "example_test",
     size = "small",
     args = PROGRAM + ["check"],
     data = DATA,
+)
+
+# That both still draw the same picture.
+vulkan_test(
+    name = "compare_test",
+    size = "small",
+    args = [
+        "$(rootpath :compare)",
+        "$(rootpath :engine)",
+        "$(rootpath :plain_vulkan)",
+    ] + SHADERS + [
+        "64",
+        "16",
+        "10",
+        "1",
+    ],
+    data = DATA + [
+        ":compare",
+        ":plain_vulkan",
+    ],
 )
 
 [

@@ -83,6 +83,29 @@ bazel test //:example_test                          # draws without a window, an
 - A `Recorder` has to prove that it goes on with the list that it was given. That is automatic, except that a loop which
   records needs one line in `proofs/Invariants.antt`. The example [has one](example/proofs/Invariants.antt).
 
+## What it costs
+
+[example/comparison/plain_vulkan.c](example/comparison/plain_vulkan.c) draws the example's frame by hand, with every
+barrier known in advance. `compare` runs both in turns, checks that their pictures are the same to the last bit, and
+prints what a frame costs the CPU. `render` ends with the submission, and `go on` includes waiting for the GPU.
+
+```sh
+cd example
+bazel run -c opt --config=wsl //:compare                         # 1,024 boxes, each drawn twice, and 256 textures
+bazel run -c opt --config=wsl //:compare -- 8192 256 500 3       # BOXES TEXTURES FRAMES ROUNDS
+```
+
+In microseconds, on two GPUs through Mesa's Vulkan on Direct3D 12, from WSL:
+
+| | Boxes | `render`, RHI | `render`, plain | Whole frame, RHI | Whole frame, plain |
+|---|---|---|---|---|---|
+| GPU 0 | 1,024 | 465 | 445 | 588 | 564 |
+| GPU 0 | 8,192 | 2,408 | 2,366 | 2,656 | 2,599 |
+| GPU 1 | 1,024 | 233 | 214 | 824 | 819 |
+| GPU 1 | 8,192 | 1,182 | 1,140 | 1,879 | 1,865 |
+
+That driver does more work for each call than a GPU's own would, so there the RHI's share would be larger.
+
 ## Crates
 
 | Crate | Contents |
